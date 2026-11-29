@@ -2,11 +2,12 @@
 
 既存の学習用環境（``SO101VialEnvCfg``）を継承し、以下を追加している（既存タスクには一切影響しない）：
 1. 箱の中に最初から配置される3個の既存ボール（``box_ball_0〜2``）
-2. 箱の上空から真下を見下ろす全体俯瞰カメラ（``overhead_camera``）
+2. 机全体（箱外ボール＋箱）を真上から見下ろす全体俯瞰カメラ（``overhead_camera``）
 3. ハイブリッド制御アクション（``VLMActionsCfg``）:
-   - 開始直後に全体俯瞰カメラで箱の空きスペースをVLM判定・記憶する。
-   - ボール把持・持ち上げまでは学習済みRLモデルの行動をそのまま実行し、
-     持ち上げ完了後に記憶した空きスロット真上へ誘導して正確に投入する。
+   - 開始直後に全体俯瞰カメラで「箱外ボールの位置」と「箱の空きスペース」の両方をVLM判定・記憶する。
+   - Phase 0: 関数（等速軌道追従）で箱外ボールの真上（プレグラスプ位置）へ移動する。
+   - Phase 1: 学習済みRLモデルの行動を通し、真下のボールを掴んで少し浮上させる。
+   - Phase 2〜6: 持ち上げ完了後に関数で垂直上昇→空きスロット真上へ水平移動→降下→リリース→退避を行う。
 
 公式CLIでそのまま実行可能:
   uv run isaaclab play --rl_library rsl_rl --task IsaacTutorial-Place-Ball-VLM-SO101 --num_envs 1 --checkpoint /path/to/model.pt presets=newton_mjwarp,newton_renderer
@@ -65,18 +66,19 @@ class SO101VLMSceneCfg(SO101SceneCfg):
         init_state=RigidObjectCfg.InitialStateCfg(pos=(0.33, -0.10, 0.066), rot=(0.0, 0.0, 0.0, 1.0)),
     )
 
-    # 箱の上空（z=0.45m）から真下を見下ろす俯瞰カメラ（XYZW順: 画像の上=ロボット前方+X, 画像の右=ロボット右側-Y）
+    # 机全体（箱外ボールの可動域全域＋箱）を真上から見下ろす俯瞰カメラ
+    # pos=(0.28, 0.0, 0.65) で約 0.72m(Y) x 0.54m(X) をカバー（XYZW順: 画像の上=+X前方, 画像の右=-Y右側）
     overhead_camera = CameraCfg(
         prim_path="{ENV_REGEX_NS}/OverheadCamera",
         spawn=PinholeCameraCfg(focal_length=18.0, horizontal_aperture=20.955),
         offset=CameraCfg.OffsetCfg(
-            pos=(0.33, -0.10, 0.45),
+            pos=(0.28, 0.0, 0.65),
             rot=(0.7071068, -0.7071068, 0.0, 0.0),
             convention="ros",
         ),
         data_types=["rgb"],
-        width=320,
-        height=240,
+        width=640,
+        height=480,
         update_period=0.0,
         renderer_cfg=_overhead_renderer_cfg(),
         background_color=(0.3, 0.3, 0.3),
@@ -85,7 +87,7 @@ class SO101VLMSceneCfg(SO101SceneCfg):
 
 @configclass
 class VLMActionsCfg:
-    """持ち上げまではRLポリシーに従い、持ち上げ後はVLM判定の空きスロット真上へ誘導して放すアクション設定。"""
+    """VLM認識に基づき、ボール真上への接近(関数)→把持(RL)→箱空きスロットへの運搬・投入(関数)を連携するアクション設定。"""
 
     arm_action = mdp.VLMGuidedArmActionCfg(
         asset_name="robot",
