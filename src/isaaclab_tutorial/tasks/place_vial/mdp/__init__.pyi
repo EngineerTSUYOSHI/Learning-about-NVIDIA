@@ -6,11 +6,7 @@ __all__ = [
     "BOX_HEIGHT",
     "BOX_SIZE",
     "BOX_WALL_THICKNESS",
-    "SLOT_OFFSETS",
-    "VLMGuidedArmActionCfg",
-    "VLMGuidedGripperActionCfg",
     "approach_progress",
-    "ask_local_vlm_empty_slot",
     "ball_dropped",
     "ball_lift_success",
     "ball_place_success",
@@ -63,9 +59,3 @@ from .task import (
     BOX_WALL_THICKNESS,
 )
 from .terminations import ball_dropped, ball_lift_success, ball_place_success
-from .vlm_control import (
-    SLOT_OFFSETS,
-    VLMGuidedArmActionCfg,
-    VLMGuidedGripperActionCfg,
-    ask_local_vlm_empty_slot,
-)
