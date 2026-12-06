@@ -241,3 +241,34 @@ def test_compose_preview_frame_layout():
     assert int(frame[PREVIEW_HEADER_HEIGHT + 10, 10, 0]) == 50
     assert int(frame[PREVIEW_HEADER_HEIGHT + 10, 330, 0]) == 100
     assert int(frame[PREVIEW_HEADER_HEIGHT + 10, 650, 0]) == 200
+
+
+@pytest.mark.unit
+def test_recorder_task_prompt_and_min_steps_guard(tmp_path):
+    pytest.importorskip("h5py")
+    out = tmp_path / "guard.hdf5"
+    rec = BimanualDemoRecorder(output_path=out, control_hz=60, record_cameras=False, default_task="Pack balls", min_steps=3)
+
+    def _add():
+        rec.record_step(
+            left_joint_pos=np.zeros(6, dtype=np.float32),
+            left_joint_vel=np.zeros(6, dtype=np.float32),
+            right_joint_pos=np.zeros(6, dtype=np.float32),
+            right_joint_vel=np.zeros(6, dtype=np.float32),
+            left_ee_pos=np.zeros(3, dtype=np.float32),
+            right_ee_pos=np.zeros(3, dtype=np.float32),
+            box_pose=np.zeros(7, dtype=np.float32),
+            balls_pose=np.zeros((4, 7), dtype=np.float32),
+            action=np.zeros(12, dtype=np.float32),
+        )
+
+    _add()
+    _add()
+    # 2 < 3 なので誤保存ガードでスキップされる（バッファも消えない）
+    assert rec.save_episode(success=True) is None
+    assert rec.current_steps == 2
+
+    _add()
+    assert rec.save_episode(success=True, task="Put blue balls in box") == "demo_0"
+    loaded = load_episode(out, episode_index=0)
+    assert loaded["attrs"]["task"] == "Put blue balls in box"

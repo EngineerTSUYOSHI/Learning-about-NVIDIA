@@ -61,11 +61,13 @@ class TeleopConfig:
     # 60 Hz での目標関節角ローパスフィルタ係数（1.0=フィルタ無し、0.25〜0.40=滑らか追従）
     joint_smoothing_alpha: float = 0.35
 
-    # IK 補間の近傍数・ガウス幅 [m]・姿勢連続性重み
+    # IK 補間の近傍数・ガウス幅 [m]・姿勢連続性重み・自然な下向き把持姿勢の優先重み
     ik_top_k: int = 8
     ik_sigma_m: float = 0.008
     ik_continuity_weight: float = 0.006
     ik_branch_radius_rad: float = 0.65
+    ik_downward_weight: float = 0.015
+    ik_preferred_jaw_z: float = -0.85  # -1.0=真下向き, 0.0=水平前向き, +1.0=真上向き
 
     # ホーム位置（ベース基準ローカル XYZ [m]）
     home_local_xyz: tuple[float, float, float] = (0.20, 0.0, 0.15)
@@ -132,6 +134,7 @@ class BimanualTeleopController:
         self._fk_ry_table: torch.Tensor | None = None  # [M]: pan=0 時の (tcp_y - pan_axis_y)
         self._fk_z_table: torch.Tensor | None = None  # [M]: pan=0 時の tcp_z
         self._fk_alpha0_table: torch.Tensor | None = None  # [M]: atan2(ry, rx)
+        self._fk_jaw_dir_z: torch.Tensor | None = None  # [M]: 爪先方向ベクトルの Z 成分（-1=真下, +1=真上）
         self._pan_axis_xy: tuple[float, float] = (0.0, 0.0)
         self._pan_sign: float = -1.0
         self._joint_limits_min: torch.Tensor | None = None  # [6]
@@ -288,11 +291,19 @@ class BimanualTeleopController:
         q_sim = torch.zeros_like(q_ordered)
         q_sim[:, all_joint_ids] = q_ordered
 
+        from isaaclab.utils.math import quat_apply
+
+        fixed_idx = robot.find_bodies("gripper")[0][0]
+        local_jaw_axis = torch.tensor([[0.0, 0.0, -1.0]], dtype=torch.float32, device=device)
+
         tcp_rel = torch.zeros((num_pts, 3), device=device)
+        jaw_dir_z = torch.zeros((num_pts,), device=device)
         for i in range(num_pts):
             robot.write_joint_position_to_sim_index(position=q_sim[i : i + 1], env_ids=env_id_0)
             env.sim.forward()
             tcp_rel[i] = compute_robot_grasp_center_w(env, "robot_left")[0] - base_w
+            q_grip = robot.data.body_quat_w.torch[0:1, fixed_idx]
+            jaw_dir_z[i] = quat_apply(q_grip, local_jaw_axis)[0, 2]
 
         robot.write_joint_position_to_sim_index(position=saved_q, env_ids=env_id_0)
         env.sim.forward()
@@ -307,6 +318,7 @@ class BimanualTeleopController:
         self._fk_ry_table = ry
         self._fk_z_table = valid_tcp[:, 2]
         self._fk_alpha0_table = torch.atan2(ry, rx)
+        self._fk_jaw_dir_z = jaw_dir_z[valid]
 
         # 4. 実測の物理到達範囲に合わせてワークスペース境界を自動拡張
         r_max = float(torch.hypot(rx, ry).max().item())
@@ -369,6 +381,10 @@ class BimanualTeleopController:
             score = pos_dists + self.cfg.ik_continuity_weight * joint_step
         else:
             score = pos_dists
+
+        # 同じ手先位置に到達できる姿勢が複数ある場合、爪が空を向かず自然な下向き把持姿勢を優先する
+        if self._fk_jaw_dir_z is not None and self.cfg.ik_downward_weight > 0.0:
+            score = score + self.cfg.ik_downward_weight * (self._fk_jaw_dir_z - self.cfg.ik_preferred_jaw_z) ** 2
 
         # 最適姿勢と同じ姿勢ブランチ内の近傍点だけで滑らかにガウス補間（異なるブランチの平均化を防止）
         best_idx = int(torch.argmin(score).item())

@@ -43,6 +43,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", type=str, default="127.0.0.1", help="PS5 クライアント待ち受けホスト")
     parser.add_argument("--port", type=int, default=8765, help="PS5 クライアント待ち受け TCP ポート")
     parser.add_argument("--output", type=str, default=_default_output_path(), help="保存先 HDF5 パス")
+    parser.add_argument(
+        "--task-prompt",
+        type=str,
+        default="Pick up the blue balls and place them into the box",
+        help="VLA 学習用に HDF5 へ記録するタスク言語指示テキスト",
+    )
+    parser.add_argument(
+        "--min-save-steps",
+        type=int,
+        default=30,
+        help="誤保存（ボタン二度押し等）を防ぐ最小ステップ数（既定: 30 = 0.5秒）",
+    )
     parser.add_argument("--no-cameras", action="store_true", help="3カメラ（俯瞰・左右手首）を無効化して軽量動作する")
     parser.add_argument("--no-camera-preview", action="store_true", help="3カメラ同時ライブモニターウィンドウを表示しない")
     parser.add_argument("--no-record", action="store_true", help="HDF5 へ録画せずテレオペ操作のみ行う")
@@ -153,12 +165,21 @@ def main(argv: list[str] | None = None) -> int:
     record_enabled = not args.no_record
     record_cameras = not args.no_cameras
     recorder = (
-        BimanualDemoRecorder(output_path=Path(args.output), control_hz=60, record_cameras=record_cameras)
+        BimanualDemoRecorder(
+            output_path=Path(args.output),
+            control_hz=60,
+            record_cameras=record_cameras,
+            default_task=args.task_prompt,
+            min_steps=args.min_save_steps,
+        )
         if record_enabled
         else None
     )
     if recorder is not None:
-        print(f"[Teleop] HDF5 保存先: {recorder.output_path} (カメラ録画={'ON' if record_cameras else 'OFF'})")
+        print(
+            f"[Teleop] HDF5 保存先: {recorder.output_path} "
+            f"(カメラ録画={'ON' if record_cameras else 'OFF'}, task='{args.task_prompt}')"
+        )
 
     preview: LiveCameraPreviewWindow | None = None
     if record_cameras and not args.no_camera_preview:
@@ -203,7 +224,13 @@ def main(argv: list[str] | None = None) -> int:
                             print("\n[Teleop] 両腕をホーム姿勢へ復帰")
                         elif ev == "save":
                             if recorder is not None:
-                                demo_name = recorder.save_episode(success=True)
+                                demo_name = recorder.save_episode(success=True, task=args.task_prompt)
+                                if demo_name is None:
+                                    print(
+                                        f"\n[Teleop] ステップ不足のため保存をスキップしました "
+                                        f"({recorder.current_steps} < {recorder.min_steps} steps)"
+                                    )
+                                    continue
                                 print(
                                     f"\n[Teleop] エピソード保存完了: {demo_name} "
                                     f"(累計 {recorder.saved_episodes} 本) → 環境リセット"

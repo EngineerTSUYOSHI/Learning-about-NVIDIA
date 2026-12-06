@@ -43,12 +43,16 @@ class BimanualDemoRecorder:
         record_cameras: bool = True,
         compression: str | None = "gzip",
         compression_opts: int = 2,
+        default_task: str = "Pick up the blue balls and place them into the box",
+        min_steps: int = 1,
     ) -> None:
         self.output_path = Path(output_path)
         self.control_hz = int(control_hz)
         self.record_cameras = bool(record_cameras)
         self.compression = compression
         self.compression_opts = int(compression_opts)
+        self.default_task = str(default_task)
+        self.min_steps = max(int(min_steps), 1)
 
         self._episode_count: int = 0
         self._buffer: dict[str, list[np.ndarray]] = {}
@@ -115,24 +119,35 @@ class BimanualDemoRecorder:
                     arr = arr[..., :3]
                 self._image_buffer.setdefault(cam_name, []).append(arr)
 
-    def save_episode(self, success: bool = True, metadata: dict[str, Any] | None = None) -> str | None:
+    def save_episode(
+        self,
+        success: bool = True,
+        task: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        force: bool = False,
+    ) -> str | None:
         """バッファ内のエピソードを HDF5 へ追記保存し、保存したグループ名（例: ``demo_0``）を返す。"""
         if self.current_steps == 0:
+            return None
+        if not force and self.current_steps < self.min_steps:
             return None
 
         h5py = _import_h5py()
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
 
+        task_text = str(task if task is not None else self.default_task)
         demo_name = f"demo_{self._episode_count}"
         with h5py.File(self.output_path, "a") as h5f:
             data_grp = h5f.require_group("data")
             data_grp.attrs["control_hz"] = self.control_hz
             data_grp.attrs["record_cameras"] = self.record_cameras
+            data_grp.attrs["default_task"] = self.default_task
 
             ep_grp = data_grp.create_group(demo_name)
             ep_grp.attrs["num_steps"] = self.current_steps
             ep_grp.attrs["control_hz"] = self.control_hz
             ep_grp.attrs["success"] = bool(success)
+            ep_grp.attrs["task"] = task_text
             if metadata:
                 for k, v in metadata.items():
                     ep_grp.attrs[k] = v

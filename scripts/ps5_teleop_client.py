@@ -80,6 +80,7 @@ def build_remote_ssh_command(
     ssh_key: str | None = None,
     remote_dir: str = "~/isaac/Learning-about-NVIDIA",
     output: str | None = None,
+    task_prompt: str | None = None,
     visualizer: str = "newton",
     display: str | None = None,
     presets: str = "newton_mjwarp,newton_renderer",
@@ -99,6 +100,8 @@ def build_remote_ssh_command(
     ]
     if output:
         teleop_argv.extend(["--output", output])
+    if task_prompt:
+        teleop_argv.extend(["--task-prompt", task_prompt])
     if no_cameras:
         teleop_argv.append("--no-cameras")
     if no_record:
@@ -425,6 +428,12 @@ def main(argv: list[str] | None = None) -> int:
         help="EC2 側の HDF5 保存先（未指定時は日時付き自動ファイル名）",
     )
     ssh_group.add_argument(
+        "--task-prompt",
+        type=str,
+        default=None,
+        help="VLA 学習用に HDF5 へ記録するタスク言語指示テキスト",
+    )
+    ssh_group.add_argument(
         "--visualizer",
         type=str,
         default="newton",
@@ -464,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
             ssh_key=args.ssh_key,
             remote_dir=args.remote_dir,
             output=args.output,
+            task_prompt=args.task_prompt,
             visualizer=args.visualizer,
             display=args.display,
             presets=args.presets,
