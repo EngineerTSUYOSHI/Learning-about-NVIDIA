@@ -94,6 +94,7 @@ class TeleopStateReceiver:
         }
         self._pending_events: list[str] = []
         self._last_rx_time: float = 0.0
+        self._rx_count: int = 0
         self._connected: bool = False
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
@@ -109,6 +110,11 @@ class TeleopStateReceiver:
     def is_connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    @property
+    def rx_count(self) -> int:
+        with self._lock:
+            return self._rx_count
 
     def start(self) -> None:
         """バックグラウンド受信スレッドを起動する。"""
@@ -165,6 +171,7 @@ class TeleopStateReceiver:
                 self._prev_buttons[key] = pressed
             self._state = new_state
             self._last_rx_time = time.monotonic()
+            self._rx_count += 1
 
     def _serve_loop(self) -> None:
         assert self._server_sock is not None
@@ -200,7 +207,15 @@ class TeleopStateReceiver:
                             st = DualSenseState.from_json_line(line)
                             self._update_state(st)
                         except (ValueError, KeyError):
+                            # ブラウザからの HTTP リクエスト等の不正接続で待ち受けが詰まるのを防ぐ
+                            if line.lstrip().startswith((b"GET ", b"POST ", b"HEAD ", b"HTTP/")):
+                                print("[TeleopReceiver] HTTP 等非対応の接続を検出したため切断します")
+                                conn.close()
+                                break
                             continue
+                    else:
+                        continue
+                    break
             except OSError:
                 pass
             finally:

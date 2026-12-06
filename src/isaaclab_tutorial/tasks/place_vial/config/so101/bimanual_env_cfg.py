@@ -94,13 +94,16 @@ def _bimanual_renderer_cfg() -> MultiBackendRendererCfg:
 
 def reset_bimanual_balls(
     env: ManagerBasedRLEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice | None,
     jitter_xy: float = 0.025,
 ) -> None:
     """双腕作業エリア（左右2個ずつ）へボールを配置する。"""
     device = env.device
-    origins = env.scene.env_origins[env_ids]
-    n = len(env_ids)
+    if env_ids is None:
+        env_ids = slice(None)
+    ids = torch.arange(env.num_envs, device=device)[env_ids] if isinstance(env_ids, slice) else env_ids
+    origins = env.scene.env_origins[ids]
+    n = len(ids)
     ball_z = float(mdp.BALL_REST_HEIGHT)
 
     for idx, name in enumerate(BIMANUAL_BALL_NAMES):
@@ -118,8 +121,8 @@ def reset_bimanual_balls(
         # XYZW 単位クォータニオン
         pose[:, 6] = 1.0
         vel = torch.zeros((n, 6), device=device)
-        ball.write_root_pose_to_sim(pose, env_ids=env_ids)
-        ball.write_root_velocity_to_sim(vel, env_ids=env_ids)
+        ball.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids)
+        ball.write_root_velocity_to_sim_index(root_velocity=vel, env_ids=ids)
 
 
 def _make_bimanual_robot_cfg(prim_path: str, pos: tuple[float, float, float]):

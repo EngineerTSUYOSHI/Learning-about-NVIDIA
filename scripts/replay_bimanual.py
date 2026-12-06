@@ -77,14 +77,14 @@ def main(argv: list[str] | None = None) -> int:
             zero_vel = torch.zeros((1, 6), dtype=torch.float32, device=device)
             box_p0 = torch.tensor(ep["box_pose"][0], dtype=torch.float32, device=device).unsqueeze(0)
             box_p0[:, :3] += origins
-            env.scene["box"].write_root_pose_to_sim(box_p0, env_ids=env_ids)
-            env.scene["box"].write_root_velocity_to_sim(zero_vel, env_ids=env_ids)
+            env.scene["box"].write_root_pose_to_sim_index(root_pose=box_p0, env_ids=env_ids)
+            env.scene["box"].write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=env_ids)
 
             for idx, name in enumerate(BIMANUAL_BALL_NAMES):
                 b_p0 = torch.tensor(ep["balls_pose"][0, idx], dtype=torch.float32, device=device).unsqueeze(0)
                 b_p0[:, :3] += origins
-                env.scene[name].write_root_pose_to_sim(b_p0, env_ids=env_ids)
-                env.scene[name].write_root_velocity_to_sim(zero_vel, env_ids=env_ids)
+                env.scene[name].write_root_pose_to_sim_index(root_pose=b_p0, env_ids=env_ids)
+                env.scene[name].write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=env_ids)
 
             for robot_name, q_key in (("robot_left", "left_joint_pos"), ("robot_right", "right_joint_pos")):
                 robot = env.scene[robot_name]

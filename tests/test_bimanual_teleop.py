@@ -119,3 +119,65 @@ def test_demo_recorder_hdf5_roundtrip(tmp_path):
     assert loaded["attrs"]["control_hz"] == 60
     assert loaded["attrs"]["success"]
     assert set(loaded["camera_names"]) == {"overhead", "left_wrist", "right_wrist"}
+
+
+@pytest.mark.unit
+def test_build_remote_ssh_command_cross_platform():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "ps5_teleop_client.py"
+    spec = importlib.util.spec_from_file_location("ps5_teleop_client_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cmd = mod.build_remote_ssh_command(
+        ssh_target="ubuntu@13.197.136.98",
+        port=8765,
+        ssh_key="~/.ssh/isaac-sim-dev.pem",
+        remote_dir="~/isaac/Learning-about-NVIDIA",
+        output="demos/test_run.hdf5",
+        visualizer="newton",
+        no_cameras=True,
+    )
+    assert cmd[0] == "ssh"
+    assert "-tt" in cmd
+    assert "-L" in cmd and "8765:127.0.0.1:8765" in cmd
+    assert "-i" in cmd
+    assert cmd[-2] == "ubuntu@13.197.136.98"
+    remote_cmd = cmd[-1]
+    assert 'cd "$HOME"/isaac/Learning-about-NVIDIA && exec uv run python scripts/teleop_bimanual.py' in remote_cmd
+    assert "--output demos/test_run.hdf5" in remote_cmd
+    assert "--visualizer newton" in remote_cmd
+    assert "--no-cameras" in remote_cmd
+    assert "presets=newton_mjwarp,newton_renderer" in remote_cmd
+    assert 'export PATH="$HOME/.local/bin:$PATH"' in remote_cmd
+    assert "/tmp/.X11-unix/X*" in remote_cmd
+
+
+@pytest.mark.unit
+def test_tcp_receiver_rejects_http_and_counts_rx():
+    receiver = TeleopStateReceiver(host="127.0.0.1", port=0)
+    receiver.start()
+    try:
+        # 不正な HTTP 接続は即切断され、後続の正規 PS5 クライアントをブロックしない
+        bad = socket.create_connection(("127.0.0.1", receiver.bound_port), timeout=2.0)
+        try:
+            bad.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n\r\n")
+            time.sleep(0.1)
+        finally:
+            bad.close()
+
+        good = socket.create_connection(("127.0.0.1", receiver.bound_port), timeout=2.0)
+        try:
+            good.sendall(DualSenseState(lx=0.5, ly=0.25).to_json_line())
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and receiver.rx_count < 1:
+                time.sleep(0.02)
+            assert receiver.rx_count >= 1
+            assert receiver.get_state().lx == pytest.approx(0.5)
+        finally:
+            good.close()
+    finally:
+        receiver.stop()

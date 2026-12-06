@@ -236,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
                     # 1秒ごとにステータス表示
                     now = time.monotonic()
                     if now - last_status_t >= 1.0:
-                        conn_str = "接続中" if receiver.is_connected else "未接続"
+                        conn_str = f"接続中(rx={receiver.rx_count})" if receiver.is_connected else "未接続"
                         pause_str = " [一時停止]" if controller.paused else ""
                         rec_str = (
                             f" | 録画中={recorder.current_steps} steps (保存済={recorder.saved_episodes})"
