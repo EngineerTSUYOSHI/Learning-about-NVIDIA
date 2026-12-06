@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -26,6 +28,7 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import CameraCfg
 from isaaclab.sim import PinholeCameraCfg
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 from isaaclab.utils.configclass import configclass
 from isaaclab.visualizers import VisualizerCfg
 
@@ -137,6 +140,72 @@ def _make_bimanual_robot_cfg(prim_path: str, pos: tuple[float, float, float]):
     )
 
 
+# NVIDIA 公式倉庫 USD プリセット
+WAREHOUSE_USD_URL: str = f"{ISAAC_NUCLEUS_DIR}/Environments/Simple_Warehouse/warehouse.usd"
+WAREHOUSE_FORKLIFTS_USD_URL: str = f"{ISAAC_NUCLEUS_DIR}/Environments/Simple_Warehouse/warehouse_with_forklifts.usd"
+DEFAULT_WAREHOUSE_POS: tuple[float, float, float] = (0.0, 0.0, -0.78)
+
+
+def resolve_warehouse_settings() -> tuple[str | None, tuple[float, float, float], tuple[float, float, float, float]]:
+    """環境変数 ``BIMANUAL_WAREHOUSE_USD`` / ``BIMANUAL_WAREHOUSE_POS`` / ``BIMANUAL_WAREHOUSE_YAW_DEG`` を解決する。
+
+    - 未指定 / ``default`` / ``warehouse``: NVIDIA 公式 ``Simple_Warehouse/warehouse.usd``
+    - ``forklifts``: NVIDIA 公式 ``Simple_Warehouse/warehouse_with_forklifts.usd``
+    - ``none`` / ``off`` / ``0``: 背景なし（最軽量 60 FPS）
+    - それ以外: ローカルの独自 USD パス（例: ``local/company_warehouse/scene.usd``）または URL
+    """
+    raw = os.environ.get("BIMANUAL_WAREHOUSE_USD", "default").strip()
+    lower = raw.lower()
+    if lower in ("none", "off", "0", "false", ""):
+        usd_path: str | None = None
+    elif lower in ("default", "warehouse"):
+        usd_path = WAREHOUSE_USD_URL
+    elif lower in ("forklifts", "warehouse_with_forklifts"):
+        usd_path = WAREHOUSE_FORKLIFTS_USD_URL
+    elif "://" in raw:
+        usd_path = raw
+    else:
+        p = Path(raw).expanduser()
+        usd_path = str(p.resolve()) if p.exists() else str(p)
+
+    pos = DEFAULT_WAREHOUSE_POS
+    raw_pos = os.environ.get("BIMANUAL_WAREHOUSE_POS", "").strip()
+    if raw_pos:
+        parts = [float(tok.strip()) for tok in raw_pos.split(",")]
+        if len(parts) != 3:
+            raise ValueError(f"BIMANUAL_WAREHOUSE_POS は 'x,y,z' の 3 数値で指定してください: {raw_pos}")
+        pos = (parts[0], parts[1], parts[2])
+
+    yaw_deg = float(os.environ.get("BIMANUAL_WAREHOUSE_YAW_DEG", "0.0").strip() or "0.0")
+    half_rad = 0.5 * math.radians(yaw_deg)
+    rot_xyzw = (0.0, 0.0, math.sin(half_rad), math.cos(half_rad))
+    return usd_path, pos, rot_xyzw
+
+
+def _spawn_visual_only_usd(
+    prim_path: str,
+    cfg: sim_utils.UsdFileCfg,
+    translation: tuple[float, float, float] | None = None,
+    orientation: tuple[float, float, float, float] | None = None,
+    **kwargs,
+):
+    """物理コライダを除去し、見た目専用背景として USD をスポーンする（Newton 物理負荷ゼロ）。"""
+    from pxr import Usd, UsdPhysics
+
+    from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
+
+    prim = spawn_from_usd(prim_path, cfg, translation=translation, orientation=orientation, **kwargs)
+    for child in Usd.PrimRange(prim):
+        if child.HasAPI(UsdPhysics.CollisionAPI):
+            child.RemoveAPI(UsdPhysics.CollisionAPI)
+            child.RemoveAPI(UsdPhysics.MeshCollisionAPI)
+            child.RemoveProperty("physics:collisionEnabled")
+            child.RemoveProperty("physics:approximation")
+        if child.HasAPI(UsdPhysics.RigidBodyAPI):
+            child.RemoveAPI(UsdPhysics.RigidBodyAPI)
+    return prim
+
+
 def _make_ball_cfg(prim_path: str, xy: tuple[float, float]) -> RigidObjectCfg:
     return RigidObjectCfg(
         prim_path=prim_path,
@@ -173,6 +242,23 @@ class BimanualSO101BaseSceneCfg(InteractiveSceneCfg):
         prim_path="{ENV_REGEX_NS}/Desk",
         spawn=sim_utils.UsdFileCfg(usd_path=str(DESK_USD), func=_spawn_usd_with_contact_material),
         init_state=AssetBaseCfg.InitialStateCfg(pos=(0.22, 0.0, 0.032), rot=ROBOT_BASE_ROT_XYZW),
+    )
+
+    # 机が倉庫床から浮いて見えないようにする作業台ベース（見た目専用・背景OFF時は自動無効化）
+    workbench_base: AssetBaseCfg | None = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/WorkbenchBase",
+        spawn=sim_utils.CuboidCfg(
+            size=(0.68, 0.90, 0.78),
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.18, 0.20, 0.23), roughness=0.75, metallic=0.35),
+        ),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.22, 0.0, -0.39)),
+    )
+
+    # 倉庫・作業場背景（見た目専用・物理コライダ除去済み。環境変数 BIMANUAL_WAREHOUSE_USD で切替可）
+    warehouse: AssetBaseCfg | None = AssetBaseCfg(
+        prim_path="/World/Warehouse",
+        spawn=sim_utils.UsdFileCfg(usd_path=WAREHOUSE_USD_URL, func=_spawn_visual_only_usd),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=DEFAULT_WAREHOUSE_POS),
     )
 
     light = AssetBaseCfg(
@@ -310,6 +396,17 @@ class BimanualSO101TeleopEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.physics = PhysicsCfg()
         # 両腕の後方やや上から人間の視点に近く見下ろすビューア初期視点
         self.sim.default_visualizer_cfg = VisualizerCfg(eye=(-0.22, 0.0, 0.52), lookat=(0.28, 0.0, 0.08))
+        # 環境変数 BIMANUAL_WAREHOUSE_USD / POS / YAW_DEG に応じて背景倉庫を切り替え
+        usd_path, pos, rot = resolve_warehouse_settings()
+        if usd_path is None:
+            self.scene.warehouse = None
+            self.scene.workbench_base = None
+        else:
+            self.scene.warehouse = AssetBaseCfg(
+                prim_path="/World/Warehouse",
+                spawn=sim_utils.UsdFileCfg(usd_path=usd_path, func=_spawn_visual_only_usd),
+                init_state=AssetBaseCfg.InitialStateCfg(pos=pos, rot=rot),
+            )
 
     def play_mode(self):
         super().play_mode()

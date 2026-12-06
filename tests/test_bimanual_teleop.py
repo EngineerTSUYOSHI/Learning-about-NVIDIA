@@ -138,6 +138,7 @@ def test_build_remote_ssh_command_cross_platform():
         ssh_key="~/.ssh/isaac-sim-dev.pem",
         remote_dir="~/isaac/Learning-about-NVIDIA",
         output="demos/test_run.hdf5",
+        warehouse="local/company_wh/scene.usd",
         visualizer="newton",
         no_cameras=True,
     )
@@ -148,6 +149,7 @@ def test_build_remote_ssh_command_cross_platform():
     assert cmd[-2] == "ubuntu@13.197.136.98"
     remote_cmd = cmd[-1]
     assert 'cd "$HOME"/isaac/Learning-about-NVIDIA && exec uv run python scripts/teleop_bimanual.py' in remote_cmd
+    assert "export BIMANUAL_WAREHOUSE_USD=local/company_wh/scene.usd;" in remote_cmd
     assert "--output demos/test_run.hdf5" in remote_cmd
     assert "--visualizer newton" in remote_cmd
     assert "--no-cameras" in remote_cmd
@@ -397,3 +399,38 @@ def test_bimanual_act_policy_train_save_load_and_chunk_runner(tmp_path):
         act = runner.select_action(one_state, one_imgs)
         assert act.shape == (1, 12)
         assert torch.isfinite(act).all()
+
+
+@pytest.mark.unit
+def test_resolve_warehouse_settings(monkeypatch, tmp_path):
+    from isaaclab_tutorial.tasks.place_vial.config.so101.bimanual_env_cfg import (
+        WAREHOUSE_FORKLIFTS_USD_URL,
+        WAREHOUSE_USD_URL,
+        resolve_warehouse_settings,
+    )
+
+    monkeypatch.delenv("BIMANUAL_WAREHOUSE_USD", raising=False)
+    monkeypatch.delenv("BIMANUAL_WAREHOUSE_POS", raising=False)
+    monkeypatch.delenv("BIMANUAL_WAREHOUSE_YAW_DEG", raising=False)
+    usd, pos, rot = resolve_warehouse_settings()
+    assert usd == WAREHOUSE_USD_URL
+    assert pos == (0.0, 0.0, -0.78)
+    assert rot == pytest.approx((0.0, 0.0, 0.0, 1.0))
+
+    monkeypatch.setenv("BIMANUAL_WAREHOUSE_USD", "none")
+    usd_none, _, _ = resolve_warehouse_settings()
+    assert usd_none is None
+
+    monkeypatch.setenv("BIMANUAL_WAREHOUSE_USD", "forklifts")
+    monkeypatch.setenv("BIMANUAL_WAREHOUSE_POS", "1.0, -2.5, -0.8")
+    monkeypatch.setenv("BIMANUAL_WAREHOUSE_YAW_DEG", "90")
+    usd_fk, pos_fk, rot_fk = resolve_warehouse_settings()
+    assert usd_fk == WAREHOUSE_FORKLIFTS_USD_URL
+    assert pos_fk == pytest.approx((1.0, -2.5, -0.8))
+    assert rot_fk == pytest.approx((0.0, 0.0, 0.70710678, 0.70710678), abs=1e-5)
+
+    custom_usd = tmp_path / "company_warehouse.usd"
+    custom_usd.write_text("#usda 1.0\n", encoding="utf-8")
+    monkeypatch.setenv("BIMANUAL_WAREHOUSE_USD", str(custom_usd))
+    usd_custom, _, _ = resolve_warehouse_settings()
+    assert usd_custom == str(custom_usd.resolve())

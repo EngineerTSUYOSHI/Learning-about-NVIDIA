@@ -81,6 +81,7 @@ def build_remote_ssh_command(
     remote_dir: str = "~/isaac/Learning-about-NVIDIA",
     output: str | None = None,
     task_prompt: str | None = None,
+    warehouse: str | None = None,
     visualizer: str = "newton",
     display: str | None = None,
     presets: str = "newton_mjwarp,newton_renderer",
@@ -123,11 +124,13 @@ def build_remote_ssh_command(
             "fi"
         )
 
+    warehouse_export = f"export BIMANUAL_WAREHOUSE_USD={shlex.quote(warehouse)}; " if warehouse else ""
     remote_script = (
         'export PATH="$HOME/.local/bin:$PATH"; '
         f"{display_setup}; "
         'if [ -z "$XAUTHORITY" ] && [ -f "/run/user/$(id -u)/gdm/Xauthority" ]; then '
         'export XAUTHORITY="/run/user/$(id -u)/gdm/Xauthority"; fi; '
+        f"{warehouse_export}"
         f"cd {_posix_cd_expr(remote_dir)} && "
         "exec " + " ".join(shlex.quote(tok) for tok in teleop_argv)
     )
@@ -434,6 +437,12 @@ def main(argv: list[str] | None = None) -> int:
         help="VLA 学習用に HDF5 へ記録するタスク言語指示テキスト",
     )
     ssh_group.add_argument(
+        "--warehouse",
+        type=str,
+        default=None,
+        help="EC2 側の背景 USD 切替（例: none / default / forklifts / local/my_warehouse/scene.usd）",
+    )
+    ssh_group.add_argument(
         "--visualizer",
         type=str,
         default="newton",
@@ -474,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
             remote_dir=args.remote_dir,
             output=args.output,
             task_prompt=args.task_prompt,
+            warehouse=args.warehouse,
             visualizer=args.visualizer,
             display=args.display,
             presets=args.presets,
