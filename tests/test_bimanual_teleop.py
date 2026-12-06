@@ -272,3 +272,128 @@ def test_recorder_task_prompt_and_min_steps_guard(tmp_path):
     assert rec.save_episode(success=True, task="Put blue balls in box") == "demo_0"
     loaded = load_episode(out, episode_index=0)
     assert loaded["attrs"]["task"] == "Put blue balls in box"
+
+
+@pytest.mark.unit
+def test_convert_hdf5_to_lerobot_dataset(tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("imageio")
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    import pyarrow.parquet as pq
+
+    h5_path = tmp_path / "demos.hdf5"
+    rec = BimanualDemoRecorder(output_path=h5_path, control_hz=60, record_cameras=True)
+    for step in range(4):
+        rec.record_step(
+            left_joint_pos=np.full(6, 0.1 * step, dtype=np.float32),
+            left_joint_vel=np.zeros(6, dtype=np.float32),
+            right_joint_pos=np.full(6, -0.1 * step, dtype=np.float32),
+            right_joint_vel=np.zeros(6, dtype=np.float32),
+            left_ee_pos=np.zeros(3, dtype=np.float32),
+            right_ee_pos=np.zeros(3, dtype=np.float32),
+            box_pose=np.zeros(7, dtype=np.float32),
+            balls_pose=np.zeros((4, 7), dtype=np.float32),
+            action=np.full(12, 0.05 * step, dtype=np.float32),
+            images={
+                "overhead": np.full((32, 48, 3), 80, dtype=np.uint8),
+                "left_wrist": np.full((32, 48, 3), 120, dtype=np.uint8),
+                "right_wrist": np.full((32, 48, 3), 160, dtype=np.uint8),
+            },
+        )
+    rec.save_episode(success=True, task="Pack blue balls")
+
+    # 1 step の極短エピソードは min_steps=3 でスキップされることも検証
+    rec.record_step(
+        left_joint_pos=np.zeros(6, dtype=np.float32),
+        left_joint_vel=np.zeros(6, dtype=np.float32),
+        right_joint_pos=np.zeros(6, dtype=np.float32),
+        right_joint_vel=np.zeros(6, dtype=np.float32),
+        left_ee_pos=np.zeros(3, dtype=np.float32),
+        right_ee_pos=np.zeros(3, dtype=np.float32),
+        box_pose=np.zeros(7, dtype=np.float32),
+        balls_pose=np.zeros((4, 7), dtype=np.float32),
+        action=np.zeros(12, dtype=np.float32),
+        images={
+            "overhead": np.zeros((32, 48, 3), dtype=np.uint8),
+            "left_wrist": np.zeros((32, 48, 3), dtype=np.uint8),
+            "right_wrist": np.zeros((32, 48, 3), dtype=np.uint8),
+        },
+    )
+    rec.save_episode(success=True, task="Pack blue balls")
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "convert_hdf5_to_lerobot.py"
+    spec = importlib.util.spec_from_file_location("convert_hdf5_to_lerobot_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_dir = tmp_path / "lerobot_ds"
+    info = mod.convert_hdf5_to_lerobot([h5_path], out_dir, min_steps=3)
+    assert info["codebase_version"] == "v2.1"
+    assert info["total_episodes"] == 1
+    assert info["total_frames"] == 4
+    assert info["fps"] == 60
+    assert (out_dir / "meta" / "info.json").exists()
+    assert (out_dir / "meta" / "tasks.jsonl").exists()
+    assert (out_dir / "meta" / "episodes.jsonl").exists()
+    assert (out_dir / "meta" / "episodes_stats.jsonl").exists()
+
+    table = pq.read_table(out_dir / "data" / "chunk-000" / "episode_000000.parquet")
+    assert table.num_rows == 4
+    assert "observation.state" in table.column_names
+    assert "action" in table.column_names
+    for cam in ("overhead", "left_wrist", "right_wrist"):
+        mp4 = out_dir / "videos" / "chunk-000" / f"observation.images.{cam}" / "episode_000000.mp4"
+        assert mp4.exists() and mp4.stat().st_size > 0
+    tasks_lines = (out_dir / "meta" / "tasks.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert json.loads(tasks_lines[0])["task"] == "Pack blue balls"
+
+
+@pytest.mark.unit
+def test_bimanual_act_policy_train_save_load_and_chunk_runner(tmp_path):
+    import torch
+
+    from isaaclab_tutorial.teleop.act_policy import (
+        ActionChunkRunner,
+        BimanualACTConfig,
+        BimanualACTPolicy,
+        load_act_checkpoint,
+        save_act_checkpoint,
+    )
+
+    cfg = BimanualACTConfig(
+        chunk_size=6,
+        d_model=64,
+        nhead=4,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=128,
+        latent_dim=8,
+        image_size=(64, 64),
+        pretrained_backbone=False,
+    )
+    policy = BimanualACTPolicy(cfg)
+    state = torch.randn(2, 12)
+    actions = torch.randn(2, 6, 12)
+    images = {cam: torch.randint(0, 255, (2, 64, 64, 3), dtype=torch.uint8) for cam in cfg.camera_names}
+
+    losses = policy.compute_loss(state, images, actions)
+    assert torch.isfinite(losses["loss"])
+    losses["loss"].backward()
+
+    ckpt_path = tmp_path / "act.pt"
+    save_act_checkpoint(ckpt_path, policy, step=10)
+    loaded_policy, meta = load_act_checkpoint(ckpt_path, device="cpu")
+    assert meta["step"] == 10
+
+    runner = ActionChunkRunner(loaded_policy, query_interval=3, temporal_ensemble=True)
+    one_state = state[:1]
+    one_imgs = {k: v[:1] for k, v in images.items()}
+    for _ in range(5):
+        act = runner.select_action(one_state, one_imgs)
+        assert act.shape == (1, 12)
+        assert torch.isfinite(act).all()

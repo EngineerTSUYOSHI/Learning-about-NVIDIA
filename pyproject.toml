@@ -17,6 +17,7 @@ dependencies = [
     "imageio>=2.38.1",
     "imageio-ffmpeg>=0.6.0",
     "isaaclab==3.0.0",
+    "pyarrow>=26.0.1",
     "torch==2.11.0",
     "torchvision==0.26.0",
 ]
