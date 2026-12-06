@@ -181,3 +181,44 @@ def test_tcp_receiver_rejects_http_and_counts_rx():
             good.close()
     finally:
         receiver.stop()
+
+
+@pytest.mark.unit
+def test_export_bimanual_video_mp4(tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("imageio")
+    import importlib.util
+    from pathlib import Path
+
+    h5_path = tmp_path / "mini.hdf5"
+    rec = BimanualDemoRecorder(output_path=h5_path, control_hz=30, record_cameras=True)
+    for step in range(4):
+        rec.record_step(
+            left_joint_pos=np.zeros(6, dtype=np.float32),
+            left_joint_vel=np.zeros(6, dtype=np.float32),
+            right_joint_pos=np.zeros(6, dtype=np.float32),
+            right_joint_vel=np.zeros(6, dtype=np.float32),
+            left_ee_pos=np.zeros(3, dtype=np.float32),
+            right_ee_pos=np.zeros(3, dtype=np.float32),
+            box_pose=np.zeros(7, dtype=np.float32),
+            balls_pose=np.zeros((4, 7), dtype=np.float32),
+            action=np.zeros(12, dtype=np.float32),
+            images={
+                "left_wrist": np.full((64, 80, 3), step * 40, dtype=np.uint8),
+                "overhead": np.full((64, 80, 3), 100, dtype=np.uint8),
+                "right_wrist": np.full((64, 80, 3), 200, dtype=np.uint8),
+            },
+        )
+    rec.save_episode(success=True)
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "export_bimanual_video.py"
+    spec = importlib.util.spec_from_file_location("export_bimanual_video_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_mp4 = tmp_path / "mini_demo_0.mp4"
+    result = mod.export_episode_to_mp4(h5_path, "demo_0", out_mp4)
+    assert result == out_mp4
+    assert out_mp4.exists()
+    assert out_mp4.stat().st_size > 0
