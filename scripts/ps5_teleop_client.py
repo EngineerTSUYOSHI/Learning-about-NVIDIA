@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import socket
@@ -54,14 +55,76 @@ def _resolve_axis_preset(preset: str) -> str:
     return "mac"
 
 
-def _axis_presets(preset: str) -> dict[str, int]:
-    """OS/ドライバごとの DualSense 軸番号プリセットを返す。"""
+def _controller_presets(preset: str) -> tuple[dict[str, int], dict[str, int]]:
+    """OS / ドライバごとの DualSense (軸マップ, ボタンマップ) プリセットを返す。"""
     resolved = _resolve_axis_preset(preset)
     if resolved == "linux":
         # Linux evdev / SDL2 でよくある配置
-        return {"lx": 0, "ly": 1, "l2": 2, "rx": 3, "ry": 4, "r2": 5}
-    # macOS / Windows の pygame (SDL2) 標準 DualSense 配置
-    return {"lx": 0, "ly": 1, "rx": 2, "ry": 3, "l2": 4, "r2": 5}
+        axes = {"lx": 0, "ly": 1, "l2": 2, "rx": 3, "ry": 4, "r2": 5}
+        buttons = {
+            "cross": 0,
+            "triangle": 2,
+            "l1": 4,
+            "r1": 5,
+            "create": 8,
+            "options": 9,
+            "ps": 10,
+            "dpad_up": -1,
+            "dpad_down": -1,
+            "touchpad": 13,
+        }
+        return axes, buttons
+    if resolved == "windows_dinput":
+        # Windows DirectInput / 一部 Bluetooth ドライバでの DualSense 配置
+        axes = {"lx": 0, "ly": 1, "rx": 2, "l2": 3, "r2": 4, "ry": 5}
+        buttons = {
+            "cross": 1,
+            "triangle": 3,
+            "l1": 4,
+            "r1": 5,
+            "create": 8,
+            "options": 9,
+            "ps": 12,
+            "touchpad": 13,
+            "dpad_up": -1,
+            "dpad_down": -1,
+        }
+        return axes, buttons
+    # macOS / Windows (SDL2 GameController・HIDAPI) の標準 DualSense 配置
+    axes = {"lx": 0, "ly": 1, "rx": 2, "ry": 3, "l2": 4, "r2": 5}
+    buttons = {
+        "cross": 0,
+        "triangle": 3,
+        "create": 4,
+        "ps": 5,
+        "options": 6,
+        "l1": 9,
+        "r1": 10,
+        "dpad_up": 11,
+        "dpad_down": 12,
+        "touchpad": 15,
+    }
+    return axes, buttons
+
+
+def _axis_presets(preset: str) -> dict[str, int]:
+    """互換ヘルパー: 軸マップのみ返す。"""
+    return _controller_presets(preset)[0]
+
+
+def load_controller_mapping(
+    preset: str,
+    mapping_file: str | Path | None = None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """プリセットをベースに、任意 JSON マッピングファイルで軸・ボタン番号を上書きする。"""
+    axes, buttons = _controller_presets(preset)
+    if mapping_file is not None:
+        raw = json.loads(Path(mapping_file).expanduser().read_text(encoding="utf-8"))
+        for k, v in raw.get("axes", {}).items():
+            axes[str(k)] = int(v)
+        for k, v in raw.get("buttons", {}).items():
+            buttons[str(k)] = int(v)
+    return axes, buttons
 
 
 def _posix_cd_expr(remote_dir: str) -> str:
@@ -82,6 +145,8 @@ def build_remote_ssh_command(
     output: str | None = None,
     task_prompt: str | None = None,
     warehouse: str | None = None,
+    warehouse_pos: str | None = None,
+    warehouse_yaw: float | None = None,
     visualizer: str = "newton",
     display: str | None = None,
     presets: str = "newton_mjwarp,newton_renderer",
@@ -115,22 +180,35 @@ def build_remote_ssh_command(
     if display:
         display_setup = f"export DISPLAY={shlex.quote(display)}"
     else:
+        # GDM の :0（別ユーザー所有）より先に、ログイン中ユーザー所有の X ソケット（DCV の :1 等）を優先検出
         display_setup = (
             'if [ -z "$DISPLAY" ]; then '
             "for _s in /tmp/.X11-unix/X*; do "
-            '[ -S "$_s" ] && export DISPLAY=":${_s##*/X}" && break; '
+            '[ -S "$_s" ] && [ -O "$_s" ] && export DISPLAY=":${_s##*/X}" && break; '
             "done; "
+            'if [ -z "$DISPLAY" ] && [ -S /tmp/.X11-unix/X1 ]; then export DISPLAY=:1; fi; '
+            'if [ -z "$DISPLAY" ]; then '
+            "for _s in /tmp/.X11-unix/X*; do "
+            '[ -S "$_s" ] && export DISPLAY=":${_s##*/X}" && break; '
+            "done; fi; "
             'export DISPLAY="${DISPLAY:-:1}"; '
             "fi"
         )
 
-    warehouse_export = f"export BIMANUAL_WAREHOUSE_USD={shlex.quote(warehouse)}; " if warehouse else ""
+    env_exports: list[str] = []
+    if warehouse is not None:
+        env_exports.append(f"export BIMANUAL_WAREHOUSE_USD={shlex.quote(warehouse)}; ")
+    if warehouse_pos:
+        env_exports.append(f"export BIMANUAL_WAREHOUSE_POS={shlex.quote(warehouse_pos)}; ")
+    if warehouse_yaw is not None:
+        env_exports.append(f"export BIMANUAL_WAREHOUSE_YAW_DEG={shlex.quote(str(warehouse_yaw))}; ")
+
     remote_script = (
         'export PATH="$HOME/.local/bin:$PATH"; '
         f"{display_setup}; "
         'if [ -z "$XAUTHORITY" ] && [ -f "/run/user/$(id -u)/gdm/Xauthority" ]; then '
         'export XAUTHORITY="/run/user/$(id -u)/gdm/Xauthority"; fi; '
-        f"{warehouse_export}"
+        f"{''.join(env_exports)}"
         f"cd {_posix_cd_expr(remote_dir)} && "
         "exec " + " ".join(shlex.quote(tok) for tok in teleop_argv)
     )
@@ -241,13 +319,13 @@ class _RemoteTeleopLauncher:
 
 
 def _safe_axis(js, idx: int, default: float = 0.0) -> float:
-    if idx < js.get_numaxes():
+    if 0 <= idx < js.get_numaxes():
         return float(js.get_axis(idx))
     return default
 
 
 def _safe_button(js, idx: int) -> bool:
-    if idx < js.get_numbuttons():
+    if 0 <= idx < js.get_numbuttons():
         return bool(js.get_button(idx))
     return False
 
@@ -257,7 +335,7 @@ def _trigger_to_unit(raw: float) -> float:
     return min(max((raw + 1.0) * 0.5, 0.0), 1.0)
 
 
-def _read_dualsense(js, axes_map: dict[str, int]) -> DualSenseState:
+def _read_dualsense(js, axes_map: dict[str, int], buttons_map: dict[str, int]) -> DualSenseState:
     """pygame Joystick から DualSenseState を読み取る。"""
     lx = _safe_axis(js, axes_map["lx"])
     ly = -_safe_axis(js, axes_map["ly"])  # 上倒しを +1.0 に反転
@@ -266,17 +344,16 @@ def _read_dualsense(js, axes_map: dict[str, int]) -> DualSenseState:
     l2 = _trigger_to_unit(_safe_axis(js, axes_map["l2"], default=-1.0))
     r2 = _trigger_to_unit(_safe_axis(js, axes_map["r2"], default=-1.0))
 
-    # macOS SDL2 DualSense 標準ボタン番号
-    btn_cross = _safe_button(js, 0)
-    btn_triangle = _safe_button(js, 3)
-    btn_create = _safe_button(js, 4)
-    btn_ps = _safe_button(js, 5)
-    btn_options = _safe_button(js, 6)
-    btn_l1 = _safe_button(js, 9)
-    btn_r1 = _safe_button(js, 10)
-    btn_dpad_up = _safe_button(js, 11)
-    btn_dpad_down = _safe_button(js, 12)
-    btn_touchpad = _safe_button(js, 15)
+    btn_cross = _safe_button(js, buttons_map["cross"])
+    btn_triangle = _safe_button(js, buttons_map["triangle"])
+    btn_create = _safe_button(js, buttons_map["create"])
+    btn_ps = _safe_button(js, buttons_map["ps"])
+    btn_options = _safe_button(js, buttons_map["options"])
+    btn_l1 = _safe_button(js, buttons_map["l1"])
+    btn_r1 = _safe_button(js, buttons_map["r1"])
+    btn_dpad_up = _safe_button(js, buttons_map.get("dpad_up", -1))
+    btn_dpad_down = _safe_button(js, buttons_map.get("dpad_down", -1))
+    btn_touchpad = _safe_button(js, buttons_map.get("touchpad", -1))
 
     dpad_y = (1 if btn_dpad_up else 0) - (1 if btn_dpad_down else 0)
     if dpad_y == 0 and js.get_numhats() > 0:
@@ -397,9 +474,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hz", type=float, default=60.0, help="送信周波数 [Hz]")
     parser.add_argument(
         "--axis-preset",
-        choices=("auto", "mac", "windows", "linux"),
+        choices=("auto", "mac", "windows", "windows_dinput", "linux"),
         default="auto",
-        help="DualSense 軸番号プリセット（既定: auto）",
+        help="DualSense 軸・ボタン番号プリセット（既定: auto。Windows Bluetooth 等でズレる場合は windows_dinput）",
+    )
+    parser.add_argument(
+        "--mapping-file",
+        type=str,
+        default=None,
+        help="軸・ボタン番号を任意に上書きする JSON ファイルパス（例: {'axes': {...}, 'buttons': {...}}）",
     )
     parser.add_argument("--debug", action="store_true", help="EC2 へ接続せず、生軸・生ボタン番号をリアルタイム表示する")
     parser.add_argument("--keyboard", action="store_true", help="PS5 無しでキーボードから疎通テストする")
@@ -443,6 +526,18 @@ def main(argv: list[str] | None = None) -> int:
         help="EC2 側の背景 USD 切替（例: none / default / forklifts / local/my_warehouse/scene.usd）",
     )
     ssh_group.add_argument(
+        "--warehouse-pos",
+        type=str,
+        default=None,
+        help="EC2 側の倉庫背景オフセット 'x,y,z'（例: '1.5,-2.0,-0.78'）",
+    )
+    ssh_group.add_argument(
+        "--warehouse-yaw",
+        type=float,
+        default=None,
+        help="EC2 側の倉庫背景 Z 軸回転角 [deg]（例: 90）",
+    )
+    ssh_group.add_argument(
         "--visualizer",
         type=str,
         default="newton",
@@ -484,6 +579,8 @@ def main(argv: list[str] | None = None) -> int:
             output=args.output,
             task_prompt=args.task_prompt,
             warehouse=args.warehouse,
+            warehouse_pos=args.warehouse_pos,
+            warehouse_yaw=args.warehouse_yaw,
             visualizer=args.visualizer,
             display=args.display,
             presets=args.presets,
@@ -521,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
         f"[PS5 Client] 検出コントローラ: {js.get_name()} "
         f"(軸={js.get_numaxes()}, ボタン={js.get_numbuttons()}, preset={resolved_preset})"
     )
-    axes_map = _axis_presets(resolved_preset)
+    axes_map, buttons_map = load_controller_mapping(resolved_preset, args.mapping_file)
 
     if args.debug:
         print("[PS5 Client] デバッグモード（Ctrl+C で終了）")
@@ -557,7 +654,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("\n[PS5 Client] EC2 側プロセスが終了したためクライアントを終了します。")
                 return 0
             pygame.event.pump()
-            state = _read_dualsense(js, axes_map)
+            state = _read_dualsense(js, axes_map, buttons_map)
             try:
                 sock.sendall(state.to_json_line())
             except OSError:

@@ -434,3 +434,171 @@ def test_resolve_warehouse_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("BIMANUAL_WAREHOUSE_USD", str(custom_usd))
     usd_custom, _, _ = resolve_warehouse_settings()
     assert usd_custom == str(custom_usd.resolve())
+
+
+@pytest.mark.unit
+def test_recorder_append_after_deleting_earlier_demo(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    out = tmp_path / "sparse.hdf5"
+    rec = BimanualDemoRecorder(output_path=out, control_hz=60, record_cameras=False, min_steps=1)
+
+    for _ in range(2):
+        rec.record_step(
+            left_joint_pos=np.zeros(6, dtype=np.float32),
+            left_joint_vel=np.zeros(6, dtype=np.float32),
+            right_joint_pos=np.zeros(6, dtype=np.float32),
+            right_joint_vel=np.zeros(6, dtype=np.float32),
+            left_ee_pos=np.zeros(3, dtype=np.float32),
+            right_ee_pos=np.zeros(3, dtype=np.float32),
+            box_pose=np.zeros(7, dtype=np.float32),
+            balls_pose=np.zeros((4, 7), dtype=np.float32),
+            action=np.zeros(12, dtype=np.float32),
+        )
+        rec.save_episode(success=True)
+
+    # demo_0 を削除して demo_1 のみ残した状態から追記しても demo_2 が採番されて衝突しないこと
+    with h5py.File(out, "a") as h5f:
+        del h5f["data"]["demo_0"]
+
+    rec2 = BimanualDemoRecorder(output_path=out, control_hz=60, record_cameras=False, min_steps=1)
+    rec2.record_step(
+        left_joint_pos=np.ones(6, dtype=np.float32),
+        left_joint_vel=np.zeros(6, dtype=np.float32),
+        right_joint_pos=np.ones(6, dtype=np.float32),
+        right_joint_vel=np.zeros(6, dtype=np.float32),
+        left_ee_pos=np.zeros(3, dtype=np.float32),
+        right_ee_pos=np.zeros(3, dtype=np.float32),
+        box_pose=np.zeros(7, dtype=np.float32),
+        balls_pose=np.zeros((4, 7), dtype=np.float32),
+        action=np.ones(12, dtype=np.float32),
+    )
+    assert rec2.save_episode(success=True) == "demo_2"
+    with h5py.File(out, "r") as h5f:
+        assert sorted(h5f["data"].keys()) == ["demo_1", "demo_2"]
+
+
+@pytest.mark.unit
+def test_ps5_mapping_override_and_warehouse_pos_yaw(tmp_path):
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "ps5_teleop_client.py"
+    spec = importlib.util.spec_from_file_location("ps5_teleop_client_map_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # windows_dinput プリセットは mac と異なるボタン・軸配置を持つこと
+    win_axes, win_btns = mod.load_controller_mapping("windows_dinput")
+    mac_axes, mac_btns = mod.load_controller_mapping("mac")
+    assert win_axes != mac_axes
+    assert win_btns != mac_btns
+
+    # JSON マッピングファイルで任意の軸・ボタン番号を上書きできること
+    cfg_file = tmp_path / "custom_map.json"
+    cfg_file.write_text(json.dumps({"axes": {"ry": 4}, "buttons": {"options": 7}}), encoding="utf-8")
+    ov_axes, ov_btns = mod.load_controller_mapping("windows", cfg_file)
+    assert ov_axes["ry"] == 4
+    assert ov_btns["options"] == 7
+
+    cmd = mod.build_remote_ssh_command(
+        ssh_target="ec2-isaac",
+        warehouse="local/wh/scene.usd",
+        warehouse_pos="1.0,-2.0,-0.78",
+        warehouse_yaw=90.0,
+    )
+    remote = cmd[-1]
+    assert "[ -O \"$_s\" ]" in remote
+    assert "BIMANUAL_WAREHOUSE_POS=1.0,-2.0,-0.78" in remote
+    assert "BIMANUAL_WAREHOUSE_YAW_DEG=90.0" in remote
+
+
+@pytest.mark.unit
+def test_convert_force_task_and_mixed_camera_tolerance(tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("imageio")
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    h5_path = tmp_path / "mixed.hdf5"
+    rec_cam = BimanualDemoRecorder(output_path=h5_path, control_hz=60, record_cameras=True, min_steps=1)
+    for _ in range(3):
+        rec_cam.record_step(
+            left_joint_pos=np.zeros(6, dtype=np.float32),
+            left_joint_vel=np.zeros(6, dtype=np.float32),
+            right_joint_pos=np.zeros(6, dtype=np.float32),
+            right_joint_vel=np.zeros(6, dtype=np.float32),
+            left_ee_pos=np.zeros(3, dtype=np.float32),
+            right_ee_pos=np.zeros(3, dtype=np.float32),
+            box_pose=np.zeros(7, dtype=np.float32),
+            balls_pose=np.zeros((4, 7), dtype=np.float32),
+            action=np.zeros(12, dtype=np.float32),
+            images={
+                "overhead": np.zeros((32, 48, 3), dtype=np.uint8),
+                "left_wrist": np.zeros((32, 48, 3), dtype=np.uint8),
+                "right_wrist": np.zeros((32, 48, 3), dtype=np.uint8),
+            },
+        )
+    rec_cam.save_episode(success=True, task="Old prompt")
+
+    # 同じ HDF5 にカメラ無しエピソードが混在していてもクラッシュせずスキップされること
+    rec_nocam = BimanualDemoRecorder(output_path=h5_path, control_hz=60, record_cameras=False, min_steps=1)
+    for _ in range(3):
+        rec_nocam.record_step(
+            left_joint_pos=np.zeros(6, dtype=np.float32),
+            left_joint_vel=np.zeros(6, dtype=np.float32),
+            right_joint_pos=np.zeros(6, dtype=np.float32),
+            right_joint_vel=np.zeros(6, dtype=np.float32),
+            left_ee_pos=np.zeros(3, dtype=np.float32),
+            right_ee_pos=np.zeros(3, dtype=np.float32),
+            box_pose=np.zeros(7, dtype=np.float32),
+            balls_pose=np.zeros((4, 7), dtype=np.float32),
+            action=np.zeros(12, dtype=np.float32),
+        )
+    rec_nocam.save_episode(success=True, task="No cam ep")
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "convert_hdf5_to_lerobot.py"
+    spec = importlib.util.spec_from_file_location("convert_force_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_dir = tmp_path / "lerobot_forced"
+    info = mod.convert_hdf5_to_lerobot([h5_path], out_dir, force_task="Forced prompt", min_steps=2)
+    assert info["total_episodes"] == 1
+    assert info["total_videos"] == 3
+    tasks_lines = (out_dir / "meta" / "tasks.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert json.loads(tasks_lines[0])["task"] == "Forced prompt"
+
+
+@pytest.mark.unit
+def test_act_cvae_mask_and_image_auto_resize():
+    import torch
+
+    from isaaclab_tutorial.teleop.act_policy import BimanualACTConfig, BimanualACTPolicy
+
+    cfg = BimanualACTConfig(
+        chunk_size=6,
+        d_model=64,
+        nhead=4,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=128,
+        latent_dim=8,
+        image_size=(64, 64),
+        pretrained_backbone=False,
+    )
+    policy = BimanualACTPolicy(cfg)
+    policy.eval()
+    state = torch.randn(1, 12)
+    actions = torch.randn(1, 6, 12)
+    mask = torch.tensor([[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
+    # 学習時解像度 (64,64) と異なる入力解像度 (96,128) でも自動リサイズして推論できること
+    images = {cam: torch.randint(0, 255, (1, 96, 128, 3), dtype=torch.uint8) for cam in cfg.camera_names}
+    losses = policy.compute_loss(state, images, actions, action_mask=mask)
+    assert torch.isfinite(losses["loss"])
+    chunk = policy.predict_chunk(state, images)
+    assert chunk.shape == (1, 6, 12)

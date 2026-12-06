@@ -55,12 +55,13 @@ class BimanualDemoRecorder:
         self.min_steps = max(int(min_steps), 1)
 
         self._episode_count: int = 0
+        self._next_demo_index: int = 0
         self._buffer: dict[str, list[np.ndarray]] = {}
         self._image_buffer: dict[str, list[np.ndarray]] = {}
         self.reset_buffer()
 
         if self.output_path.exists():
-            self._episode_count = self._count_existing_demos()
+            self._episode_count, self._next_demo_index = self._inspect_existing_demos()
 
     @property
     def saved_episodes(self) -> int:
@@ -136,12 +137,18 @@ class BimanualDemoRecorder:
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
 
         task_text = str(task if task is not None else self.default_task)
-        demo_name = f"demo_{self._episode_count}"
         with h5py.File(self.output_path, "a") as h5f:
             data_grp = h5f.require_group("data")
             data_grp.attrs["control_hz"] = self.control_hz
             data_grp.attrs["record_cameras"] = self.record_cameras
             data_grp.attrs["default_task"] = self.default_task
+
+            # 途中エピソード削除後の追記でも既存キーと衝突しないよう最大番号 + 1 を使う
+            next_idx = self._next_demo_index
+            for k in data_grp.keys():
+                if k.startswith("demo_") and k[5:].isdigit():
+                    next_idx = max(next_idx, int(k[5:]) + 1)
+            demo_name = f"demo_{next_idx}"
 
             ep_grp = data_grp.create_group(demo_name)
             ep_grp.attrs["num_steps"] = self.current_steps
@@ -180,18 +187,25 @@ class BimanualDemoRecorder:
                     img_grp.create_dataset(cam_name, data=stacked, dtype="uint8", **kwargs)
 
         self._episode_count += 1
+        self._next_demo_index = next_idx + 1
         self.reset_buffer()
         return demo_name
 
-    def _count_existing_demos(self) -> int:
+    def _inspect_existing_demos(self) -> tuple[int, int]:
+        """既存 HDF5 内の (エピソード数, 次に使うべき demo_<N> 番号) を返す。"""
         try:
             h5py = _import_h5py()
             with h5py.File(self.output_path, "r") as h5f:
                 if "data" in h5f:
-                    return len(h5f["data"].keys())
+                    keys = list(h5f["data"].keys())
+                    max_idx = -1
+                    for k in keys:
+                        if k.startswith("demo_") and k[5:].isdigit():
+                            max_idx = max(max_idx, int(k[5:]))
+                    return len(keys), max(len(keys), max_idx + 1)
         except Exception:
             pass
-        return 0
+        return 0, 0
 
 
 def load_episode(hdf5_path: str | Path, episode_index: int = 0) -> dict[str, Any]:

@@ -73,22 +73,28 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _count_balls_in_box(env) -> int:
-    """箱の内側に入っているボール個数（0〜4）を判定する。"""
+    """箱の内側に収まっているボール個数（0〜4）を厳密判定する。
+
+    壁厚（6mm）とボール半径の余裕を差し引いた内側領域かつ、
+    箱の縁の上や空中で把持中のボールを除外する高さ範囲で判定する。
+    """
     from isaaclab_tutorial.tasks.place_vial.config.so101.bimanual_env_cfg import (
         BIMANUAL_BALL_NAMES,
         BIMANUAL_BOX_HEIGHT,
         BIMANUAL_BOX_SIZE,
     )
 
+    wall_thickness = 0.006
+    inner_half = 0.5 * BIMANUAL_BOX_SIZE - wall_thickness - 0.010  # 内壁 64mm に対し中心 54mm 以内
     box_pos = env.scene["box"].data.root_pose_w.torch[0, :3]
-    half = 0.5 * BIMANUAL_BOX_SIZE
     count = 0
     for name in BIMANUAL_BALL_NAMES:
         b_pos = env.scene[name].data.root_pose_w.torch[0, :3]
         dx = abs(float((b_pos[0] - box_pos[0]).item()))
         dy = abs(float((b_pos[1] - box_pos[1]).item()))
         dz = float((b_pos[2] - box_pos[2]).item())
-        if dx <= half and dy <= half and -0.01 <= dz <= BIMANUAL_BOX_HEIGHT + 0.03:
+        # 箱底面 (dz≈0.031m) 〜 箱上縁高さ以内（縁乗り dz≈0.080m や上空把持を除外）
+        if dx <= inner_half and dy <= inner_half and 0.005 <= dz <= BIMANUAL_BOX_HEIGHT:
             count += 1
     return count
 
@@ -109,15 +115,16 @@ def _read_camera_images(env) -> dict[str, np.ndarray]:
 
 
 class _LeRobotPolicyAdapter:
-    """LeRobot 形式（ACT / SmolVLA 等）チェックポイント用の推論アダプタ。"""
+    """LeRobot 形式（ACT / SmolVLA 等）チェックポイント用の推論アダプタ。
+
+    ``config.json`` からポリシー種別を解決して具象クラスでロードし、
+    ``make_pre_post_processors`` が利用可能な場合は正規化・言語トークナイズ・逆正規化も通す。
+    """
 
     def __init__(self, checkpoint_dir: str, device: str, task_prompt: str) -> None:
         try:
-            from lerobot.policies.factory import make_pre_post_processors  # noqa: F401
-        except ImportError:
-            pass
-        try:
-            from lerobot.policies.pretrained import PreTrainedPolicy
+            from lerobot.configs.policies import PreTrainedConfig
+            from lerobot.policies.factory import get_policy_class
         except ImportError as exc:
             raise ImportError(
                 "LeRobot バックエンドを使うには `lerobot` パッケージが必要です。"
@@ -126,24 +133,52 @@ class _LeRobotPolicyAdapter:
 
         self.device = device
         self.task_prompt = task_prompt
-        self.policy = PreTrainedPolicy.from_pretrained(checkpoint_dir).to(device)
+
+        policy_cfg = PreTrainedConfig.from_pretrained(checkpoint_dir)
+        policy_cls = get_policy_class(policy_cfg.type)
+        self.policy = policy_cls.from_pretrained(checkpoint_dir).to(device)
         self.policy.eval()
+
+        self.preprocessor = None
+        self.postprocessor = None
+        try:
+            from lerobot.policies.factory import make_pre_post_processors
+
+            self.preprocessor, self.postprocessor = make_pre_post_processors(
+                policy_cfg=self.policy.config,
+                pretrained_path=checkpoint_dir,
+            )
+        except ImportError:
+            # 旧バージョンの LeRobot はポリシー内部で正規化を完結させるためそのまま推論する
+            pass
 
     def reset(self) -> None:
         self.policy.reset()
+        if self.preprocessor is not None and hasattr(self.preprocessor, "reset"):
+            self.preprocessor.reset()
+        if self.postprocessor is not None and hasattr(self.postprocessor, "reset"):
+            self.postprocessor.reset()
 
     def select_action(self, state_t, images_np: dict[str, np.ndarray]):
         import torch
 
-        batch = {
+        batch: dict = {
             "observation.state": state_t,
             "task": [self.task_prompt],
         }
         for cam, arr in images_np.items():
             t = torch.from_numpy(arr).to(self.device, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0) / 255.0
             batch[f"observation.images.{cam}"] = t
+
         with torch.inference_mode():
+            if self.preprocessor is not None:
+                batch = self.preprocessor(batch)
             act = self.policy.select_action(batch)
+            if self.postprocessor is not None:
+                act = self.postprocessor(act)
+        if not isinstance(act, torch.Tensor):
+            act = torch.as_tensor(act, device=self.device, dtype=torch.float32)
+        act = act.to(device=self.device, dtype=torch.float32)
         return act if act.ndim == 2 else act.unsqueeze(0)
 
 
@@ -228,6 +263,8 @@ def main(argv: list[str] | None = None) -> int:
                         runner.reset()
                         print(f"[Eval] エピソード {ep_idx + 1}/{args.episodes} 開始 (max_steps={args.max_steps})")
 
+                        ended_by_env_reset = False
+                        pre_reset_in_box = _count_balls_in_box(env)
                         for step in range(args.max_steps):
                             if not env.sim.is_running():
                                 break
@@ -254,10 +291,13 @@ def main(argv: list[str] | None = None) -> int:
                             else:
                                 action = runner.select_action(state_t, images_np)
 
+                            # ManagerBasedRLEnv.step() は終了時に自動でリセットするため、直前の投入数を保持する
+                            pre_reset_in_box = _count_balls_in_box(env)
                             with torch.inference_mode():
                                 _, _, terminated, truncated, _ = env.step(action)
 
                             if bool(terminated[0].item()) or bool(truncated[0].item()):
+                                ended_by_env_reset = True
                                 break
 
                             if not args.no_realtime_pacing:
@@ -265,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
                                 if sleep_s > 0.0:
                                     time.sleep(sleep_s)
 
-                        in_box = _count_balls_in_box(env)
+                        in_box = pre_reset_in_box if ended_by_env_reset else _count_balls_in_box(env)
                         results.append(in_box)
                         print(f"[Eval] エピソード {ep_idx + 1} 完了: 箱に入ったボール = {in_box}/4 個")
 

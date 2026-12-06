@@ -55,6 +55,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=30,
         help="誤保存（ボタン二度押し等）を防ぐ最小ステップ数（既定: 30 = 0.5秒）",
     )
+    parser.add_argument(
+        "--record-idle",
+        action="store_true",
+        help="操作開始前の静止待機フレームも録画に含める（既定では最初の操作入力から録画開始）",
+    )
     parser.add_argument("--no-cameras", action="store_true", help="3カメラ（俯瞰・左右手首）を無効化して軽量動作する")
     parser.add_argument("--no-camera-preview", action="store_true", help="3カメラ同時ライブモニターウィンドウを表示しない")
     parser.add_argument("--no-record", action="store_true", help="HDF5 へ録画せずテレオペ操作のみ行う")
@@ -68,6 +73,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         else:
             parser.error(f"不明な引数です（カンマの前後にスペースを入れないでください）: {token}")
     return args
+
+
+def _has_teleop_activity(state, deadzone: float = 0.10) -> bool:
+    """PS5 コントローラに実質的な操作入力があるかを判定する（先頭の静止フレーム録画防止用）。"""
+    return (
+        abs(state.lx) > deadzone
+        or abs(state.ly) > deadzone
+        or abs(state.rx) > deadzone
+        or abs(state.ry) > deadzone
+        or state.l2 > 0.05
+        or state.r2 > 0.05
+        or state.l1
+        or state.r1
+        or state.dpad_y != 0
+        or state.tri_cross != 0
+    )
 
 
 def _read_camera_images(env) -> dict[str, np.ndarray]:
@@ -211,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
                 last_status_t = time.monotonic()
+                recording_started = bool(args.record_idle)
                 while env.sim.is_running():
                     loop_t0 = time.monotonic()
 
@@ -237,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
                                 )
                             env.reset()
                             controller.sync_targets_from_env(env)
+                            recording_started = bool(args.record_idle)
                         elif ev == "discard":
                             if recorder is not None:
                                 dropped = recorder.current_steps
@@ -244,17 +267,32 @@ def main(argv: list[str] | None = None) -> int:
                                 print(f"\n[Teleop] エピソード破棄 ({dropped} steps) → 環境リセット")
                             env.reset()
                             controller.sync_targets_from_env(env)
+                            recording_started = bool(args.record_idle)
 
                     # 2. PS5 入力から目標更新 → 12 次元絶対目標関節角アクション算出
                     state = receiver.get_state()
+                    if (
+                        not recording_started
+                        and receiver.is_connected
+                        and not controller.paused
+                        and _has_teleop_activity(state, deadzone=controller.cfg.deadzone)
+                    ):
+                        recording_started = True
+
                     controller.update_from_dualsense(state, dt=step_dt)
                     with torch.inference_mode():
                         action = controller.compute_action(env)
 
-                        # 3. 録画用観測の取得（ステップ実行前の状態と、その状態で選んだアクションをペア記録）
+                        # 3. 録画用観測の取得（最初の操作入力から録画を開始し、先頭の無操作静止フレームを除外）
+                        should_record_step = (
+                            recorder is not None
+                            and receiver.is_connected
+                            and not controller.paused
+                            and recording_started
+                        )
                         obs_snapshot = (
                             _collect_step_observations(env, list(left_ids), list(right_ids), record_cameras)
-                            if (recorder is not None and receiver.is_connected and not controller.paused)
+                            if should_record_step
                             else None
                         )
 
@@ -282,17 +320,22 @@ def main(argv: list[str] | None = None) -> int:
                             recorder.reset_buffer()
                         env.reset()
                         controller.sync_targets_from_env(env)
+                        recording_started = bool(args.record_idle)
 
                     # 1秒ごとにステータス表示
                     now = time.monotonic()
                     if now - last_status_t >= 1.0:
                         conn_str = f"接続中(rx={receiver.rx_count})" if receiver.is_connected else "未接続"
                         pause_str = " [一時停止]" if controller.paused else ""
-                        rec_str = (
-                            f" | 録画中={recorder.current_steps} steps (保存済={recorder.saved_episodes})"
-                            if recorder is not None
-                            else ""
-                        )
+                        if recorder is not None:
+                            rec_state = (
+                                f"録画中={recorder.current_steps} steps"
+                                if recording_started
+                                else "待機中(操作で録画開始)"
+                            )
+                            rec_str = f" | {rec_state} (保存済={recorder.saved_episodes})"
+                        else:
+                            rec_str = ""
                         print(
                             f"\r[Teleop] PS5={conn_str}{pause_str}{rec_str} "
                             f"| L=({controller.left.x:.2f},{controller.left.y:.2f},{controller.left.z:.2f}) "

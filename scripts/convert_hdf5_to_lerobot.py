@@ -115,6 +115,7 @@ def convert_hdf5_to_lerobot(
     output_dir: str | Path,
     *,
     default_task: str = "Pick up the blue balls and place them into the box",
+    force_task: str | None = None,
     min_steps: int = 30,
     overwrite: bool = False,
     robot_type: str = "bimanual_so101",
@@ -139,8 +140,9 @@ def convert_hdf5_to_lerobot(
 
     episode_idx = 0
     global_frame_idx = 0
+    total_videos_written = 0
     detected_fps: int | None = None
-    detected_cameras: list[str] = []
+    detected_cameras: list[str] | None = None
     camera_shapes: dict[str, tuple[int, int, int]] = {}
 
     for src in [Path(p) for p in hdf5_paths]:
@@ -159,6 +161,23 @@ def convert_hdf5_to_lerobot(
                     continue
 
                 obs = ep["obs"]
+                if "images" in obs:
+                    img_grp = obs["images"]
+                    ep_cams = [c for c in CAMERA_KEYS if c in img_grp]
+                    if not ep_cams:
+                        ep_cams = sorted(img_grp.keys())
+                else:
+                    ep_cams = []
+
+                if detected_cameras is None:
+                    detected_cameras = ep_cams
+                elif detected_cameras != ep_cams:
+                    print(
+                        f"[Convert] スキップ（カメラ構成不一致: 期待={detected_cameras}, 実測={ep_cams}）: "
+                        f"{src.name}/{demo_name}"
+                    )
+                    continue
+
                 left_q = np.asarray(obs["left_joint_pos"], dtype=np.float32)
                 right_q = np.asarray(obs["right_joint_pos"], dtype=np.float32)
                 states = np.concatenate([left_q, right_q], axis=-1)  # (T, 12)
@@ -166,7 +185,10 @@ def convert_hdf5_to_lerobot(
                 hz = int(ep.attrs.get("control_hz", data_grp.attrs.get("control_hz", 60)))
                 if detected_fps is None:
                     detected_fps = hz
-                task_text = str(ep.attrs.get("task", file_default_task)) or default_task
+                if force_task:
+                    task_text = force_task
+                else:
+                    task_text = str(ep.attrs.get("task", file_default_task)) or default_task
                 if task_text not in task_to_index:
                     task_to_index[task_text] = len(task_to_index)
                 task_idx = task_to_index[task_text]
@@ -205,14 +227,9 @@ def convert_hdf5_to_lerobot(
                 }
 
                 # 各カメラを LeRobot 規約パスへ MP4 書き出し
-                if "images" in obs:
+                if detected_cameras:
                     img_grp = obs["images"]
-                    cam_list = [c for c in CAMERA_KEYS if c in img_grp]
-                    if not cam_list:
-                        cam_list = sorted(img_grp.keys())
-                    if not detected_cameras:
-                        detected_cameras = cam_list
-                    for cam in cam_list:
+                    for cam in detected_cameras:
                         ds = img_grp[cam]
                         h, w, c = int(ds.shape[1]), int(ds.shape[2]), int(ds.shape[3])
                         camera_shapes[cam] = (h, w, c)
@@ -225,6 +242,7 @@ def convert_hdf5_to_lerobot(
                             / f"episode_{episode_idx:06d}.mp4"
                         )
                         _write_camera_mp4(ds, vid_path, fps=float(hz))
+                        total_videos_written += 1
                         ep_stat[vid_key] = _image_stats_sampled(ds)
 
                 episodes_meta.append(
@@ -246,6 +264,7 @@ def convert_hdf5_to_lerobot(
     if episode_idx == 0:
         raise ValueError(f"変換対象の有効エピソードがありませんでした（min_steps={min_steps}）。")
 
+    cameras_final = detected_cameras or []
     fps = detected_fps or 60
     features: dict[str, Any] = {
         "observation.state": {"dtype": "float32", "shape": [12], "names": BIMANUAL_STATE_NAMES},
@@ -256,7 +275,7 @@ def convert_hdf5_to_lerobot(
         "index": {"dtype": "int64", "shape": [1], "names": None},
         "task_index": {"dtype": "int64", "shape": [1], "names": None},
     }
-    for cam in detected_cameras:
+    for cam in cameras_final:
         h, w, c = camera_shapes[cam]
         features[f"observation.images.{cam}"] = {
             "dtype": "video",
@@ -281,7 +300,7 @@ def convert_hdf5_to_lerobot(
         "total_episodes": episode_idx,
         "total_frames": global_frame_idx,
         "total_tasks": len(task_to_index),
-        "total_videos": episode_idx * len(detected_cameras),
+        "total_videos": total_videos_written,
         "total_chunks": total_chunks,
         "chunks_size": chunks_size,
         "fps": fps,
@@ -317,7 +336,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--default-task",
         type=str,
         default="Pick up the blue balls and place them into the box",
-        help="HDF5 側に task 属性がない場合のデフォルト言語指示",
+        help="HDF5 側に task 属性がない場合のみ使われるデフォルト言語指示",
+    )
+    parser.add_argument(
+        "--force-task",
+        type=str,
+        default=None,
+        help="HDF5 内の task 属性を無視し、全エピソードの言語指示をこの文字列で上書きする",
     )
     parser.add_argument("--min-steps", type=int, default=30, help="これ未満の短いエピソードを除外（既定: 30）")
     parser.add_argument("--overwrite", action="store_true", help="出力先ディレクトリが既存なら上書きする")
@@ -330,6 +355,7 @@ def main(argv: list[str] | None = None) -> int:
         hdf5_paths=args.datasets,
         output_dir=args.output,
         default_task=args.default_task,
+        force_task=args.force_task,
         min_steps=args.min_steps,
         overwrite=args.overwrite,
     )

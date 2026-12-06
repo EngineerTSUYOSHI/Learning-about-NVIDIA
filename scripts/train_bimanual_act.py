@@ -77,11 +77,13 @@ class BimanualHDF5ChunkDataset(Dataset):
                         continue
                     obs = ep["obs"]
                     if "images" not in obs:
-                        raise ValueError(f"{src}/{demo_name} にカメラ画像（obs/images）がありません。")
+                        print(f"[TrainACT] スキップ（カメラ画像なし）: {src.name}/{demo_name}")
+                        continue
                     img_grp = obs["images"]
                     missing = [c for c in self.camera_names if c not in img_grp]
                     if missing:
-                        raise ValueError(f"{src}/{demo_name} にカメラ {missing} がありません。")
+                        print(f"[TrainACT] スキップ（不足カメラ {missing}）: {src.name}/{demo_name}")
+                        continue
 
                     first_ds = img_grp[self.camera_names[0]]
                     self.image_size = (int(first_ds.shape[1]), int(first_ds.shape[2]))
@@ -288,8 +290,19 @@ def main(argv: list[str] | None = None) -> int:
                     log_count = 0
 
                 if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
-                    ckpt = save_act_checkpoint(out_dir / f"checkpoint_step_{step:06d}.pt", policy, step=step)
-                    print(f"[TrainACT] 途中保存: {ckpt}")
+                    ckpt = save_act_checkpoint(
+                        out_dir / f"checkpoint_step_{step:06d}.pt",
+                        policy,
+                        step=step,
+                        extra={"datasets": [str(p) for p in args.datasets]},
+                    )
+                    save_act_checkpoint(
+                        out_dir / "checkpoint_latest.pt",
+                        policy,
+                        step=step,
+                        extra={"datasets": [str(p) for p in args.datasets]},
+                    )
+                    print(f"[TrainACT] 途中保存: {ckpt} (+ checkpoint_latest.pt 更新)")
 
         latest_path = save_act_checkpoint(
             out_dir / "checkpoint_latest.pt",
@@ -298,6 +311,18 @@ def main(argv: list[str] | None = None) -> int:
             extra={"datasets": [str(p) for p in args.datasets]},
         )
         print(f"[TrainACT] 学習完了! チェックポイント: {latest_path}")
+    except KeyboardInterrupt:
+        if step > 0:
+            interrupted_path = save_act_checkpoint(
+                out_dir / "checkpoint_latest.pt",
+                policy,
+                step=step,
+                extra={"datasets": [str(p) for p in args.datasets], "interrupted": True},
+            )
+            print(f"\n[TrainACT] 中断されました（step={step}）。途中結果を保存しました: {interrupted_path}")
+        else:
+            print("\n[TrainACT] 中断されました。")
+        return 130
     finally:
         dataset.close()
     return 0

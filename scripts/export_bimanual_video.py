@@ -209,6 +209,9 @@ def main(argv: list[str] | None = None) -> int:
             if ep["num_steps"] < 2:
                 print(f"[Export] スキップ ({ep['name']}: {ep['num_steps']} step のみ)")
                 continue
+            if not ep["cameras"]:
+                print(f"[Export] スキップ ({ep['name']}: カメラ画像なし)")
+                continue
             out_file = out_dir / f"{dataset_path.stem}_{ep['name']}.mp4"
             export_episode_to_mp4(
                 dataset_path,

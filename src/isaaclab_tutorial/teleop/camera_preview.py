@@ -94,17 +94,30 @@ class LiveCameraPreviewWindow:
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
         except OSError:
             self._proc = None
             return False
 
+        self._stderr_thread = threading.Thread(
+            target=self._stderr_loop, name="camera-preview-stderr", daemon=True
+        )
+        self._stderr_thread.start()
         self._writer_thread = threading.Thread(
             target=self._writer_loop, name="camera-preview-writer", daemon=True
         )
         self._writer_thread.start()
         return True
+
+    def _stderr_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        for raw_line in proc.stderr:
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if text:
+                print(f"\n[CameraPreview] {text}", file=sys.stderr, flush=True)
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None

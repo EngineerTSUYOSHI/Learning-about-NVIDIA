@@ -159,6 +159,8 @@ class BimanualACTPolicy(nn.Module):
                 x = x.float() / 255.0
             if x.ndim == 4 and x.shape[-1] == 3:
                 x = x.permute(0, 3, 1, 2).contiguous()
+            if (x.shape[2], x.shape[3]) != tuple(self.cfg.image_size):
+                x = F.interpolate(x, size=self.cfg.image_size, mode="bilinear", align_corners=False)
             x = (x - self.img_mean) / self.img_std
             feat = self.cam_proj(self.backbone(x))  # [B, D, H', W']
             bsz, dim, fh, fw = feat.shape
@@ -175,6 +177,7 @@ class BimanualACTPolicy(nn.Module):
         state: torch.Tensor,
         images: dict[str, torch.Tensor],
         actions: torch.Tensor | None = None,
+        action_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """正規化済み入力でアクションチャンク ``[B, chunk_size, action_dim]`` を予測する。"""
         bsz = state.shape[0]
@@ -191,7 +194,12 @@ class BimanualACTPolicy(nn.Module):
             act_tok = self.cvae_action_proj(norm_actions)
             cvae_in = torch.cat([cls_tok, st_tok, act_tok], dim=1)
             cvae_in = cvae_in + _sinusoidal_pos_encoding(cvae_in.shape[1], self.cfg.d_model, device).unsqueeze(0)
-            cvae_out = self.cvae_encoder(cvae_in)[:, 0]
+            src_key_padding_mask: torch.Tensor | None = None
+            if action_mask is not None:
+                prefix_valid = torch.zeros((bsz, 2), dtype=torch.bool, device=device)
+                act_pad = action_mask <= 0.5
+                src_key_padding_mask = torch.cat([prefix_valid, act_pad], dim=1)
+            cvae_out = self.cvae_encoder(cvae_in, src_key_padding_mask=src_key_padding_mask)[:, 0]
             mu = self.cvae_mu(cvae_out)
             logvar = self.cvae_logvar(cvae_out).clamp(-10.0, 2.0)
             std = torch.exp(0.5 * logvar)
@@ -219,7 +227,7 @@ class BimanualACTPolicy(nn.Module):
         actions: torch.Tensor,
         action_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        pred_norm, mu, logvar = self.forward(state, images, actions=actions)
+        pred_norm, mu, logvar = self.forward(state, images, actions=actions, action_mask=action_mask)
         target_norm = (actions - self.action_mean) / self.action_std
         l1_elem = F.l1_loss(pred_norm, target_norm, reduction="none")
         if action_mask is not None:
@@ -249,7 +257,7 @@ class ActionChunkRunner:
         *,
         query_interval: int = 15,
         temporal_ensemble: bool = True,
-        ensemble_k: float = 0.01,
+        ensemble_k: float = 0.05,
     ) -> None:
         self.policy = policy
         self.chunk_size = policy.cfg.chunk_size
@@ -279,14 +287,14 @@ class ActionChunkRunner:
                 self._history.popleft()
 
             preds: list[torch.Tensor] = []
-            ages: list[int] = []
             for start_step, chunk in self._history:
                 offset = self._step - start_step
                 if 0 <= offset < self.chunk_size:
                     preds.append(chunk[offset])
-                    ages.append(offset)
-            stacked = torch.stack(preds, dim=0)  # [M, 12]
-            weights = torch.exp(-self.ensemble_k * torch.tensor(ages, device=stacked.device, dtype=stacked.dtype))
+            stacked = torch.stack(preds, dim=0)  # [M, 12]（古い予測→新しい予測の順）
+            # 本家 ACT 準拠: exp(-k * i) で古いチャンク（i=0）ほど高い重みを与え、軌跡の急変を抑える
+            indices = torch.arange(len(preds), device=stacked.device, dtype=stacked.dtype)
+            weights = torch.exp(-self.ensemble_k * indices)
             weights = weights / weights.sum()
             action = (stacked * weights.unsqueeze(-1)).sum(dim=0, keepdim=True)
             self._step += 1
