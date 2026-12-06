@@ -222,3 +222,22 @@ def test_export_bimanual_video_mp4(tmp_path):
     assert result == out_mp4
     assert out_mp4.exists()
     assert out_mp4.stat().st_size > 0
+
+
+@pytest.mark.unit
+def test_compose_preview_frame_layout():
+    from isaaclab_tutorial.teleop.camera_preview import PREVIEW_HEADER_HEIGHT, compose_preview_frame
+
+    imgs = {
+        "overhead": np.full((240, 320, 3), 100, dtype=np.uint8),
+        "left_wrist": np.full((240, 320, 3), 50, dtype=np.uint8),
+        "right_wrist": np.full((240, 320, 3), 200, dtype=np.uint8),
+    }
+    frame = compose_preview_frame(imgs)
+    assert frame is not None
+    assert frame.shape == (240 + PREVIEW_HEADER_HEIGHT, 960, 3)
+    assert frame.dtype == np.uint8
+    # 左=left_wrist(50), 中央=overhead(100), 右=right_wrist(200) の順に並ぶこと
+    assert int(frame[PREVIEW_HEADER_HEIGHT + 10, 10, 0]) == 50
+    assert int(frame[PREVIEW_HEADER_HEIGHT + 10, 330, 0]) == 100
+    assert int(frame[PREVIEW_HEADER_HEIGHT + 10, 650, 0]) == 200

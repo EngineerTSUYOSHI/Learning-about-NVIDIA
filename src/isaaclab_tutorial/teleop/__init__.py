@@ -12,6 +12,7 @@ from .protocol import DualSenseState, TeleopStateReceiver, apply_deadzone
 
 if TYPE_CHECKING:
     from .bimanual_ik import ArmTargetState, BimanualTeleopController, TeleopConfig
+    from .camera_preview import LiveCameraPreviewWindow
     from .recorder import BimanualDemoRecorder
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     "BimanualDemoRecorder",
     "BimanualTeleopController",
     "DualSenseState",
+    "LiveCameraPreviewWindow",
     "TeleopConfig",
     "TeleopStateReceiver",
     "apply_deadzone",
@@ -30,6 +32,10 @@ def __getattr__(name: str):
         from . import bimanual_ik
 
         return getattr(bimanual_ik, name)
+    if name == "LiveCameraPreviewWindow":
+        from . import camera_preview
+
+        return getattr(camera_preview, name)
     if name == "BimanualDemoRecorder":
         from . import recorder
 

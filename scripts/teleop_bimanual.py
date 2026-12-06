@@ -44,6 +44,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765, help="PS5 クライアント待ち受け TCP ポート")
     parser.add_argument("--output", type=str, default=_default_output_path(), help="保存先 HDF5 パス")
     parser.add_argument("--no-cameras", action="store_true", help="3カメラ（俯瞰・左右手首）を無効化して軽量動作する")
+    parser.add_argument("--no-camera-preview", action="store_true", help="3カメラ同時ライブモニターウィンドウを表示しない")
     parser.add_argument("--no-record", action="store_true", help="HDF5 へ録画せずテレオペ操作のみ行う")
     parser.add_argument("--no-realtime-pacing", action="store_true", help="60 Hz の実時間スリープ制御を無効化する")
     parser.add_argument("--presets", default="newton_mjwarp,newton_renderer", help="カンマ区切りのプリセット")
@@ -55,6 +56,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         else:
             parser.error(f"不明な引数です（カンマの前後にスペースを入れないでください）: {token}")
     return args
+
+
+def _read_camera_images(env) -> dict[str, np.ndarray]:
+    """3 カメラ（俯瞰・左右手首）の現在 RGB フレームを uint8 numpy 辞書で取得する。"""
+    images: dict[str, np.ndarray] = {}
+    cam_map = (
+        ("overhead", "overhead_camera"),
+        ("left_wrist", "left_wrist_camera"),
+        ("right_wrist", "right_wrist_camera"),
+    )
+    for key, sensor_name in cam_map:
+        if sensor_name in env.scene.sensors:
+            rgb = env.scene.sensors[sensor_name].data.output["rgb"].torch[0, ..., :3].detach().cpu().numpy()
+            if rgb.dtype != np.uint8:
+                rgb = np.clip(rgb * 255.0, 0.0, 255.0).astype(np.uint8)
+            images[key] = rgb
+    return images
 
 
 def _collect_step_observations(env, left_joint_ids: list[int], right_joint_ids: list[int], record_cameras: bool):
@@ -85,20 +103,7 @@ def _collect_step_observations(env, left_joint_ids: list[int], right_joint_ids: 
         balls_list.append(pose.detach().cpu().numpy())
     balls_pose_np = np.stack(balls_list, axis=0)
 
-    images: dict[str, np.ndarray] | None = None
-    if record_cameras:
-        images = {}
-        cam_map = (
-            ("overhead", "overhead_camera"),
-            ("left_wrist", "left_wrist_camera"),
-            ("right_wrist", "right_wrist_camera"),
-        )
-        for key, sensor_name in cam_map:
-            if sensor_name in env.scene.sensors:
-                rgb = env.scene.sensors[sensor_name].data.output["rgb"].torch[0, ..., :3].detach().cpu().numpy()
-                if rgb.dtype != np.uint8:
-                    rgb = np.clip(rgb * 255.0, 0.0, 255.0).astype(np.uint8)
-                images[key] = rgb
+    images: dict[str, np.ndarray] | None = _read_camera_images(env) if record_cameras else None
 
     return {
         "left_joint_pos": left_q,
@@ -129,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     from isaaclab_tutorial.teleop import (
         BimanualDemoRecorder,
         BimanualTeleopController,
+        LiveCameraPreviewWindow,
         TeleopStateReceiver,
     )
     from isaaclab_tutorial.teleop.bimanual_ik import SO101_JOINTS
@@ -153,6 +159,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     if recorder is not None:
         print(f"[Teleop] HDF5 保存先: {recorder.output_path} (カメラ録画={'ON' if record_cameras else 'OFF'})")
+
+    preview: LiveCameraPreviewWindow | None = None
+    if record_cameras and not args.no_camera_preview:
+        preview = LiveCameraPreviewWindow(max_fps=20.0)
+        if preview.start():
+            print("[Teleop] 3カメラ同時ライブモニター起動 (LEFT WRIST | OVERHEAD | RIGHT WRIST)")
+        else:
+            preview = None
 
     try:
         with launch_simulation(env_cfg, args):
@@ -217,6 +231,15 @@ def main(argv: list[str] | None = None) -> int:
                             else None
                         )
 
+                        # 3カメラ同時ライブモニターへ最新フレームを送信（録画中以外でも常時表示）
+                        if preview is not None and preview.should_capture():
+                            preview_imgs = (
+                                obs_snapshot["images"]
+                                if (obs_snapshot is not None and obs_snapshot["images"])
+                                else _read_camera_images(env)
+                            )
+                            preview.update(preview_imgs)
+
                         _, _, terminated, truncated, _ = env.step(action)
 
                     if recorder is not None and obs_snapshot is not None:
@@ -261,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
                 print()
                 env.close()
     finally:
+        if preview is not None:
+            preview.close()
         receiver.stop()
     return 0
 
