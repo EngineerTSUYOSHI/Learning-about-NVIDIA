@@ -1,0 +1,269 @@
+"""EC2 側で双腕 SO-ARM101 を 60 Hz でテレオペ＆HDF5 録画するメインスクリプト。
+
+【起動手順】
+1. EC2 でこのスクリプトを起動:
+   uv run python scripts/teleop_bimanual.py --output demos/bimanual_pack.hdf5 presets=newton_mjwarp,newton_renderer
+
+   ※カメラ録画なしで操作感だけ先に試す場合:
+   uv run python scripts/teleop_bimanual.py --no-cameras --no-record presets=newton_mjwarp,newton_renderer
+
+2. Mac で SSH ポートフォワーディング（別ターミナル）:
+   ssh -L 8765:127.0.0.1:8765 <あなたのEC2ホスト>
+
+3. Mac で PS5 クライアントを起動:
+   python scripts/ps5_teleop_client.py --host 127.0.0.1 --port 8765
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import time
+from pathlib import Path
+
+import numpy as np
+
+from isaaclab.app import add_launcher_args, launch_simulation
+from isaaclab.cli import load_external_tasks
+
+
+def _default_output_path() -> str:
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"demos/bimanual_pack_{stamp}.hdf5"
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="双腕 SO-ARM101 PS5 テレオペ＆HDF5 デモ録画スクリプト (60 Hz)")
+    parser.add_argument(
+        "--task",
+        type=str,
+        default=None,
+        help="タスクID（未指定時はカメラ有無に応じて自動選択）",
+    )
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="PS5 クライアント待ち受けホスト")
+    parser.add_argument("--port", type=int, default=8765, help="PS5 クライアント待ち受け TCP ポート")
+    parser.add_argument("--output", type=str, default=_default_output_path(), help="保存先 HDF5 パス")
+    parser.add_argument("--no-cameras", action="store_true", help="3カメラ（俯瞰・左右手首）を無効化して軽量動作する")
+    parser.add_argument("--no-record", action="store_true", help="HDF5 へ録画せずテレオペ操作のみ行う")
+    parser.add_argument("--no-realtime-pacing", action="store_true", help="60 Hz の実時間スリープ制御を無効化する")
+    parser.add_argument("--presets", default="newton_mjwarp,newton_renderer", help="カンマ区切りのプリセット")
+    add_launcher_args(parser)
+    args, unknown = parser.parse_known_args(argv)
+    for token in unknown:
+        if token.startswith("presets="):
+            args.presets = token.removeprefix("presets=")
+        else:
+            parser.error(f"不明な引数です（カンマの前後にスペースを入れないでください）: {token}")
+    return args
+
+
+def _collect_step_observations(env, left_joint_ids: list[int], right_joint_ids: list[int], record_cameras: bool):
+    """現在ステップの数値状態と3カメラ RGB 画像を numpy 配列で抽出する。"""
+    from isaaclab_tutorial.tasks.place_vial.config.so101.bimanual_env_cfg import BIMANUAL_BALL_NAMES
+    from isaaclab_tutorial.teleop.bimanual_ik import compute_robot_grasp_center_w
+
+    origins = env.scene.env_origins[0]
+    robot_left = env.scene["robot_left"]
+    robot_right = env.scene["robot_right"]
+
+    left_q = robot_left.data.joint_pos.torch[0, left_joint_ids].detach().cpu().numpy()
+    left_dq = robot_left.data.joint_vel.torch[0, left_joint_ids].detach().cpu().numpy()
+    right_q = robot_right.data.joint_pos.torch[0, right_joint_ids].detach().cpu().numpy()
+    right_dq = robot_right.data.joint_vel.torch[0, right_joint_ids].detach().cpu().numpy()
+
+    left_ee = (compute_robot_grasp_center_w(env, "robot_left")[0] - origins).detach().cpu().numpy()
+    right_ee = (compute_robot_grasp_center_w(env, "robot_right")[0] - origins).detach().cpu().numpy()
+
+    box_pose = env.scene["box"].data.root_pose_w.torch[0].clone()
+    box_pose[:3] -= origins
+    box_pose_np = box_pose.detach().cpu().numpy()
+
+    balls_list = []
+    for name in BIMANUAL_BALL_NAMES:
+        pose = env.scene[name].data.root_pose_w.torch[0].clone()
+        pose[:3] -= origins
+        balls_list.append(pose.detach().cpu().numpy())
+    balls_pose_np = np.stack(balls_list, axis=0)
+
+    images: dict[str, np.ndarray] | None = None
+    if record_cameras:
+        images = {}
+        cam_map = (
+            ("overhead", "overhead_camera"),
+            ("left_wrist", "left_wrist_camera"),
+            ("right_wrist", "right_wrist_camera"),
+        )
+        for key, sensor_name in cam_map:
+            if sensor_name in env.scene.sensors:
+                rgb = env.scene.sensors[sensor_name].data.output["rgb"].torch[0, ..., :3].detach().cpu().numpy()
+                if rgb.dtype != np.uint8:
+                    rgb = np.clip(rgb * 255.0, 0.0, 255.0).astype(np.uint8)
+                images[key] = rgb
+
+    return {
+        "left_joint_pos": left_q,
+        "left_joint_vel": left_dq,
+        "right_joint_pos": right_q,
+        "right_joint_vel": right_dq,
+        "left_ee_pos": left_ee,
+        "right_ee_pos": right_ee,
+        "box_pose": box_pose_np,
+        "balls_pose": balls_pose_np,
+        "images": images,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    task_id = args.task or (
+        "IsaacTutorial-Bimanual-Pack-SO101-Teleop-NoCam"
+        if args.no_cameras
+        else "IsaacTutorial-Bimanual-Pack-SO101-Teleop"
+    )
+
+    load_external_tasks()
+    from isaaclab_tasks.utils.hydra import resolve_presets
+    from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry
+
+    import isaaclab_tutorial.tasks  # noqa: F401
+    from isaaclab_tutorial.teleop import (
+        BimanualDemoRecorder,
+        BimanualTeleopController,
+        TeleopStateReceiver,
+    )
+    from isaaclab_tutorial.teleop.bimanual_ik import SO101_JOINTS
+
+    presets = [p.strip() for p in args.presets.split(",") if p.strip()]
+    env_cfg = resolve_presets(load_cfg_from_registry(task_id, "env_cfg_entry_point"), presets)
+    if hasattr(env_cfg, "play_mode"):
+        env_cfg.play_mode()
+    if getattr(args, "device", None):
+        env_cfg.sim.device = args.device
+
+    receiver = TeleopStateReceiver(host=args.host, port=args.port)
+    receiver.start()
+    print(f"[Teleop] PS5 入力待ち受け開始: {args.host}:{receiver.bound_port}")
+
+    record_enabled = not args.no_record
+    record_cameras = not args.no_cameras
+    recorder = (
+        BimanualDemoRecorder(output_path=Path(args.output), control_hz=60, record_cameras=record_cameras)
+        if record_enabled
+        else None
+    )
+    if recorder is not None:
+        print(f"[Teleop] HDF5 保存先: {recorder.output_path} (カメラ録画={'ON' if record_cameras else 'OFF'})")
+
+    try:
+        with launch_simulation(env_cfg, args):
+            import torch
+
+            from isaaclab.envs import ManagerBasedRLEnv
+
+            env = ManagerBasedRLEnv(env_cfg)
+            controller = BimanualTeleopController()
+            try:
+                env.reset()
+                controller.calibrate_fk_table(env)
+                controller.sync_targets_from_env(env)
+
+                left_ids, _ = env.scene["robot_left"].find_joints(list(SO101_JOINTS), preserve_order=True)
+                right_ids, _ = env.scene["robot_right"].find_joints(list(SO101_JOINTS), preserve_order=True)
+                step_dt = float(env.step_dt)
+                print(
+                    f"[Teleop] 起動完了 (制御={1.0 / step_dt:.1f} Hz, タスク={task_id})\n"
+                    "  Options=成功保存＆リセット / Create=破棄＆リセット / Touchpad=ホーム復帰 / PS=一時停止"
+                )
+
+                last_status_t = time.monotonic()
+                while env.sim.is_running():
+                    loop_t0 = time.monotonic()
+
+                    # 1. ボタンイベント処理
+                    for ev in receiver.pop_events():
+                        if ev == "pause":
+                            controller.paused = not controller.paused
+                            print(f"\n[Teleop] {'一時停止' if controller.paused else '再開'}")
+                        elif ev == "home":
+                            controller.reset_targets_to_home()
+                            print("\n[Teleop] 両腕をホーム姿勢へ復帰")
+                        elif ev == "save":
+                            if recorder is not None:
+                                demo_name = recorder.save_episode(success=True)
+                                print(
+                                    f"\n[Teleop] エピソード保存完了: {demo_name} "
+                                    f"(累計 {recorder.saved_episodes} 本) → 環境リセット"
+                                )
+                            env.reset()
+                            controller.sync_targets_from_env(env)
+                        elif ev == "discard":
+                            if recorder is not None:
+                                dropped = recorder.current_steps
+                                recorder.reset_buffer()
+                                print(f"\n[Teleop] エピソード破棄 ({dropped} steps) → 環境リセット")
+                            env.reset()
+                            controller.sync_targets_from_env(env)
+
+                    # 2. PS5 入力から目標更新 → 12 次元絶対目標関節角アクション算出
+                    state = receiver.get_state()
+                    controller.update_from_dualsense(state, dt=step_dt)
+                    with torch.inference_mode():
+                        action = controller.compute_action(env)
+
+                        # 3. 録画用観測の取得（ステップ実行前の状態と、その状態で選んだアクションをペア記録）
+                        obs_snapshot = (
+                            _collect_step_observations(env, list(left_ids), list(right_ids), record_cameras)
+                            if (recorder is not None and receiver.is_connected and not controller.paused)
+                            else None
+                        )
+
+                        _, _, terminated, truncated, _ = env.step(action)
+
+                    if recorder is not None and obs_snapshot is not None:
+                        recorder.record_step(
+                            **obs_snapshot,
+                            action=action[0].detach().cpu().numpy(),
+                        )
+
+                    # タイムアウト到達時は自動リセット（録画バッファは破棄して誤保存を防止）
+                    if bool(terminated[0].item()) or bool(truncated[0].item()):
+                        if recorder is not None and recorder.current_steps > 0:
+                            print(f"\n[Teleop] タイムアウトによりリセット（未保存 {recorder.current_steps} steps を破棄）")
+                            recorder.reset_buffer()
+                        env.reset()
+                        controller.sync_targets_from_env(env)
+
+                    # 1秒ごとにステータス表示
+                    now = time.monotonic()
+                    if now - last_status_t >= 1.0:
+                        conn_str = "接続中" if receiver.is_connected else "未接続"
+                        pause_str = " [一時停止]" if controller.paused else ""
+                        rec_str = (
+                            f" | 録画中={recorder.current_steps} steps (保存済={recorder.saved_episodes})"
+                            if recorder is not None
+                            else ""
+                        )
+                        print(
+                            f"\r[Teleop] PS5={conn_str}{pause_str}{rec_str} "
+                            f"| L=({controller.left.x:.2f},{controller.left.y:.2f},{controller.left.z:.2f}) "
+                            f"R=({controller.right.x:.2f},{controller.right.y:.2f},{controller.right.z:.2f})   ",
+                            end="",
+                            flush=True,
+                        )
+                        last_status_t = now
+
+                    # 60 Hz 実時間ペーシング
+                    if not args.no_realtime_pacing:
+                        sleep_s = step_dt - (time.monotonic() - loop_t0)
+                        if sleep_s > 0.0:
+                            time.sleep(sleep_s)
+            finally:
+                print()
+                env.close()
+    finally:
+        receiver.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

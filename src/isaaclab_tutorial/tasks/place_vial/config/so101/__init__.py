@@ -49,3 +49,21 @@ gym.register(
         "default_agent": "rsl_rl",
     },
 )
+
+gym.register(
+    id="IsaacTutorial-Bimanual-Pack-SO101-Teleop",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{_PACKAGE}.bimanual_env_cfg:BimanualSO101TeleopEnvCfg",
+    },
+)
+
+gym.register(
+    id="IsaacTutorial-Bimanual-Pack-SO101-Teleop-NoCam",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{_PACKAGE}.bimanual_env_cfg:BimanualSO101TeleopNoCamEnvCfg",
+    },
+)

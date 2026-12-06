@@ -1,0 +1,121 @@
+"""双腕 SO-ARM101 テレオペモジュール（プロトコル・IK入力更新・HDF5録画）の単体テスト。"""
+
+from __future__ import annotations
+
+import socket
+import time
+
+import numpy as np
+import pytest
+
+from isaaclab_tutorial.teleop.bimanual_ik import BimanualTeleopController, TeleopConfig
+from isaaclab_tutorial.teleop.protocol import DualSenseState, TeleopStateReceiver, apply_deadzone
+from isaaclab_tutorial.teleop.recorder import BimanualDemoRecorder, load_episode
+
+
+@pytest.mark.unit
+def test_deadzone_and_protocol_roundtrip():
+    assert apply_deadzone(0.05, deadzone=0.10) == 0.0
+    assert apply_deadzone(-0.09, deadzone=0.10) == 0.0
+    assert apply_deadzone(1.0, deadzone=0.10) == pytest.approx(1.0)
+    assert apply_deadzone(-0.55, deadzone=0.10) == pytest.approx(-0.5)
+
+    orig = DualSenseState(lx=0.5, ly=-0.25, rx=-0.8, ry=0.9, l2=0.7, r2=0.3, l1=True, save_btn=True, dpad_y=1)
+    restored = DualSenseState.from_json_line(orig.to_json_line())
+    assert restored == orig
+
+
+@pytest.mark.unit
+def test_tcp_receiver_and_button_edge_events():
+    receiver = TeleopStateReceiver(host="127.0.0.1", port=0)
+    receiver.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", receiver.bound_port), timeout=2.0)
+        try:
+            # save_btn を 2 フレーム連続で True にしてもエッジイベントは 1 回だけ発生する
+            st1 = DualSenseState(lx=0.4, ly=0.6, save_btn=True)
+            st2 = DualSenseState(lx=0.4, ly=0.6, save_btn=True)
+            st3 = DualSenseState(lx=0.4, ly=0.6, save_btn=False, discard_btn=True)
+            sock.sendall(st1.to_json_line() + st2.to_json_line() + st3.to_json_line())
+
+            deadline = time.monotonic() + 2.0
+            events: list[str] = []
+            while time.monotonic() < deadline and len(events) < 2:
+                events.extend(receiver.pop_events())
+                time.sleep(0.02)
+
+            assert events == ["save", "discard"]
+            latest = receiver.get_state()
+            assert latest.lx == pytest.approx(0.4)
+            assert latest.ly == pytest.approx(0.6)
+        finally:
+            sock.close()
+    finally:
+        receiver.stop()
+
+
+@pytest.mark.unit
+def test_bimanual_controller_simultaneous_updates():
+    cfg = TeleopConfig(xy_speed_mps=0.20, z_speed_mps=0.10, roll_speed_radps=1.0, deadzone=0.0)
+    ctrl = BimanualTeleopController(cfg)
+    l_init = ctrl.left.as_xyz()
+    r_init = ctrl.right.as_xyz()
+
+    # 左スティック上(+ly)・右倒し(+lx) → 左腕は +X, -Y へ移動
+    # 右スティック下(-ry)・R1押下 → 右腕は -Z へ移動
+    # L2=1.0 → 左グリッパ全閉, R2=0.0 → 右グリッパ全開
+    st = DualSenseState(lx=1.0, ly=1.0, rx=0.0, ry=-1.0, l1=False, r1=True, l2=1.0, r2=0.0)
+    ctrl.update_from_dualsense(st, dt=0.5)
+
+    assert ctrl.left.x == pytest.approx(l_init[0] + 0.10)
+    assert ctrl.left.y == pytest.approx(l_init[1] - 0.10)
+    assert ctrl.left.z == pytest.approx(l_init[2])
+    assert ctrl.left.gripper_rad == pytest.approx(cfg.gripper_closed_rad)
+
+    assert ctrl.right.x == pytest.approx(r_init[0])
+    assert ctrl.right.z == pytest.approx(r_init[2] - 0.05)
+    assert ctrl.right.gripper_rad == pytest.approx(cfg.gripper_open_rad)
+
+    # 一時停止中は目標値が変化しない
+    ctrl.paused = True
+    prev_left_x = ctrl.left.x
+    ctrl.update_from_dualsense(DualSenseState(ly=1.0), dt=0.5)
+    assert ctrl.left.x == pytest.approx(prev_left_x)
+
+
+@pytest.mark.unit
+def test_demo_recorder_hdf5_roundtrip(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    assert h5py is not None
+
+    out = tmp_path / "test_bimanual.hdf5"
+    rec = BimanualDemoRecorder(output_path=out, control_hz=60, record_cameras=True)
+
+    for step in range(5):
+        rec.record_step(
+            left_joint_pos=np.full(6, step * 0.1, dtype=np.float32),
+            left_joint_vel=np.zeros(6, dtype=np.float32),
+            right_joint_pos=np.full(6, -step * 0.1, dtype=np.float32),
+            right_joint_vel=np.zeros(6, dtype=np.float32),
+            left_ee_pos=np.array([0.2, 0.18, 0.15], dtype=np.float32),
+            right_ee_pos=np.array([0.2, -0.18, 0.15], dtype=np.float32),
+            box_pose=np.array([0.31, 0.0, 0.035, 0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            balls_pose=np.zeros((4, 7), dtype=np.float32),
+            action=np.full(12, step * 0.05, dtype=np.float32),
+            images={
+                "overhead": np.zeros((24, 32, 3), dtype=np.uint8),
+                "left_wrist": np.full((24, 32, 3), 128, dtype=np.uint8),
+                "right_wrist": np.full((24, 32, 3), 255, dtype=np.uint8),
+            },
+        )
+
+    demo_name = rec.save_episode(success=True)
+    assert demo_name == "demo_0"
+    assert rec.saved_episodes == 1
+    assert rec.current_steps == 0
+
+    loaded = load_episode(out, episode_index=0)
+    assert loaded["actions"].shape == (5, 12)
+    assert loaded["attrs"]["control_hz"] == 60
+    assert loaded["attrs"]["success"]
+    assert set(loaded["camera_names"]) == {"overhead", "left_wrist", "right_wrist"}
