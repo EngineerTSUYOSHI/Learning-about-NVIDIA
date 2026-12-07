@@ -1,6 +1,6 @@
-"""PS5 DualSense テレオペ入力プロトコルと EC2 側 TCP 受信サーバー。
+"""PS5 DualSense / キーボード テレオペ入力プロトコルと EC2 側 TCP 受信サーバー。
 
-Mac 側クライアント（``scripts/ps5_teleop_client.py``）から SSH ポートフォワーディング経由で
+ローカル側クライアント（``scripts/ps5_teleop_client.py``）から SSH ポートフォワーディング経由で
 NDJSON（1行1JSON）を受信し、Isaac Lab 側の 60 Hz ループへ最新の入力状態とボタン押下イベントを供給する。
 """
 
@@ -22,14 +22,27 @@ def apply_deadzone(value: float, deadzone: float = 0.10) -> float:
     return sign * min(max(scaled, 0.0), 1.0)
 
 
+def _parse_joint_cmd(raw: object) -> tuple[float, float, float, float, float, float] | None:
+    """JSON 配列から 6 軸の正規化速度指令 ``(v0..v5)`` を復元する（未指定時は ``None``）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 6:
+        raise ValueError("joint_cmd must be a 6-element list or null")
+    vals = tuple(float(v) for v in raw)
+    return (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+
+
 @dataclass
 class DualSenseState:
-    """正規化済みの PS5 DualSense 入力状態。
+    """正規化済みの PS5 DualSense / キーボード 12 軸テレオペ入力状態。
 
     スティック座標系は直感的な方向へ正規化する:
     - ``lx``, ``rx``: 右倒し = ``+1.0``、左倒し = ``-1.0``
     - ``ly``, ``ry``: 上（奥）倒し = ``+1.0``、下（手前）倒し = ``-1.0``
     - ``l2``, ``r2``: 離している = ``0.0``、最大押し込み = ``1.0``
+
+    キーボード等の 6 軸ダイレクト操作時は ``left_joint_cmd`` / ``right_joint_cmd`` に
+    ``[-1.0, +1.0]`` の 6 要素角速度指令を格納して送信する。
     """
 
     lx: float = 0.0
@@ -40,17 +53,26 @@ class DualSenseState:
     r2: float = 0.0
     l1: bool = False
     r1: bool = False
-    dpad_y: int = 0  # +1: 上, -1: 下（左腕 Z 補助）
-    tri_cross: int = 0  # +1: △, -1: ×（右腕 Z 補助）
-    save_btn: bool = False  # Options: エピソード保存＆リセット
-    discard_btn: bool = False  # Create(Share): 失敗破棄＆リセット
-    home_btn: bool = False  # Touchpad: ホーム姿勢復帰
-    pause_btn: bool = False  # PS / L3: 一時停止トグル
+    dpad_x: int = 0  # +1: 右, -1: 左（左腕 wrist_roll）
+    dpad_y: int = 0  # +1: 上, -1: 下（左腕 wrist_flex / IK Z補助）
+    tri_cross: int = 0  # +1: △, -1: ×（右腕 wrist_flex / IK Z補助）
+    sq_cir: int = 0  # +1: ○, -1: □（右腕 wrist_roll）
+    left_joint_cmd: tuple[float, float, float, float, float, float] | None = None
+    right_joint_cmd: tuple[float, float, float, float, float, float] | None = None
+    save_btn: bool = False  # Options / Enter: エピソード保存＆リセット
+    discard_btn: bool = False  # Create(Share) / Backspace: 失敗破棄＆リセット
+    home_btn: bool = False  # Touchpad / Tab: ホーム姿勢復帰
+    pause_btn: bool = False  # PS / Space: 一時停止トグル
     timestamp: float = 0.0
 
     def to_json_line(self) -> bytes:
         """NDJSON 1行分の UTF-8 バイト列へシリアライズする。"""
-        return (json.dumps(asdict(self), separators=(",", ":")) + "\n").encode("utf-8")
+        payload = asdict(self)
+        if payload["left_joint_cmd"] is None:
+            del payload["left_joint_cmd"]
+        if payload["right_joint_cmd"] is None:
+            del payload["right_joint_cmd"]
+        return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
     @classmethod
     def from_json_line(cls, raw: bytes | str) -> DualSenseState:
@@ -66,8 +88,12 @@ class DualSenseState:
             r2=float(data.get("r2", 0.0)),
             l1=bool(data.get("l1", False)),
             r1=bool(data.get("r1", False)),
+            dpad_x=int(data.get("dpad_x", 0)),
             dpad_y=int(data.get("dpad_y", 0)),
             tri_cross=int(data.get("tri_cross", 0)),
+            sq_cir=int(data.get("sq_cir", 0)),
+            left_joint_cmd=_parse_joint_cmd(data.get("left_joint_cmd")),
+            right_joint_cmd=_parse_joint_cmd(data.get("right_joint_cmd")),
             save_btn=bool(data.get("save_btn", False)),
             discard_btn=bool(data.get("discard_btn", False)),
             home_btn=bool(data.get("home_btn", False)),
@@ -77,7 +103,7 @@ class DualSenseState:
 
 
 class TeleopStateReceiver:
-    """EC2 側で PS5 クライアントからの TCP 接続を待ち受け、最新状態とボタンイベントを提供する受信サーバー。"""
+    """EC2 側でクライアントからの TCP 接続を待ち受け、最新状態とボタンイベントを提供する受信サーバー。"""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8765, stale_timeout_s: float = 0.5) -> None:
         self.host = host
@@ -144,7 +170,7 @@ class TeleopStateReceiver:
             self._thread = None
 
     def get_state(self) -> DualSenseState:
-        """最新の入力状態を返す。切断中やタイムアウト時は安全のためスティック中立を返す。"""
+        """最新の入力状態を返す。切断中やタイムアウト時は安全のため全軸停止（トリガー状態のみ維持）を返す。"""
         with self._lock:
             if not self._connected or (time.monotonic() - self._last_rx_time) > self.stale_timeout_s:
                 return DualSenseState(l2=self._state.l2, r2=self._state.r2)
@@ -183,7 +209,7 @@ class TeleopStateReceiver:
             except OSError:
                 break
 
-            print(f"[TeleopReceiver] PS5 クライアント接続: {addr}")
+            print(f"[TeleopReceiver] クライアント接続: {addr}")
             with self._lock:
                 self._connected = True
                 self._last_rx_time = time.monotonic()
@@ -206,7 +232,7 @@ class TeleopStateReceiver:
                         try:
                             st = DualSenseState.from_json_line(line)
                             self._update_state(st)
-                        except (ValueError, KeyError):
+                        except (ValueError, KeyError, TypeError):
                             # ブラウザからの HTTP リクエスト等の不正接続で待ち受けが詰まるのを防ぐ
                             if line.lstrip().startswith((b"GET ", b"POST ", b"HEAD ", b"HTTP/")):
                                 print("[TeleopReceiver] HTTP 等非対応の接続を検出したため切断します")
@@ -225,4 +251,4 @@ class TeleopStateReceiver:
                     pass
                 with self._lock:
                     self._connected = False
-                print("[TeleopReceiver] PS5 クライアント切断（再接続を待機中）")
+                print("[TeleopReceiver] クライアント切断（再接続を待機中）")

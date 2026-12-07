@@ -602,3 +602,107 @@ def test_act_cvae_mask_and_image_auto_resize():
     assert torch.isfinite(losses["loss"])
     chunk = policy.predict_chunk(state, images)
     assert chunk.shape == (1, 6, 12)
+
+
+@pytest.mark.unit
+def test_keyboard_12axis_jis_and_us_bindings():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "ps5_teleop_client.py"
+    spec = importlib.util.spec_from_file_location("ps5_teleop_client_kbd_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    resolve = mod.resolve_keyboard_joint_binding
+
+    # 左腕 6軸: QWERTY (-1) / ASDFGH (+1)
+    for idx, ch in enumerate("qwerty"):
+        assert resolve(ord(ch), unicode_char=ch, layout="jis") == ("left", idx, -1)
+    for idx, ch in enumerate("asdfgh"):
+        assert resolve(ord(ch), unicode_char=ch, layout="jis") == ("left", idx, +1)
+
+    # 右腕 6軸 (JIS 通常印字 UIOP@[ / JKL;:] および Shift 印字 UIOP`{ / JKL+*})
+    for idx, ch in enumerate(["u", "i", "o", "p", "@", "["]):
+        assert resolve(ord(ch), unicode_char=ch, layout="jis") == ("right", idx, -1)
+    for idx, ch in enumerate(["U", "I", "O", "P", "`", "{"]):
+        assert resolve(ord(ch.lower()), unicode_char=ch, layout="jis") == ("right", idx, -1)
+
+    for idx, ch in enumerate(["j", "k", "l", ";", ":", "]"]):
+        assert resolve(ord(ch), unicode_char=ch, layout="jis") == ("right", idx, +1)
+    for idx, ch in enumerate(["J", "K", "L", "+", "*", "}"]):
+        assert resolve(ord(ch.lower()), unicode_char=ch, layout="jis") == ("right", idx, +1)
+
+    # 右腕 6軸 (US 配列 UIOP[] / JKL;'\)
+    for idx, ch in enumerate(["u", "i", "o", "p", "[", "]"]):
+        assert resolve(ord(ch), unicode_char=ch, layout="us") == ("right", idx, -1)
+    for idx, ch in enumerate(["j", "k", "l", ";", "'", "\\"]):
+        assert resolve(ord(ch), unicode_char=ch, layout="us") == ("right", idx, +1)
+
+    # トリガー未初期化時の 0.0 誤検出ガード
+    cal = mod._TriggerCalibrator()
+    assert cal.read("l2", 0.0) == 0.0
+    assert cal.read("l2", -1.0) == 0.0
+    assert cal.read("l2", 1.0) == pytest.approx(1.0)
+
+
+@pytest.mark.unit
+def test_ps5_plan_a_and_direct_keyboard_joint_updates():
+    cfg = TeleopConfig(
+        control_mode="joint",
+        joint_speeds_radps=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
+        deadzone=0.0,
+    )
+    ctrl = BimanualTeleopController(cfg)
+    l0 = list(ctrl.left_q)
+    r0 = list(ctrl.right_q)
+
+    # 1. PS5 案A: 左腕は通常スティック(pan/lift)+十字(wrist_flex/roll)+L2(閉)、右腕は R1 シフト(elbow/roll)+△/○
+    st_ps5 = DualSenseState(
+        lx=-1.0,
+        ly=0.5,
+        l1=False,
+        dpad_y=1,
+        dpad_x=-1,
+        l2=1.0,
+        rx=0.5,
+        ry=1.0,
+        r1=True,
+        tri_cross=1,
+        sq_cir=1,
+        r2=0.0,
+    )
+    ctrl.update_from_dualsense(st_ps5, dt=0.2)
+    assert ctrl.left_q[0] == pytest.approx(l0[0] - 0.2)  # 左倒し -> 左回転 (-)
+    assert ctrl.left_q[1] == pytest.approx(l0[1] + 0.1)  # 奥倒し -> 前倒し (+)
+    assert ctrl.left_q[3] == pytest.approx(l0[3] - 0.2)  # 十字上 -> 上向き (-)
+    assert ctrl.left_q[4] == pytest.approx(l0[4] - 0.2)  # 十字左 -> (-)
+    assert ctrl.left_q[5] == pytest.approx(cfg.gripper_closed_rad)
+
+    assert ctrl.right_q[2] == pytest.approx(r0[2] - 0.2)  # R1 + 上倒し -> 肘持ち上げ (-)
+    assert ctrl.right_q[3] == pytest.approx(r0[3] - 0.2)  # △ -> 手首上向き (-)
+    assert ctrl.right_q[4] == pytest.approx(r0[4] + 0.1 + 0.2)  # R1+右スティック(0.1) + ○(0.2)
+    assert ctrl.right_q[5] == pytest.approx(cfg.gripper_open_rad)
+
+    # 2. キーボード 12軸ダイレクト指令: グリッパも速度積分で閉じ、キー解放後もラッチ保持されること
+    ctrl.reset_targets_to_home()
+    grip_before = ctrl.left_q[5]
+    st_kbd_move = DualSenseState(
+        left_joint_cmd=(0.0, 0.0, 0.0, 0.0, 0.0, -1.0),  # Y キーで左グリッパを閉じる
+        right_joint_cmd=(1.0, 0.0, 0.0, 0.0, 0.0, 0.0),  # J キーで右 pan を右回転
+    )
+    ctrl.update_from_dualsense(st_kbd_move, dt=0.25)
+    closed_grip = ctrl.left_q[5]
+    assert closed_grip == pytest.approx(grip_before - 0.25)
+
+    # キーを離したフレーム (全 0.0, l2=0.0) を送ってもグリッパが勝手に開かず保持されること
+    st_kbd_idle = DualSenseState(
+        left_joint_cmd=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        right_joint_cmd=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        l2=0.0,
+        r2=0.0,
+    )
+    ctrl.update_from_dualsense(st_kbd_idle, dt=0.25)
+    assert ctrl.left_q[5] == pytest.approx(closed_grip)
+

@@ -1,16 +1,16 @@
 """EC2 側で双腕 SO-ARM101 を 60 Hz でテレオペ＆HDF5 録画するメインスクリプト。
 
 【起動手順】
-1. EC2 でこのスクリプトを起動:
+1. EC2 でこのスクリプトを起動（既定: 6軸ダイレクト操作 ``--control-mode joint``）:
    uv run python scripts/teleop_bimanual.py --output demos/bimanual_pack.hdf5 presets=newton_mjwarp,newton_renderer
 
    ※カメラ録画なしで操作感だけ先に試す場合:
    uv run python scripts/teleop_bimanual.py --no-cameras --no-record presets=newton_mjwarp,newton_renderer
 
-2. Mac で SSH ポートフォワーディング（別ターミナル）:
+2. ローカル PC で SSH ポートフォワーディング（別ターミナル）:
    ssh -L 8765:127.0.0.1:8765 <あなたのEC2ホスト>
 
-3. Mac で PS5 クライアントを起動:
+3. ローカル PC で PS5 / キーボードクライアントを起動:
    python scripts/ps5_teleop_client.py --host 127.0.0.1 --port 8765
 """
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import math
 import time
 from pathlib import Path
 
@@ -33,15 +34,21 @@ def _default_output_path() -> str:
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="双腕 SO-ARM101 PS5 テレオペ＆HDF5 デモ録画スクリプト (60 Hz)")
+    parser = argparse.ArgumentParser(description="双腕 SO-ARM101 PS5/キーボード テレオペ＆HDF5 デモ録画スクリプト (60 Hz)")
     parser.add_argument(
         "--task",
         type=str,
         default=None,
         help="タスクID（未指定時はカメラ有無に応じて自動選択）",
     )
-    parser.add_argument("--host", type=str, default="127.0.0.1", help="PS5 クライアント待ち受けホスト")
-    parser.add_argument("--port", type=int, default=8765, help="PS5 クライアント待ち受け TCP ポート")
+    parser.add_argument(
+        "--control-mode",
+        choices=("joint", "ik"),
+        default="joint",
+        help="操作モード（既定: joint = 6軸ダイレクト両腕操作 / ik = 手先 XYZ 逆運動学）",
+    )
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="クライアント待ち受けホスト")
+    parser.add_argument("--port", type=int, default=8765, help="クライアント待ち受け TCP ポート")
     parser.add_argument("--output", type=str, default=_default_output_path(), help="保存先 HDF5 パス")
     parser.add_argument(
         "--task-prompt",
@@ -76,7 +83,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _has_teleop_activity(state, deadzone: float = 0.10) -> bool:
-    """PS5 コントローラに実質的な操作入力があるかを判定する（先頭の静止フレーム録画防止用）。"""
+    """PS5 コントローラまたはキーボードに実質的な操作入力があるかを判定する（先頭の静止フレーム録画防止用）。"""
+    if state.left_joint_cmd is not None and any(abs(v) > 1.0e-4 for v in state.left_joint_cmd):
+        return True
+    if state.right_joint_cmd is not None and any(abs(v) > 1.0e-4 for v in state.right_joint_cmd):
+        return True
     return (
         abs(state.lx) > deadzone
         or abs(state.ly) > deadzone
@@ -86,8 +97,10 @@ def _has_teleop_activity(state, deadzone: float = 0.10) -> bool:
         or state.r2 > 0.05
         or state.l1
         or state.r1
+        or state.dpad_x != 0
         or state.dpad_y != 0
         or state.tri_cross != 0
+        or state.sq_cir != 0
     )
 
 
@@ -151,6 +164,17 @@ def _collect_step_observations(env, left_joint_ids: list[int], right_joint_ids: 
     }
 
 
+def _format_arm_status(controller) -> str:
+    if controller.cfg.control_mode == "joint":
+        lq = ",".join(f"{math.degrees(v):+.0f}" for v in controller.left_q)
+        rq = ",".join(f"{math.degrees(v):+.0f}" for v in controller.right_q)
+        return f"L_deg=[{lq}] R_deg=[{rq}]"
+    return (
+        f"L=({controller.left.x:.2f},{controller.left.y:.2f},{controller.left.z:.2f}) "
+        f"R=({controller.right.x:.2f},{controller.right.y:.2f},{controller.right.z:.2f})"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     task_id = args.task or (
@@ -168,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         BimanualDemoRecorder,
         BimanualTeleopController,
         LiveCameraPreviewWindow,
+        TeleopConfig,
         TeleopStateReceiver,
     )
     from isaaclab_tutorial.teleop.bimanual_ik import SO101_JOINTS
@@ -181,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
 
     receiver = TeleopStateReceiver(host=args.host, port=args.port)
     receiver.start()
-    print(f"[Teleop] PS5 入力待ち受け開始: {args.host}:{receiver.bound_port}")
+    print(f"[Teleop] クライアント入力待ち受け開始: {args.host}:{receiver.bound_port}")
 
     record_enabled = not args.no_record
     record_cameras = not args.no_cameras
@@ -217,18 +242,21 @@ def main(argv: list[str] | None = None) -> int:
             from isaaclab.envs import ManagerBasedRLEnv
 
             env = ManagerBasedRLEnv(env_cfg)
-            controller = BimanualTeleopController()
+            controller = BimanualTeleopController(TeleopConfig(control_mode=args.control_mode))
             try:
                 env.reset()
-                controller.calibrate_fk_table(env)
+                if args.control_mode == "ik":
+                    controller.calibrate_fk_table(env)
+                else:
+                    controller.calibrate_joint_limits(env)
                 controller.sync_targets_from_env(env)
 
                 left_ids, _ = env.scene["robot_left"].find_joints(list(SO101_JOINTS), preserve_order=True)
                 right_ids, _ = env.scene["robot_right"].find_joints(list(SO101_JOINTS), preserve_order=True)
                 step_dt = float(env.step_dt)
                 print(
-                    f"[Teleop] 起動完了 (制御={1.0 / step_dt:.1f} Hz, タスク={task_id})\n"
-                    "  Options=成功保存＆リセット / Create=破棄＆リセット / Touchpad=ホーム復帰 / PS=一時停止"
+                    f"[Teleop] 起動完了 (制御={1.0 / step_dt:.1f} Hz, mode={args.control_mode}, タスク={task_id})\n"
+                    "  Options/Enter=成功保存＆リセット | Create/BS=破棄＆リセット | Touchpad/Tab=ホーム復帰 | PS/Space=一時停止"
                 )
 
                 last_status_t = time.monotonic()
@@ -269,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
                             controller.sync_targets_from_env(env)
                             recording_started = bool(args.record_idle)
 
-                    # 2. PS5 入力から目標更新 → 12 次元絶対目標関節角アクション算出
+                    # 2. 入力から目標更新 → 12 次元絶対目標関節角アクション算出
                     state = receiver.get_state()
                     if (
                         not recording_started
@@ -337,9 +365,7 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             rec_str = ""
                         print(
-                            f"\r[Teleop] PS5={conn_str}{pause_str}{rec_str} "
-                            f"| L=({controller.left.x:.2f},{controller.left.y:.2f},{controller.left.z:.2f}) "
-                            f"R=({controller.right.x:.2f},{controller.right.y:.2f},{controller.right.z:.2f})   ",
+                            f"\r[Teleop] 入力={conn_str}{pause_str}{rec_str} | {_format_arm_status(controller)}   ",
                             end="",
                             flush=True,
                         )
