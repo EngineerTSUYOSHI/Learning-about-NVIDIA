@@ -31,7 +31,7 @@ ENV/
 .env
 .env.*
 !.env.example
-local/
+local_works/
 
 # Test, coverage, lint, and type-checker caches
 .pytest_cache/
