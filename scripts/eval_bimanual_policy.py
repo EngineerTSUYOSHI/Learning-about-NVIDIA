@@ -24,8 +24,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -43,6 +45,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="ポリシー形式（既定: act = train_bimanual_act.py の .pt。SmolVLA 等は lerobot）",
     )
     parser.add_argument(
+        "--verify-dataset",
+        type=str,
+        default=None,
+        help="シミュレータを起動せず、指定 HDF5 デモ上でモデルの推論健全性（z=0 誤差・動作量・NaN等）を数秒で診断する",
+    )
+    parser.add_argument(
         "--task",
         type=str,
         default="IsaacTutorial-Bimanual-Pack-SO101-Teleop",
@@ -57,6 +65,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--episodes", type=int, default=3, help="評価エピソード数")
     parser.add_argument("--max-steps", type=int, default=1200, help="1 エピソードの最大ステップ数（60Hz で 1200 = 20秒）")
     parser.add_argument("--query-interval", type=int, default=15, help="Action Chunking の再推論間隔（ステップ）")
+    parser.add_argument("--log-every", type=int, default=60, help="診断ログの表示間隔ステップ数（既定: 60 = 1秒ごと）")
+    parser.add_argument("--debug-json", type=str, default=None, help="診断ログを JSON ファイルへ保存するパス")
     parser.add_argument("--no-temporal-ensemble", action="store_true", help="Temporal Ensemble を無効化する")
     parser.add_argument("--no-camera-preview", action="store_true", help="3カメラ同時ライブモニターを非表示にする")
     parser.add_argument("--no-realtime-pacing", action="store_true", help="60 Hz の実時間スリープ制御を無効化する")
@@ -182,8 +192,221 @@ class _LeRobotPolicyAdapter:
         return act if act.ndim == 2 else act.unsqueeze(0)
 
 
+def inspect_act_checkpoint(policy, meta: dict[str, Any]) -> dict[str, Any]:
+    """ACT チェックポイントの重み健全性・正規化統計を診断して表示する。"""
+    import torch
+
+    non_finite_params = [name for name, p in policy.named_parameters() if not torch.isfinite(p).all()]
+    non_finite_buffers = [name for name, b in policy.named_buffers() if not torch.isfinite(b).all()]
+    state_std = policy.state_std.detach().cpu().numpy()
+    action_std = policy.action_std.detach().cpu().numpy()
+    info = {
+        "train_step": meta.get("step"),
+        "chunk_size": policy.cfg.chunk_size,
+        "camera_names": list(policy.cfg.camera_names),
+        "image_size": list(policy.cfg.image_size),
+        "kl_weight": policy.cfg.kl_weight,
+        "weights_finite": (len(non_finite_params) == 0 and len(non_finite_buffers) == 0),
+        "non_finite_params": non_finite_params[:5],
+        "non_finite_buffers": non_finite_buffers[:5],
+        "state_std_min": float(state_std.min()),
+        "state_std_max": float(state_std.max()),
+        "action_std_min": float(action_std.min()),
+        "action_std_max": float(action_std.max()),
+        "low_var_action_dims": [int(i) for i, v in enumerate(action_std) if v < 0.02],
+    }
+    print(
+        f"[Diag] Checkpoint: step={info['train_step']}, finite={'OK' if info['weights_finite'] else 'NG!'}, "
+        f"state_std=[{info['state_std_min']:.4f}..{info['state_std_max']:.4f}], "
+        f"action_std=[{info['action_std_min']:.4f}..{info['action_std_max']:.4f}]"
+    )
+    if not info["weights_finite"]:
+        print(f"[Diag][異常] 重み/バッファに NaN/Inf があります: params={non_finite_params[:5]}, buf={non_finite_buffers[:5]}")
+    if info["low_var_action_dims"]:
+        print(f"[Diag][情報] 学習データでほぼ動いていない軸 index={info['low_var_action_dims']} (std<0.02 rad)")
+    return info
+
+
+def verify_act_on_hdf5(
+    checkpoint_path: str | Path,
+    hdf5_path: str | Path,
+    *,
+    device: str = "cuda",
+    num_samples: int = 16,
+    debug_json: str | Path | None = None,
+) -> dict[str, Any]:
+    """シミュレータを起動せず、録画済み HDF5 上で ACT の推論精度（zあり vs z=0）と動作量を診断する。"""
+    import h5py
+    import torch
+
+    from isaaclab_tutorial.teleop.act_policy import load_act_checkpoint
+
+    dev = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
+    policy, meta = load_act_checkpoint(checkpoint_path, device=dev)
+    ckpt_info = inspect_act_checkpoint(policy, meta)
+
+    chunk_size = policy.cfg.chunk_size
+    cam_names = policy.cfg.camera_names
+    samples: list[tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]] = []
+
+    with h5py.File(hdf5_path, "r") as h5f:
+        data_grp = h5f["data"]
+        demo_keys = sorted(
+            data_grp.keys(),
+            key=lambda k: (int(k[5:]) if k.startswith("demo_") and k[5:].isdigit() else 10**9, k),
+        )
+        valid_demos = [
+            k for k in demo_keys if len(data_grp[k]["actions"]) >= chunk_size and "images" in data_grp[k]["obs"]
+        ]
+        if not valid_demos:
+            raise ValueError(f"{hdf5_path} に検証可能なカメラ付きエピソード（>={chunk_size} steps）がありません。")
+
+        for i in range(num_samples):
+            demo_k = valid_demos[i % len(valid_demos)]
+            ep = data_grp[demo_k]
+            length = len(ep["actions"])
+            t = int(round((i / max(num_samples - 1, 1)) * max(length - chunk_size, 0)))
+            left_q = np.asarray(ep["obs"]["left_joint_pos"][t], dtype=np.float32)
+            right_q = np.asarray(ep["obs"]["right_joint_pos"][t], dtype=np.float32)
+            state = np.concatenate([left_q, right_q], axis=-1)
+            actions = np.asarray(ep["actions"][t : t + chunk_size], dtype=np.float32)
+            imgs = {cam: np.asarray(ep["obs"]["images"][cam][t], dtype=np.uint8) for cam in cam_names}
+            samples.append((state, actions, imgs))
+
+    states_t = torch.from_numpy(np.stack([s[0] for s in samples], axis=0)).to(dev)
+    actions_t = torch.from_numpy(np.stack([s[1] for s in samples], axis=0)).to(dev)
+    images_t = {
+        cam: torch.from_numpy(np.stack([s[2][cam] for s in samples], axis=0)).to(dev) for cam in cam_names
+    }
+
+    policy.eval()
+    with torch.inference_mode():
+        losses_with_z = policy.compute_loss(states_t, images_t, actions_t)
+        pred_z0 = policy.predict_chunk(states_t, images_t)  # [N, K, 12]
+        pred_z0_norm = (pred_z0 - policy.action_mean) / policy.action_std
+        gt_norm = (actions_t - policy.action_mean) / policy.action_std
+        eval_l1_norm = float((pred_z0_norm - gt_norm).abs().mean().item())
+        eval_l1_rad = float((pred_z0 - actions_t).abs().mean().item())
+        pred_span = float((pred_z0[:, -1] - pred_z0[:, 0]).abs().max(dim=-1).values.mean().item())
+        gt_span = float((actions_t[:, -1] - actions_t[:, 0]).abs().max(dim=-1).values.mean().item())
+        pred_delta = float((pred_z0[:, 0] - states_t).abs().max(dim=-1).values.mean().item())
+        gt_delta = float((actions_t[:, 0] - states_t).abs().max(dim=-1).values.mean().item())
+        pred_finite = bool(torch.isfinite(pred_z0).all().item())
+
+    cam_means = {cam: float(images_t[cam].float().mean().item()) for cam in cam_names}
+    cam_stds = {cam: float(images_t[cam].float().std().item()) for cam in cam_names}
+    l1_with_z = float(losses_with_z["l1"].item())
+    kl_val = float(losses_with_z["kl"].item())
+    mu_abs = float(losses_with_z["mu_abs"].item())
+
+    findings: list[str] = []
+    if not ckpt_info["weights_finite"] or not pred_finite:
+        findings.append("異常: モデル重みまたは予測出力に NaN/Inf が発生しています（AMP オーバーフロー等）。")
+    if eval_l1_norm > max(l1_with_z * 2.5, l1_with_z + 0.25):
+        findings.append(
+            f"CVAE の z 依存（チート）の可能性大: 学習時(zあり) l1={l1_with_z:.3f} に対し "
+            f"推論時(z=0) eval_l1={eval_l1_norm:.3f} と大きく乖離しています。新しい KL 修正版で再学習してください。"
+        )
+    if gt_span < 0.02:
+        findings.append("データ側の動きが極小です（静止フレーム過多・録画内容を確認してください）。")
+    elif pred_span < gt_span * 0.25:
+        findings.append(
+            f"モデル出力の変化量（pred_span={pred_span:.3f}）が正解（gt_span={gt_span:.3f}）より極端に小さく、"
+            "平均姿勢に潰れています（学習不足・静止フレーム過多・z 依存の疑い）。"
+        )
+    if any(v < 1.0 for v in cam_stds.values()):
+        findings.append(f"カメラ画像の一部が単色/真っ黒です: std={cam_stds}")
+    if not findings:
+        findings.append(
+            "オフライン推論（HDF5 上）は正常です。これで Sim 上だけ動かない場合は、"
+            "評価時の Sim カメラ画像・背景（倉庫有無）・初期姿勢のズレを確認してください。"
+        )
+
+    report = {
+        "checkpoint": str(checkpoint_path),
+        "dataset": str(hdf5_path),
+        "checkpoint_info": ckpt_info,
+        "num_samples": len(samples),
+        "l1_with_z": l1_with_z,
+        "eval_l1_z0_norm": eval_l1_norm,
+        "eval_l1_z0_rad": eval_l1_rad,
+        "kl": kl_val,
+        "mu_abs": mu_abs,
+        "pred_chunk_span_rad": pred_span,
+        "gt_chunk_span_rad": gt_span,
+        "pred_step0_delta_rad": pred_delta,
+        "gt_step0_delta_rad": gt_delta,
+        "pred_finite": pred_finite,
+        "camera_mean": cam_means,
+        "camera_std": cam_stds,
+        "findings": findings,
+    }
+    print(
+        f"[VerifyHDF5] samples={len(samples)} | l1(zあり)={l1_with_z:.4f} vs eval_l1(z=0)={eval_l1_norm:.4f} "
+        f"({eval_l1_rad:.4f} rad) | kl={kl_val:.4f}, |mu|={mu_abs:.3f}\n"
+        f"  チャンク動作量({chunk_size}steps): pred={pred_span:.4f} rad vs gt={gt_span:.4f} rad\n"
+        f"  step0 指令差(|a-s|): pred={pred_delta:.4f} rad vs gt={gt_delta:.4f} rad\n"
+        f"  カメラ統計 mean={ {k: round(v, 1) for k, v in cam_means.items()} }, "
+        f"std={ {k: round(v, 1) for k, v in cam_stds.items()} }"
+    )
+    for msg in findings:
+        print(f"  【診断】{msg}")
+
+    if debug_json is not None:
+        out_j = Path(debug_json)
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"[VerifyHDF5] 診断 JSON 保存完了: {out_j}")
+    return report
+
+
+def summarize_episode_diagnostics(
+    *,
+    max_cmd_delta: float,
+    max_chunk_span: float,
+    max_actual_move: float,
+    min_img_std: float,
+    max_ood_zscore: float,
+    has_non_finite: bool,
+) -> list[str]:
+    """1 エピソードの計測値から「動かない・誤動作する」原因候補を自動診断する。"""
+    notes: list[str] = []
+    if has_non_finite:
+        notes.append("アクション出力に NaN/Inf が発生しました（チェックポイント破損または AMP 異常）。")
+    if min_img_std < 1.0:
+        notes.append("カメラ映像が真っ黒/単色になっています（レンダラ設定やカメラ構成を確認してください）。")
+    if max_ood_zscore > 5.0:
+        notes.append(
+            f"評価時の関節状態が学習データ分布から大きく外れています (max |z-score|={max_ood_zscore:.1f})。"
+        )
+    if max_chunk_span < 0.02 and max_cmd_delta < 0.03:
+        notes.append(
+            "モデル出力自体がほぼ静止しています（静止フレーム過多・CVAE z 依存・学習不足の可能性。"
+            "`--verify-dataset` で HDF5 上の推論を確認してください）。"
+        )
+    elif max_cmd_delta >= 0.08 and max_actual_move < 0.02:
+        notes.append(
+            "モデルは十分な関節指令を出していますが、実ロボット関節が動いていません（物理/アクション適用・関節リミットを確認）。"
+        )
+    if not notes:
+        notes.append("推論指令・カメラ入力・関節追従はいずれも正常に動作しています。")
+    return notes
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+
+    if args.verify_dataset:
+        if args.backend != "act":
+            print("エラー: `--verify-dataset` は現在 `--backend act` 専用です。")
+            return 1
+        verify_act_on_hdf5(
+            args.checkpoint,
+            args.verify_dataset,
+            device=getattr(args, "device", None) or "cuda",
+            debug_json=args.debug_json,
+        )
+        return 0
 
     load_external_tasks()
     from isaaclab_tasks.utils.hydra import resolve_presets
@@ -217,8 +440,11 @@ def main(argv: list[str] | None = None) -> int:
             env = ManagerBasedRLEnv(env_cfg)
             try:
                 device = env.device
+                policy = None
+                ckpt_diag: dict[str, Any] | None = None
                 if args.backend == "act":
                     policy, meta = load_act_checkpoint(args.checkpoint, device=device)
+                    ckpt_diag = inspect_act_checkpoint(policy, meta)
                     runner = ActionChunkRunner(
                         policy,
                         query_interval=args.query_interval,
@@ -236,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
                 left_ids, _ = env.scene["robot_left"].find_joints(list(SO101_JOINTS), preserve_order=True)
                 right_ids, _ = env.scene["robot_right"].find_joints(list(SO101_JOINTS), preserve_order=True)
                 step_dt = float(env.step_dt)
+                log_every = max(int(args.log_every), 1)
 
                 video_writer = None
                 if args.save_video:
@@ -255,7 +482,10 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
                 try:
+                    from isaaclab_tutorial.teleop.bimanual_ik import compute_robot_grasp_center_w
+
                     results: list[int] = []
+                    all_episode_diags: list[dict[str, Any]] = []
                     for ep_idx in range(args.episodes):
                         if not env.sim.is_running():
                             break
@@ -265,6 +495,16 @@ def main(argv: list[str] | None = None) -> int:
 
                         ended_by_env_reset = False
                         pre_reset_in_box = _count_balls_in_box(env)
+                        init_q: torch.Tensor | None = None
+                        prev_log_q: torch.Tensor | None = None
+                        max_cmd_delta = 0.0
+                        max_chunk_span = 0.0
+                        max_actual_move = 0.0
+                        min_img_std = float("inf")
+                        max_ood_zscore = 0.0
+                        has_non_finite = False
+                        step_logs: list[dict[str, Any]] = []
+
                         for step in range(args.max_steps):
                             if not env.sim.is_running():
                                 break
@@ -273,6 +513,9 @@ def main(argv: list[str] | None = None) -> int:
                             left_q = env.scene["robot_left"].data.joint_pos.torch[0, left_ids]
                             right_q = env.scene["robot_right"].data.joint_pos.torch[0, right_ids]
                             state_t = torch.cat([left_q, right_q], dim=0).unsqueeze(0).to(dtype=torch.float32)
+                            if init_q is None:
+                                init_q = state_t[0].detach().clone()
+                                prev_log_q = init_q.clone()
                             images_np = _read_camera_images(env)
 
                             if preview is not None and preview.should_capture():
@@ -291,8 +534,78 @@ def main(argv: list[str] | None = None) -> int:
                             else:
                                 action = runner.select_action(state_t, images_np)
 
+                            # 診断メトリクス収集
+                            action_finite = bool(torch.isfinite(action).all().item())
+                            if not action_finite:
+                                has_non_finite = True
+                            cmd_diff = (action[0] - state_t[0]).abs()
+                            cmd_delta = float(cmd_diff.max().item()) if action_finite else float("nan")
+                            left_cmd_d = float(cmd_diff[:6].max().item()) if action_finite else float("nan")
+                            right_cmd_d = float(cmd_diff[6:].max().item()) if action_finite else float("nan")
+                            if action_finite:
+                                max_cmd_delta = max(max_cmd_delta, cmd_delta)
+
+                            chunk_span = 0.0
+                            if args.backend == "act":
+                                latest_chunk = (
+                                    runner._history[-1][1]
+                                    if runner.temporal_ensemble and runner._history
+                                    else runner._cached_chunk
+                                )
+                                if latest_chunk is not None and len(latest_chunk) >= 2:
+                                    chunk_span = float((latest_chunk[-1] - latest_chunk[0]).abs().max().item())
+                                    max_chunk_span = max(max_chunk_span, chunk_span)
+
+                            ood_z = 0.0
+                            if policy is not None:
+                                ood_z = float(((state_t[0] - policy.state_mean) / policy.state_std).abs().max().item())
+                                max_ood_zscore = max(max_ood_zscore, ood_z)
+
+                            actual_from_init = float((state_t[0] - init_q).abs().max().item())
+                            max_actual_move = max(max_actual_move, actual_from_init)
+
                             # ManagerBasedRLEnv.step() は終了時に自動でリセットするため、直前の投入数を保持する
                             pre_reset_in_box = _count_balls_in_box(env)
+
+                            if step == 0 or (step + 1) % log_every == 0:
+                                img_stds = {cam: float(arr.astype(np.float32).std()) for cam, arr in images_np.items()}
+                                img_means = {cam: float(arr.astype(np.float32).mean()) for cam, arr in images_np.items()}
+                                if img_stds:
+                                    min_img_std = min(min_img_std, min(img_stds.values()))
+                                move_window = float((state_t[0] - prev_log_q).abs().max().item())
+                                move_l = float((state_t[0, :6] - prev_log_q[:6]).abs().max().item())
+                                move_r = float((state_t[0, 6:] - prev_log_q[6:]).abs().max().item())
+                                prev_log_q = state_t[0].detach().clone()
+
+                                origins = env.scene.env_origins[0]
+                                ee_l = (compute_robot_grasp_center_w(env, "robot_left")[0] - origins).detach().cpu().tolist()
+                                ee_r = (compute_robot_grasp_center_w(env, "robot_right")[0] - origins).detach().cpu().tolist()
+                                cam_str = " ".join(f"{c[:3]}={img_means[c]:.0f}/{img_stds[c]:.0f}" for c in sorted(img_stds))
+                                print(
+                                    f"[EvalDiag] ep={ep_idx + 1} step={step:4d} "
+                                    f"| cmdΔ(L/R)={left_cmd_d:.3f}/{right_cmd_d:.3f} rad "
+                                    f"| chunkΔ={chunk_span:.3f} "
+                                    f"| moveΔ(L/R)={move_l:.3f}/{move_r:.3f} (累計={actual_from_init:.3f}) "
+                                    f"| ood={ood_z:.1f} | cam(m/s):{cam_str} "
+                                    f"| EE_L=({ee_l[0]:.2f},{ee_l[1]:.2f},{ee_l[2]:.2f}) "
+                                    f"EE_R=({ee_r[0]:.2f},{ee_r[1]:.2f},{ee_r[2]:.2f}) "
+                                    f"| box={pre_reset_in_box}/4"
+                                )
+                                step_logs.append(
+                                    {
+                                        "step": step,
+                                        "left_cmd_delta": left_cmd_d,
+                                        "right_cmd_delta": right_cmd_d,
+                                        "chunk_span": chunk_span,
+                                        "move_window": move_window,
+                                        "move_from_init": actual_from_init,
+                                        "ood_zscore": ood_z,
+                                        "cam_mean": img_means,
+                                        "cam_std": img_stds,
+                                        "balls_in_box": pre_reset_in_box,
+                                    }
+                                )
+
                             with torch.inference_mode():
                                 _, _, terminated, truncated, _ = env.step(action)
 
@@ -307,11 +620,51 @@ def main(argv: list[str] | None = None) -> int:
 
                         in_box = pre_reset_in_box if ended_by_env_reset else _count_balls_in_box(env)
                         results.append(in_box)
-                        print(f"[Eval] エピソード {ep_idx + 1} 完了: 箱に入ったボール = {in_box}/4 個")
+                        effective_min_img_std = 0.0 if min_img_std == float("inf") else min_img_std
+                        findings = summarize_episode_diagnostics(
+                            max_cmd_delta=max_cmd_delta,
+                            max_chunk_span=max_chunk_span,
+                            max_actual_move=max_actual_move,
+                            min_img_std=effective_min_img_std,
+                            max_ood_zscore=max_ood_zscore,
+                            has_non_finite=has_non_finite,
+                        )
+                        print(
+                            f"[Eval] エピソード {ep_idx + 1} 完了: 箱に入ったボール = {in_box}/4 個 "
+                            f"(max_cmdΔ={max_cmd_delta:.3f}, max_chunkΔ={max_chunk_span:.3f}, "
+                            f"max_move={max_actual_move:.3f} rad, max_ood={max_ood_zscore:.1f})"
+                        )
+                        for msg in findings:
+                            print(f"  【自動診断】{msg}")
+                        all_episode_diags.append(
+                            {
+                                "episode": ep_idx,
+                                "balls_in_box": in_box,
+                                "max_cmd_delta": max_cmd_delta,
+                                "max_chunk_span": max_chunk_span,
+                                "max_actual_move": max_actual_move,
+                                "min_img_std": effective_min_img_std,
+                                "max_ood_zscore": max_ood_zscore,
+                                "has_non_finite": has_non_finite,
+                                "findings": findings,
+                                "step_logs": step_logs,
+                            }
+                        )
 
                     if results:
                         avg = sum(results) / len(results)
                         print(f"[Eval] 評価終了: 平均ボール投入数 = {avg:.2f}/4 個 ({results})")
+                    if args.debug_json:
+                        out_j = Path(args.debug_json)
+                        out_j.parent.mkdir(parents=True, exist_ok=True)
+                        payload = {
+                            "checkpoint": args.checkpoint,
+                            "backend": args.backend,
+                            "checkpoint_info": ckpt_diag,
+                            "episodes": all_episode_diags,
+                        }
+                        out_j.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                        print(f"[Eval] 診断 JSON 保存完了: {out_j}")
                 finally:
                     if video_writer is not None:
                         video_writer.close()

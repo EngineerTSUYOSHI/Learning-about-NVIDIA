@@ -237,9 +237,15 @@ class BimanualACTPolicy(nn.Module):
             l1 = l1_elem.mean()
 
         assert mu is not None and logvar is not None
-        kl = -0.5 * torch.mean(1.0 + logvar - mu.pow(2) - logvar.exp())
+        # 本家 ACT 準拠: latent_dim 方向は sum、バッチ方向で mean（mean のみだと KL が 1/32 になり z へ過依存しやすい）
+        kl = -0.5 * torch.sum(1.0 + logvar - mu.pow(2) - logvar.exp(), dim=-1).mean()
         total = l1 + self.cfg.kl_weight * kl
-        return {"loss": total, "l1": l1.detach(), "kl": kl.detach()}
+        return {
+            "loss": total,
+            "l1": l1.detach(),
+            "kl": kl.detach(),
+            "mu_abs": mu.detach().abs().mean(),
+        }
 
     @torch.inference_mode()
     def predict_chunk(self, state: torch.Tensor, images: dict[str, torch.Tensor]) -> torch.Tensor:

@@ -600,6 +600,7 @@ def test_act_cvae_mask_and_image_auto_resize():
     images = {cam: torch.randint(0, 255, (1, 96, 128, 3), dtype=torch.uint8) for cam in cfg.camera_names}
     losses = policy.compute_loss(state, images, actions, action_mask=mask)
     assert torch.isfinite(losses["loss"])
+    assert "mu_abs" in losses
     chunk = policy.predict_chunk(state, images)
     assert chunk.shape == (1, 6, 12)
 
@@ -706,3 +707,79 @@ def test_ps5_plan_a_and_direct_keyboard_joint_updates():
     ctrl.update_from_dualsense(st_kbd_idle, dt=0.25)
     assert ctrl.left_q[5] == pytest.approx(closed_grip)
 
+
+@pytest.mark.unit
+def test_eval_diagnostics_and_verify_hdf5(tmp_path):
+    pytest.importorskip("h5py")
+    import importlib.util
+    from pathlib import Path
+
+    from isaaclab_tutorial.teleop.act_policy import BimanualACTConfig, BimanualACTPolicy, save_act_checkpoint
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "eval_bimanual_policy.py"
+    spec = importlib.util.spec_from_file_location("eval_bimanual_policy_diag_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. 自動診断ルールの切り分けチェック
+    notes_static = mod.summarize_episode_diagnostics(
+        max_cmd_delta=0.005,
+        max_chunk_span=0.005,
+        max_actual_move=0.003,
+        min_img_std=25.0,
+        max_ood_zscore=1.0,
+        has_non_finite=False,
+    )
+    assert any("静止" in m for m in notes_static)
+
+    notes_stuck = mod.summarize_episode_diagnostics(
+        max_cmd_delta=0.40,
+        max_chunk_span=0.35,
+        max_actual_move=0.005,
+        min_img_std=25.0,
+        max_ood_zscore=1.0,
+        has_non_finite=False,
+    )
+    assert any("追従" in m or "動いていません" in m for m in notes_stuck)
+
+    # 2. --verify-dataset オフライン診断の実行テスト
+    h5_path = tmp_path / "diag.hdf5"
+    rec = BimanualDemoRecorder(output_path=h5_path, control_hz=60, record_cameras=True, min_steps=1)
+    for step in range(10):
+        rec.record_step(
+            left_joint_pos=np.full(6, 0.05 * step, dtype=np.float32),
+            left_joint_vel=np.zeros(6, dtype=np.float32),
+            right_joint_pos=np.full(6, -0.05 * step, dtype=np.float32),
+            right_joint_vel=np.zeros(6, dtype=np.float32),
+            left_ee_pos=np.zeros(3, dtype=np.float32),
+            right_ee_pos=np.zeros(3, dtype=np.float32),
+            box_pose=np.zeros(7, dtype=np.float32),
+            balls_pose=np.zeros((4, 7), dtype=np.float32),
+            action=np.full(12, 0.06 * step, dtype=np.float32),
+            images={
+                "overhead": np.random.randint(0, 255, (32, 48, 3), dtype=np.uint8),
+                "left_wrist": np.random.randint(0, 255, (32, 48, 3), dtype=np.uint8),
+                "right_wrist": np.random.randint(0, 255, (32, 48, 3), dtype=np.uint8),
+            },
+        )
+    rec.save_episode(success=True)
+
+    cfg = BimanualACTConfig(
+        chunk_size=4,
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        latent_dim=8,
+        image_size=(32, 48),
+        pretrained_backbone=False,
+    )
+    policy = BimanualACTPolicy(cfg)
+    ckpt = save_act_checkpoint(tmp_path / "ckpt.pt", policy, step=5)
+    out_json = tmp_path / "diag.json"
+    report = mod.verify_act_on_hdf5(ckpt, h5_path, device="cpu", num_samples=4, debug_json=out_json)
+    assert report["pred_finite"] is True
+    assert out_json.exists()
+    assert len(report["findings"]) >= 1

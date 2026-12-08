@@ -118,6 +118,41 @@ class BimanualHDF5ChunkDataset(Dataset):
         self.action_mean = cat_actions.mean(axis=0).astype(np.float32)
         self.action_std = np.maximum(cat_actions.std(axis=0), 1.0e-3).astype(np.float32)
 
+        # データ品質の自動診断統計（静止フレーム率・各関節の可動幅・先頭カメラ画像の健全性）
+        lengths = [ep["length"] for ep in self._episodes]
+        step_deltas = np.max(np.abs(cat_actions - cat_states), axis=-1)
+        idle_ratio = float(np.mean(step_deltas < 0.01))
+        chunk_spans: list[float] = []
+        for ep in self._episodes:
+            act = ep["actions"]
+            if len(act) > self.chunk_size:
+                span = np.max(np.abs(act[self.chunk_size :] - act[: -self.chunk_size]), axis=-1)
+                chunk_spans.append(float(np.mean(span)))
+        cam_stats: dict[str, dict[str, float]] = {}
+        first_ep = self._episodes[0]
+        with h5py.File(first_ep["path"], "r") as h5f:
+            img_grp = h5f["data"][first_ep["demo_name"]]["obs"]["images"]
+            for cam in self.camera_names:
+                arr = np.asarray(img_grp[cam][0], dtype=np.float32)
+                cam_stats[cam] = {
+                    "min": float(arr.min()),
+                    "max": float(arr.max()),
+                    "mean": float(arr.mean()),
+                    "std": float(arr.std()),
+                }
+        self.diagnostics = {
+            "num_episodes": len(self._episodes),
+            "total_frames": len(self._index),
+            "ep_len_min": int(min(lengths)),
+            "ep_len_median": int(np.median(lengths)),
+            "ep_len_max": int(max(lengths)),
+            "idle_frame_ratio": idle_ratio,
+            "mean_step_delta_rad": float(np.mean(step_deltas)),
+            "mean_chunk_span_rad": float(np.mean(chunk_spans)) if chunk_spans else 0.0,
+            "low_var_action_dims": [int(i) for i, s in enumerate(cat_actions.std(axis=0)) if s < 0.02],
+            "camera_sample_stats": cam_stats,
+        }
+
     @property
     def num_episodes(self) -> int:
         return len(self._episodes)
@@ -206,10 +241,25 @@ def main(argv: list[str] | None = None) -> int:
         chunk_size=args.chunk_size,
         min_steps=args.min_steps,
     )
+    diag = dataset.diagnostics
     print(
         f"[TrainACT] データ読み込み完了: {dataset.num_episodes} episodes, {len(dataset)} frames "
-        f"(hz={dataset.control_hz}, image={dataset.image_size}, device={device})"
+        f"(hz={dataset.control_hz}, image={dataset.image_size}, device={device})\n"
+        f"  エピソード長: min={diag['ep_len_min']}, median={diag['ep_len_median']}, max={diag['ep_len_max']} steps\n"
+        f"  動作統計: 静止フレーム率(|a-s|<0.01)={diag['idle_frame_ratio']*100:.1f}%, "
+        f"平均1step差={diag['mean_step_delta_rad']:.4f} rad, "
+        f"平均{args.chunk_size}step変化量={diag['mean_chunk_span_rad']:.4f} rad"
     )
+    for cam, st in diag["camera_sample_stats"].items():
+        print(f"  カメラ[{cam}] 先頭フレーム: min={st['min']:.0f}, max={st['max']:.0f}, mean={st['mean']:.1f}, std={st['std']:.1f}")
+        if st["std"] < 1.0:
+            print(f"  [警告] カメラ[{cam}] の先頭フレームがほぼ単色です（録画時レンダリングを確認してください）")
+    if diag["idle_frame_ratio"] > 0.5:
+        print(
+            "  [警告] 静止フレーム率が 50% を超えています。学習済みモデルが「その場で静止する」癖を持ちやすくなります。"
+        )
+    if diag["low_var_action_dims"]:
+        print(f"  [情報] ほとんど動いていないアクション軸 index={diag['low_var_action_dims']} (std<0.02 rad)")
 
     cfg = BimanualACTConfig(
         chunk_size=args.chunk_size,
@@ -245,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     running_loss = 0.0
     running_l1 = 0.0
     running_kl = 0.0
+    running_mu = 0.0
     log_count = 0
 
     try:
@@ -262,6 +313,10 @@ def main(argv: list[str] | None = None) -> int:
                     losses = policy.compute_loss(state, images, actions, action_mask=action_mask)
                     loss = losses["loss"]
 
+                if not torch.isfinite(loss):
+                    print(f"[TrainACT][警告] step {step + 1} で非有限 loss ({loss.item()}) を検出しました。スキップします。")
+                    continue
+
                 scale_before = scaler.get_scale()
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -275,32 +330,51 @@ def main(argv: list[str] | None = None) -> int:
                 running_loss += float(loss.item())
                 running_l1 += float(losses["l1"].item())
                 running_kl += float(losses["kl"].item())
+                running_mu += float(losses["mu_abs"].item())
                 log_count += 1
 
                 if step % args.log_every == 0 or step == 1 or step == args.steps:
                     elapsed = time.monotonic() - t0
                     sps = step / max(elapsed, 1.0e-6)
+                    # 推論時と同じ z=0 条件での L1 誤差と予測動作量も計測（CVAE の z 依存を即検知）
+                    policy.eval()
+                    with torch.inference_mode():
+                        pred_chunk = policy.predict_chunk(state, images)  # [B, K, 12]
+                        pred_norm = (pred_chunk - policy.action_mean) / policy.action_std
+                        target_norm = (actions - policy.action_mean) / policy.action_std
+                        mask = action_mask.unsqueeze(-1)
+                        infer_l1 = float(
+                            ((pred_norm - target_norm).abs() * mask).sum().item()
+                            / max(float(mask.sum().item()) * policy.cfg.action_dim, 1.0)
+                        )
+                        pred_span = float((pred_chunk[:, -1] - pred_chunk[:, 0]).abs().max(dim=-1).values.mean().item())
+                        gt_span = float((actions[:, -1] - actions[:, 0]).abs().max(dim=-1).values.mean().item())
+                    policy.train()
+
                     print(
                         f"[TrainACT] step {step:5d}/{args.steps} "
                         f"| loss={running_loss / log_count:.4f} "
-                        f"(l1={running_l1 / log_count:.4f}, kl={running_kl / log_count:.4f}) "
+                        f"(l1={running_l1 / log_count:.4f}, infer_l1={infer_l1:.4f}, "
+                        f"kl={running_kl / log_count:.4f}, |mu|={running_mu / log_count:.3f}) "
+                        f"| span(pred/gt)={pred_span:.3f}/{gt_span:.3f} rad "
                         f"| lr={scheduler.get_last_lr()[0]:.2e} | {sps:.1f} steps/s"
                     )
-                    running_loss = running_l1 = running_kl = 0.0
+                    running_loss = running_l1 = running_kl = running_mu = 0.0
                     log_count = 0
 
                 if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
+                    extra_meta = {"datasets": [str(p) for p in args.datasets], "dataset_diagnostics": diag}
                     ckpt = save_act_checkpoint(
                         out_dir / f"checkpoint_step_{step:06d}.pt",
                         policy,
                         step=step,
-                        extra={"datasets": [str(p) for p in args.datasets]},
+                        extra=extra_meta,
                     )
                     save_act_checkpoint(
                         out_dir / "checkpoint_latest.pt",
                         policy,
                         step=step,
-                        extra={"datasets": [str(p) for p in args.datasets]},
+                        extra=extra_meta,
                     )
                     print(f"[TrainACT] 途中保存: {ckpt} (+ checkpoint_latest.pt 更新)")
 
@@ -308,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir / "checkpoint_latest.pt",
             policy,
             step=step,
-            extra={"datasets": [str(p) for p in args.datasets]},
+            extra={"datasets": [str(p) for p in args.datasets], "dataset_diagnostics": diag},
         )
         print(f"[TrainACT] 学習完了! チェックポイント: {latest_path}")
     except KeyboardInterrupt:
@@ -317,7 +391,11 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir / "checkpoint_latest.pt",
                 policy,
                 step=step,
-                extra={"datasets": [str(p) for p in args.datasets], "interrupted": True},
+                extra={
+                    "datasets": [str(p) for p in args.datasets],
+                    "dataset_diagnostics": diag,
+                    "interrupted": True,
+                },
             )
             print(f"\n[TrainACT] 中断されました（step={step}）。途中結果を保存しました: {interrupted_path}")
         else:
