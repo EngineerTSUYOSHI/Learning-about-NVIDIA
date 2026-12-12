@@ -3,7 +3,8 @@
 このファイルは、新しいセッションや別ブランチで作業を始める AI エージェントに対して、**「このリポジトリで何を目指しているか・ブランチごとの方針と仕様の違い・環境制約・主要ファイル」** を 1 ページで伝えるためのコンテキスト資料です。
 
 > **重要（AI への最初の確認事項）**:
-> このリポジトリには **「強化学習（RL）系統（30 Hz）」** と **「双腕テレオペ・模倣学習系統（60 Hz）」** の 2 つのブランチ系統があります。作業開始時に必ず `git branch --show-current` で現在のブランチを確認し、該当する系統の前提で進めてください。
+> 現在の統合開発ブランチは **`develop`** です（`main` は NVIDIA 公式チュートリアルの原本として触らずに維持）。
+> `develop` には **「単腕 RL ＋ VLM 3 層ハイブリッド（制御 30 Hz / 描画 60 FPS）」** と **「双腕テレオペ・模倣学習（制御・描画 60 Hz）」** の両方が同居しています。作業対象がどちらの系統かを必ず確認して進めてください。
 
 ---
 
@@ -11,10 +12,10 @@
 
 - **ベース**: NVIDIA 公式 Isaac Lab チュートリアル（単腕 SO-101 バイアル把持）をフォーク・拡張したリポジトリ。
 - **現在の主軸（最優先）**:
-  - **強化学習（RL）系統（`ball_pick` 〜 `ball_pick_ver4` 等・30 Hz）** を使い、下記の **レベル分けされたゴール** に対して「できた／できない」を段階的に検証していくこと。
+  - **`develop` ブランチ上の強化学習（RL）系統（単腕 SO-101・制御 30 Hz / 描画 60 FPS）** を使い、下記の **レベル分けされたゴール** に対して「できた／できない」を段階的に検証していくこと。
   - 単体 RL だけでなく、必要に応じて **3 層ハイブリッド制御（VLM で状況判断・計画 ＋ 関数で空間移動 ＋ RL で把持特化）** を組み合わせて課題をクリアする方針。
 - **別系統・将来の検証枠（テレオペはまだ先）**:
-  - **双腕テレオペ・模倣学習系統（`bimanual_teleop`・60 Hz）** は、将来の実機双腕 SO-ARM101 での梱包タスク・模倣学習（ACT / 軽量 VLA）を見据えて先行構築した基盤ブランチ。まずは RL 側のレベル別検証を優先する。
+  - **双腕テレオペ・模倣学習系統（`develop` に統合済み・60 Hz）** は、将来の実機双腕 SO-ARM101 での梱包タスク・模倣学習（ACT / 軽量 VLA）を見据えて先行構築した基盤。まずは RL 側のレベル別検証を優先する。
 
 ---
 
@@ -45,13 +46,17 @@
 
 ---
 
-## 3. ブランチ構成と仕様の対比
+## 3. ブランチ構成と系統ごとの仕様対比
 
-| 項目 | `ball_pick` 〜 `ball_pick_ver4`（★現在の主軸） | `bimanual_teleop`（別系統・将来向け） | `main` |
+- **`develop`（★現在の統合メインブランチ）**: 単腕 RL（30 Hz 制御 / 60 FPS 描画）＋ VLM 3 層ハイブリッド ＋ 双腕テレオペ＆模倣学習（60 Hz）をすべて統合。今後の拡張は原則ここから分岐・集約する。
+- **`main`**: NVIDIA 公式チュートリアル原本（基準線として変更しない）。
+- **`ball_pick` 〜 `ball_pick_ver4` / `bimanual_teleop`**: `develop` へ統合済みの過去履歴ブランチ。
+
+| 項目 | 単腕 RL ＋ VLM 系統（★現在の主軸） | 双腕テレオペ・模倣学習系統（将来向け） | `main`（公式原本） |
 |---|---|---|---|
 | **目的** | 単腕 SO-101 での強化学習（RL）＋ VLM / 関数ハイブリッドによるレベル別ゴール検証 | 双腕 SO-ARM101 の PS5 / キーボードテレオペ＆3カメラ模倣学習（ACT / LeRobot）基盤 | NVIDIA 公式チュートリアル原本（バイアル把持） |
 | **ロボット構成** | 単腕 SO-101（1 台） | 双腕 SO-ARM101（横並び 2 台） | 単腕 SO-101（1 台） |
-| **制御・描画周波数** | **30 Hz**（`sim.dt = 1/120`, `decimation = 4`, `render_interval = 4`） | **60 Hz**（`sim.dt = 1/120`, `decimation = 2`, `render_interval = 2`） | **30 Hz** |
+| **制御・描画周波数** | **制御 30 Hz / 描画 60 FPS**（`sim.dt = 1/120`, `decimation = 4`, `render_interval = 2`） | **制御・描画ともに 60 Hz**（`sim.dt = 1/120`, `decimation = 2`, `render_interval = 2`） | 制御・描画 30 Hz |
 | **アクション表現** | 相対関節位置（`RelativeJointPositionActionCfg`・6 次元） | 絶対目標関節角（`JointPositionActionCfg`・12 次元） | 相対関節位置（6 次元） |
 | **学習手法** | 強化学習（RSL-RL PPO） | 模倣学習（ACT / LeRobot SmolVLA 等のオフライン学習） | PPO ＋ 蒸留 |
 
@@ -68,15 +73,15 @@
 
 ## 5. 主要ファイルマップ
 
-### 強化学習（RL）・VLM ハイブリッド系統（`ball_pick` 〜 `ball_pick_ver4`）
-- `src/isaaclab_tutorial/tasks/place_vial/config/so101/env_cfg.py`: 単腕 SO-101 学習用環境（30 Hz、ボールサイズ設定、報酬・終了条件・物理設定）。
-- `src/isaaclab_tutorial/tasks/place_vial/config/so101/vlm_env_cfg.py`: VLM 連携・全体俯瞰カメラ・箱内ボール配置の検証環境（`ball_pick_ver4`）。
+### 強化学習（RL）・VLM ハイブリッド系統（`develop` に統合済み）
+- `src/isaaclab_tutorial/tasks/place_vial/config/so101/env_cfg.py`: 単腕 SO-101 学習用環境（制御 30 Hz / 描画 60 FPS、ボールサイズ設定、報酬・終了条件・物理設定）。
+- `src/isaaclab_tutorial/tasks/place_vial/config/so101/vlm_env_cfg.py`: VLM 連携・全体俯瞰カメラ・箱内ボール配置の検証環境。
 - `src/isaaclab_tutorial/tasks/place_vial/mdp/`:
   - `task.py`（把持・接触・箱/ボール幾何ヘルパー）、`rewards.py`、`terminations.py`、`observations.py`、`events.py`
-  - `vlm_control.py`（VLM 認識＋等速軌道追従＋7 フェーズ連携制御、`ball_pick_ver4`）
-- `scripts/vlm_pick_and_place.py`: VLM 連携検証のスタンドアロン実行スクリプト（`ball_pick_ver4`）。
+  - `vlm_control.py`（VLM 認識＋等速軌道追従＋7 フェーズ連携制御）
+- `scripts/vlm_pick_and_place.py`: VLM 連携検証のスタンドアロン実行スクリプト。
 
-### 双腕テレオペ・模倣学習系統（`bimanual_teleop`）
+### 双腕テレオペ・模倣学習系統（`develop` に統合済み）
 - `src/isaaclab_tutorial/tasks/place_vial/config/so101/bimanual_env_cfg.py`: 双腕 60 Hz 環境・3 カメラ（俯瞰＋左右手首 320×240）・背景倉庫 USD 切替（`BIMANUAL_WAREHOUSE_USD`）。
 - `src/isaaclab_tutorial/teleop/`: `protocol.py`（TCP 受信・遅延インポート維持）、`bimanual_ik.py`（6 軸ダイレクト／IK 制御）、`recorder.py`（HDF5 録画）、`camera_preview.py`（3 カメラモニター）、`act_policy.py`（3 カメラ ACT）。
 - `scripts/`: `ps5_teleop_client.py`（ローカル用 PS5 / 12 軸キーボード）、`teleop_bimanual.py`、`replay_bimanual.py`、`export_bimanual_video.py`、`train_bimanual_act.py`、`eval_bimanual_policy.py`、`convert_hdf5_to_lerobot.py`。

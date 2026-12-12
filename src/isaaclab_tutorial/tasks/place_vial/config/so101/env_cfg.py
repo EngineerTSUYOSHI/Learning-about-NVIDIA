@@ -900,7 +900,8 @@ class SO101VialEnvCfg(ManagerBasedRLEnvCfg):
         self.episode_length_s = preset(default=10.0, sim2real=15.0)
         self.is_finite_horizon = False
         self.sim.dt = 1.0 / 120.0
-        self.sim.render_interval = self.decimation
+        # 制御は 30 Hz（decimation=4、既存 30 Hz 学習済みモデル互換）を維持しつつ、描画のみ 60 FPS で滑らかに表示
+        self.sim.render_interval = 2
         self.sim.physics = PhysicsCfg()
         self.sim.default_visualizer_cfg = VisualizerCfg(eye=(0.64, 0.0, 0.36), lookat=(0.19, 0.02, 0.075))
 
