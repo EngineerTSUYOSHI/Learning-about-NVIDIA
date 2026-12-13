@@ -1,12 +1,12 @@
-"""SO-101 vial placement from full state, with an opt-in ``sim2real`` preset.
+"""SO-101 object pick task from full state, with an opt-in ``sim2real`` preset.
 
-Selecting ``presets=sim2real`` enables the physical randomization used for robot transfer. The wrist-camera task in
-:mod:`.camera_env_cfg` inherits this task, so a state teacher and its camera student see the same physics.
+Selecting ``presets=sim2real`` enables the physical randomization used for robot transfer.
 """
 
 from __future__ import annotations
 
 import math
+import os
 from typing import Any
 
 import torch
@@ -38,11 +38,18 @@ from isaaclab_tasks.utils import PresetCfg, preset
 
 from isaaclab_assets.robots import so101
 
-from isaaclab_tutorial.assets import BALL_USD, DESK_USD
+from isaaclab_tutorial.assets import DESK_USD, OBJECT_SHAPES
 from isaaclab_tutorial.tasks.place_vial import mdp
 
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
 ARM_JOINTS = JOINTS[:-1]
+
+# 把持対象オブジェクトの形状（Lv5対応）: "ball" | "cube" | "cylinder" | "cone" | "triangular_pyramid"
+# 環境変数 SO101_OBJECT_SHAPE でも切り替え可能（例: SO101_OBJECT_SHAPE=cube uv run isaaclab ...）
+TARGET_OBJECT_SHAPE: str = os.environ.get("SO101_OBJECT_SHAPE", "ball")
+if TARGET_OBJECT_SHAPE not in OBJECT_SHAPES:
+    raise ValueError(f"Unknown SO101_OBJECT_SHAPE={TARGET_OBJECT_SHAPE!r}. Choose from {tuple(OBJECT_SHAPES)}.")
+TARGET_OBJECT_USD = OBJECT_SHAPES[TARGET_OBJECT_SHAPE]
 
 # ボール直径のランダム化設定 [m]（環境ごとに起動時に割り当てられ、その環境では学習中固定される）
 # ランダム化する場合の例: BALL_DIAMETER_RANGE = (0.01, 0.06), BALL_DIAMETER_STEP = 0.005（1cm〜6cmの5mm刻み）
@@ -568,11 +575,11 @@ class SO101SceneCfg(InteractiveSceneCfg):
         soft_joint_pos_limit_factor=0.98,
     )
 
-    # 直径5cmのボールオブジェクト（assets/workshop/ball.usda から読み込み）
+    # 把持対象オブジェクト（既定は直径5cmボール、SO101_OBJECT_SHAPE で cube/cylinder/cone/triangular_pyramid へ切替可能）
     ball = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Ball",
         spawn=BallSpawnCfg(
-            usd_path=str(BALL_USD),
+            usd_path=str(TARGET_OBJECT_USD),
             rigid_props=preset(
                 default=None,
                 physx=PhysxRigidBodyCfg(solver_position_iteration_count=PHYSX_SOLVER_POSITION_ITERATIONS),

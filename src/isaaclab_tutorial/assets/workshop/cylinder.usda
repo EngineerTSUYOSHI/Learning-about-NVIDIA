@@ -1,0 +1,42 @@
+#usda 1.0
+(
+    defaultPrim = "Cylinder"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Cylinder" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+)
+{
+    float physics:mass = 0.02
+
+    # 円柱（直径5cm・高さ5cm）
+    def Cylinder "Geometry" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </Cylinder/Looks/CylinderMaterial>
+        uniform token axis = "Z"
+        double height = 0.05
+        double radius = 0.025
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Scope "Looks"
+    {
+        def Material "CylinderMaterial"
+        {
+            token outputs:surface.connect = </Cylinder/Looks/CylinderMaterial/Shader.outputs:surface>
+
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.18, 0.72, 0.35)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.4
+            }
+        }
+    }
+}

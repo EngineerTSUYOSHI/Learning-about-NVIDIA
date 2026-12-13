@@ -1,0 +1,40 @@
+#usda 1.0
+(
+    defaultPrim = "Cube"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Cube" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+)
+{
+    float physics:mass = 0.02
+
+    # 立方体（1辺5cm）
+    def Cube "Geometry" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </Cube/Looks/CubeMaterial>
+        double size = 0.05
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Scope "Looks"
+    {
+        def Material "CubeMaterial"
+        {
+            token outputs:surface.connect = </Cube/Looks/CubeMaterial/Shader.outputs:surface>
+
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.9, 0.22, 0.2)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.4
+            }
+        }
+    }
+}
