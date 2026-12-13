@@ -238,9 +238,10 @@ class SO101MultiBoxSceneCfg(SO101SceneCfg):
 
 @configclass
 class SO101MultiBoxVLMEnvCfg(SO101VialEnvCfg):
-    """箱Lv5用: 赤・青・黄の3箱（各同色ボール3個入り）＋箱外ボール1個の検証環境。"""
+    """箱Lv5用: 赤・青・黄の3箱（各同色ボール3個入り）＋箱外ボール1個をVLM連携で指示箱へ投入する検証環境。"""
 
     scene: SO101MultiBoxSceneCfg = SO101MultiBoxSceneCfg(num_envs=1, env_spacing=0.9, replicate_physics=True)
+    actions: VLMActionsCfg = VLMActionsCfg()
 
     def __post_init__(self):
         super().__post_init__()

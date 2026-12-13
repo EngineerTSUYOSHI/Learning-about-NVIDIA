@@ -77,6 +77,84 @@ SLOT_OFFSETS_BY_SHAPE: dict[str, dict[str, tuple[float, float]]] = {
 }
 
 
+# 箱Lv5（3色マルチ箱）の色名エイリアスと日本語表記
+TARGET_BOX_ALIASES: dict[str, str] = {
+    "red": "red",
+    "赤": "red",
+    "赤い": "red",
+    "blue": "blue",
+    "青": "blue",
+    "青い": "blue",
+    "yellow": "yellow",
+    "黄": "yellow",
+    "黄色": "yellow",
+    "黄色い": "yellow",
+}
+
+BOX_COLOR_LABELS_JA: dict[str, tuple[str, str]] = {
+    "red": ("赤い箱", "赤いボール"),
+    "blue": ("青い箱", "青いボール"),
+    "yellow": ("黄色い箱", "黄色いボール"),
+}
+
+
+def resolve_target_box_color(raw: str | None = None) -> str:
+    """環境変数 ``SO101_TARGET_BOX`` または指定文字列から対象箱の色キー（'red'/'blue'/'yellow'）を返す。"""
+    value = (raw if raw is not None else os.environ.get("SO101_TARGET_BOX", "blue")).strip().lower()
+    if value in ("", "auto"):
+        return "blue"
+    if value in TARGET_BOX_ALIASES:
+        return TARGET_BOX_ALIASES[value]
+    raise ValueError(
+        f"Unknown SO101_TARGET_BOX={value!r}. Choose from ('red', 'blue', 'yellow', '赤', '青', '黄')."
+    )
+
+
+def _resolve_active_box(
+    env: ManagerBasedRLEnv, origins: torch.Tensor
+) -> tuple[str, str | None, torch.Tensor, tuple[str, float, float, float], list[tuple[str, float, float, float, float]]]:
+    """シーンから対象箱を解決する（単箱 ``box`` と 3色マルチ箱 ``box_red/blue/yellow`` の両対応）。
+
+    Returns:
+        ``(box_name, color_key, box_local_pos, (shape, size_x, size_y, height), all_box_footprints)``
+    """
+    scene_keys = set(env.scene.keys())  # noqa: SIM118
+    multi_names = [f"box_{c}" for c in ("red", "blue", "yellow") if f"box_{c}" in scene_keys]
+    if multi_names:
+        color_key = resolve_target_box_color()
+        box_name = f"box_{color_key}"
+        if box_name not in scene_keys:
+            box_name = multi_names[0]
+            color_key = box_name.removeprefix("box_")
+        all_names = multi_names
+    else:
+        color_key = None
+        box_name = "box"
+        all_names = ["box"] if "box" in scene_keys else []
+
+    box_entity = env.scene[box_name]
+    box_local = box_entity.data.root_pos_w.torch - origins
+    spawn = box_entity.cfg.spawn
+    shape = str(getattr(spawn, "shape", "square"))
+    base_size = float(getattr(spawn, "size", BOX_SIZE))
+    size_x = float(getattr(spawn, "size_x", None) or base_size)
+    size_y = float(getattr(spawn, "size_y", None) or base_size)
+    height = float(getattr(spawn, "height", BOX_HEIGHT))
+
+    footprints: list[tuple[str, float, float, float, float]] = []
+    for name in all_names:
+        ent = env.scene[name]
+        pos = ent.data.root_pos_w.torch[0] - origins[0]
+        sp = ent.cfg.spawn
+        sp_shape = str(getattr(sp, "shape", "square"))
+        sp_base = float(getattr(sp, "size", BOX_SIZE))
+        sp_sx = float(getattr(sp, "size_x", None) or sp_base)
+        sp_sy = float(getattr(sp, "size_y", None) or sp_base)
+        footprints.append((sp_shape, float(pos[0]), float(pos[1]), sp_sx, sp_sy))
+
+    return box_name, color_key, box_local, (shape, size_x, size_y, height), footprints
+
+
 def _get_overhead_camera_params(env: ManagerBasedRLEnv) -> tuple[tuple[float, float, float], float, float]:
     """環境の ``overhead_camera`` 設定から (pos, focal_length, horizontal_aperture) を取得する。"""
     default_pos = (0.28, 0.0, 0.65)
@@ -185,8 +263,9 @@ def ask_local_vlm_ball_position(
     box_shape: str = "square",
     box_size_x: float = BOX_SIZE,
     box_size_y: float = BOX_SIZE,
+    exclude_boxes: list[tuple[str, float, float, float, float]] | None = None,
 ) -> tuple[float, float]:
-    """俯瞰カメラの全体RGB画像をローカルVLMへ送り、緑の箱の外にある青いボールのローカルXY座標 [m] を推定する。"""
+    """俯瞰カメラの全体RGB画像をローカルVLMへ送り、箱の外にあるターゲットボールのローカルXY座標 [m] を推定する。"""
     from PIL import Image
 
     img_np = rgb_tensor[0, ..., :3].detach().cpu().numpy()
@@ -203,13 +282,24 @@ def ask_local_vlm_ball_position(
     pil_img.save(buf, format="PNG")
     img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
 
-    prompt = (
-        f"画像は机を真上から撮影したものです（解像度: 幅{w}px × 高さ{h}px）。\n"
-        "机の上には緑色の箱（中に青いボールが3個入っています）と、箱の外に単独で置かれた青いボールが1個あります。\n"
-        "緑色の箱の【外】にある青いボール1個の位置を、画像上のピクセル座標（左上原点: xは0〜"
-        f"{w}, yは0〜{h}）のバウンディングボックス [x1, y1, x2, y2] で検出し、JSONのみで答えてください:\n"
-        '{"bbox_2d": [x1, y1, x2, y2]}'
-    )
+    is_multi_box = exclude_boxes is not None and len(exclude_boxes) > 1
+    if is_multi_box:
+        prompt = (
+            f"画像は机を真上から撮影したものです（解像度: 幅{w}px × 高さ{h}px）。\n"
+            "机の上には赤・青・黄色の3つの箱（各箱の中に同じ色のボールが3個ずつ入っています）と、"
+            "どの箱にも入っていない箱外の青いボールが1個あります。\n"
+            "どの箱の【外】にある単独のボール1個の位置を、画像上のピクセル座標（左上原点: xは0〜"
+            f"{w}, yは0〜{h}）のバウンディングボックス [x1, y1, x2, y2] で検出し、JSONのみで答えてください:\n"
+            '{"bbox_2d": [x1, y1, x2, y2]}'
+        )
+    else:
+        prompt = (
+            f"画像は机を真上から撮影したものです（解像度: 幅{w}px × 高さ{h}px）。\n"
+            "机の上には緑色の箱（中に青いボールが3個入っています）と、箱の外に単独で置かれた青いボールが1個あります。\n"
+            "緑色の箱の【外】にある青いボール1個の位置を、画像上のピクセル座標（左上原点: xは0〜"
+            f"{w}, yは0〜{h}）のバウンディングボックス [x1, y1, x2, y2] で検出し、JSONのみで答えてください:\n"
+            '{"bbox_2d": [x1, y1, x2, y2]}'
+        )
     payload = {
         "model": vlm_model,
         "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
@@ -269,17 +359,19 @@ def ask_local_vlm_ball_position(
     ball_y = cam_pos[1] - (u - w * 0.5) / px_per_m
     ball_x = cam_pos[0] - (v - h * 0.5) / px_per_m
 
-    # 緑の箱の内側を誤検出していないか安全チェック（正方形・長方形・丸型対応）
-    dx_box = ball_x - box_local_xy[0]
-    dy_box = ball_y - box_local_xy[1]
-    if box_shape == "circle":
-        inside_box = math.hypot(dx_box, dy_box) < (0.5 * min(box_size_x, box_size_y) + 0.005)
-    else:
-        inside_box = abs(dx_box) < (0.5 * box_size_x + 0.005) and abs(dy_box) < (0.5 * box_size_y + 0.005)
-    if inside_box:
-        raise ValueError(
-            f"VLMが箱内のボールを誤検出しました (推定: x={ball_x:.3f}, y={ball_y:.3f}, 箱中心: {box_local_xy})"
-        )
+    # 箱の内側を誤検出していないか安全チェック（単箱・3色マルチ箱、正方形・長方形・丸型対応）
+    boxes_to_check = exclude_boxes or [(box_shape, box_local_xy[0], box_local_xy[1], box_size_x, box_size_y)]
+    for b_shape, b_x, b_y, b_sx, b_sy in boxes_to_check:
+        dx_box = ball_x - b_x
+        dy_box = ball_y - b_y
+        if b_shape == "circle":
+            inside_box = math.hypot(dx_box, dy_box) < (0.5 * min(b_sx, b_sy) + 0.005)
+        else:
+            inside_box = abs(dx_box) < (0.5 * b_sx + 0.005) and abs(dy_box) < (0.5 * b_sy + 0.005)
+        if inside_box:
+            raise ValueError(
+                f"VLMが箱内のボールを誤検出しました (推定: x={ball_x:.3f}, y={ball_y:.3f}, 箱中心: ({b_x:.3f}, {b_y:.3f}))"
+            )
     return ball_x, ball_y
 
 
@@ -322,6 +414,7 @@ def ask_local_vlm_empty_slot(
     box_size_x: float = BOX_SIZE,
     box_size_y: float = BOX_SIZE,
     box_height: float = BOX_HEIGHT,
+    box_color_key: str | None = None,
 ) -> str:
     """俯瞰カメラのRGB画像から箱を切り抜いてローカルVLMへ送り、空いているスロットキーを判定させる。"""
     pil_img = _crop_and_annotate_box_image(
@@ -344,20 +437,21 @@ def ask_local_vlm_empty_slot(
     pil_img.save(buf, format="PNG")
     img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
 
+    box_label, ball_label = BOX_COLOR_LABELS_JA.get(box_color_key or "", ("緑色の箱", "青いボール"))
     if box_shape == "rectangle":
         prompt = (
-            "画像は縦長の緑色の箱を真上から拡大し、黄色い横線で上から順に 1, 2, 3, 4 の4つの区画に区切ったものです。\n"
-            "現在3つの区画に青いボールが入っており、1つの区画だけボールが無く空いています。\n"
-            "青いボールが入っていない空いている区画の番号を1つだけ選び、JSONのみで答えてください:\n"
+            f"画像は縦長の{box_label}を真上から拡大し、黄色い横線で上から順に 1, 2, 3, 4 の4つの区画に区切ったものです。\n"
+            f"現在3つの区画に{ball_label}が入っており、1つの区画だけボールが無く空いています。\n"
+            "ボールが入っていない空いている区画の番号を1つだけ選び、JSONのみで答えてください:\n"
             '{"empty_slot": "1" | "2" | "3" | "4"}'
         )
     else:
-        shape_desc = "丸い緑色の箱" if box_shape == "circle" else "緑色の箱"
+        shape_desc = f"丸い{box_label}" if box_shape == "circle" else box_label
         prompt = (
             f"画像は{shape_desc}を真上から拡大し、黄色い十字線で4つの区画に区切ったものです。\n"
             "左上=TL(top_left)、右上=TR(top_right)、左下=BL(bottom_left)、右下=BR(bottom_right)です。\n"
-            "現在3つの区画に青いボールが入っており、1つの区画だけボールが無く空いています。\n"
-            "青いボールが入っていない空いている区画を1つだけ選び、JSONのみで答えてください:\n"
+            f"現在3つの区画に{ball_label}が入っており、1つの区画だけボールが無く空いています。\n"
+            "ボールが入っていない空いている区画を1つだけ選び、JSONのみで答えてください:\n"
             '{"empty_slot": "top_left" | "top_right" | "bottom_left" | "bottom_right"}'
         )
     payload = {
@@ -552,10 +646,12 @@ def _solve_arm_joints_from_table(
 
 
 def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
-    """開始直後のVLM認識（箱外ボール位置＋空きスロット）、および全フェーズ（接近→RL把持→運搬→リリース）の状態を更新する。"""
+    """開始直後のVLM認識（箱外ボール位置＋指示箱の空きスロット）、および全フェーズ（接近→RL把持→運搬→リリース）の状態を更新する。"""
     _ensure_vlm_state(env)
     origins = env.scene.env_origins
-    box_local = env.scene["box"].data.root_pos_w.torch - origins
+    box_name, box_color_key, box_local, (box_shape, box_size_x, box_size_y, box_height), all_box_footprints = (
+        _resolve_active_box(env, origins)
+    )
     ball_local = env.scene["ball"].data.root_pos_w.torch - origins
 
     # 0. 把持中の接触状態を乱さないよう、アームがホーム姿勢にある開始時点でFKテーブルを事前構築しておく
@@ -568,20 +664,23 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
         vlm_url = os.environ.get("SO101_VLM_URL", "http://localhost:11434/api/chat")
         vlm_model = os.environ.get("SO101_VLM_MODEL", "qwen2.5vl:7b")
 
-        # デフォルト（フォールバック／モック用）として環境の正解ボール位置と正解空きスロットをセット
+        # デフォルト（フォールバック／モック用）として環境の正解ボール位置と指示箱の正解空きスロットをセット
         default_ball_xy = ball_local[:, :2].clone()
-        default_offset = getattr(
-            env, "_so101_empty_slot_offset", torch.zeros((env.num_envs, 2), device=env.device)
-        ).clone()
+        if box_color_key is not None and hasattr(env, "_so101_multibox_empty_slots"):
+            default_offset = env._so101_multibox_empty_slots[box_color_key].clone()
+        else:
+            default_offset = getattr(
+                env, "_so101_empty_slot_offset", torch.zeros((env.num_envs, 2), device=env.device)
+            ).clone()
         env._so101_vlm_ball_xy[:] = default_ball_xy
         env._so101_vlm_slot_offset[:] = default_offset
 
+        target_tag = f"{box_name}({box_color_key})" if box_color_key is not None else box_name
         if vlm_mode != "mock" and "overhead_camera" in env.scene.sensors:
             env.scene.sensors["overhead_camera"].update(dt=env.step_dt)
             rgb = env.scene.sensors["overhead_camera"].data.output["rgb"].torch
             cam_pos, focal_length, horizontal_aperture = _get_overhead_camera_params(env)
             box_xy = (float(box_local[0, 0]), float(box_local[0, 1]))
-            box_shape, box_size_x, box_size_y, box_height, _ = box_geometry_params(env)
             ball_z = float(0.035 + ball_radius(env)[0])
 
             # ① 箱外ボールの位置推定
@@ -598,6 +697,7 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                     box_shape=box_shape,
                     box_size_x=box_size_x,
                     box_size_y=box_size_y,
+                    exclude_boxes=all_box_footprints,
                 )
                 env._so101_vlm_ball_xy[:, 0] = bx
                 env._so101_vlm_ball_xy[:, 1] = by
@@ -612,7 +712,7 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                     f"(pos=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f})): {err}"
                 )
 
-            # ② 箱の空きスロット判定（正方形・丸型: TL/TR/BL/BR、長方形: 1〜4）
+            # ② 指示箱の空きスロット判定（正方形・丸型: TL/TR/BL/BR、長方形: 1〜4）
             try:
                 slot_key = ask_local_vlm_empty_slot(
                     rgb,
@@ -626,23 +726,24 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                     box_size_x=box_size_x,
                     box_size_y=box_size_y,
                     box_height=box_height,
+                    box_color_key=box_color_key,
                 )
                 slot_table = SLOT_OFFSETS_BY_SHAPE.get(box_shape, SLOT_OFFSETS)
                 dx, dy = slot_table[slot_key]
                 env._so101_vlm_slot_offset[:, 0] = dx
                 env._so101_vlm_slot_offset[:, 1] = dy
                 print(
-                    f"[VLM判定] 開始時判定スロット({box_shape}): {slot_key} -> offset=({dx:+.3f}, {dy:+.3f}) "
+                    f"[VLM判定] 対象箱={target_tag} 判定スロット({box_shape}): {slot_key} -> offset=({dx:+.3f}, {dy:+.3f}) "
                     f"(正解: ({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f}))"
                 )
             except Exception as err:
                 print(
-                    f"[VLM判定] ローカルVLM未接続のため環境の空きスロット座標を使用します "
+                    f"[VLM判定] 対象箱={target_tag} ローカルVLM未接続のため環境の空きスロット座標を使用します "
                     f"(offset=({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f})): {err}"
                 )
         else:
             print(
-                f"[VLM判定] ボール位置・空きスロット座標を記憶(モック): "
+                f"[VLM判定] 対象箱={target_tag} ボール位置・空きスロット座標を記憶(モック): "
                 f"ball=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f}), "
                 f"slot_offset=({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f})"
             )

@@ -198,15 +198,20 @@ def ball_lift_height_progress(env: ManagerBasedRLEnv) -> torch.Tensor:
     return (ball_height(env) - ball_rest_height(env)).clamp_min(0.0)
 
 
-def ball_in_box(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """各環境のボールサイズ・箱形状（正方形・長方形・丸型）に応じて、ボールが箱の内側に入っている場合に True を返す。"""
-    if "box" not in env.scene.keys():  # noqa: SIM118
-        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+def _ball_in_single_box(env: ManagerBasedRLEnv, box_name: str) -> torch.Tensor:
+    """指定された名前の箱1つについて、ボールがその内側に入っているかを返す。"""
     ball_pos = env.scene["ball"].data.root_pos_w.torch
-    box_pos = env.scene["box"].data.root_pos_w.torch
+    box_entity = env.scene[box_name]
+    box_pos = box_entity.data.root_pos_w.torch
     rel = ball_pos - box_pos
     r = ball_radius(env)
-    shape, size_x, size_y, height, wall_t = box_geometry_params(env)
+    spawn = box_entity.cfg.spawn
+    shape = str(getattr(spawn, "shape", "square"))
+    base_size = float(getattr(spawn, "size", BOX_SIZE))
+    size_x = float(getattr(spawn, "size_x", None) or base_size)
+    size_y = float(getattr(spawn, "size_y", None) or base_size)
+    height = float(getattr(spawn, "height", BOX_HEIGHT))
+    wall_t = float(getattr(spawn, "wall_thickness", BOX_WALL_THICKNESS))
     if shape == "circle":
         inner_radius = 0.5 * min(size_x, size_y) - wall_t - 0.5 * r
         in_xy = torch.linalg.vector_norm(rel[:, :2], dim=-1) <= inner_radius
@@ -216,3 +221,15 @@ def ball_in_box(env: ManagerBasedRLEnv) -> torch.Tensor:
         in_xy = (rel[:, 0].abs() <= inner_half_x) & (rel[:, 1].abs() <= inner_half_y)
     in_z = (rel[:, 2] >= wall_t + 0.5 * r) & (rel[:, 2] <= height + r)
     return in_xy & in_z
+
+
+def ball_in_box(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """各環境のボールサイズ・箱形状（単箱・3色マルチ箱）に応じて、ボールがいずれかの箱の内側に入っている場合に True を返す。"""
+    scene_keys = set(env.scene.keys())  # noqa: SIM118
+    box_names = [name for name in ("box", "box_red", "box_blue", "box_yellow") if name in scene_keys]
+    if not box_names:
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    result = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    for name in box_names:
+        result |= _ball_in_single_box(env, name)
+    return result
