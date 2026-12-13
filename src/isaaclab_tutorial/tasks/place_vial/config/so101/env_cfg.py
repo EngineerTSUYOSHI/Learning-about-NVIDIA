@@ -51,15 +51,29 @@ if TARGET_OBJECT_SHAPE not in OBJECT_SHAPES:
     raise ValueError(f"Unknown SO101_OBJECT_SHAPE={TARGET_OBJECT_SHAPE!r}. Choose from {tuple(OBJECT_SHAPES)}.")
 TARGET_OBJECT_USD = OBJECT_SHAPES[TARGET_OBJECT_SHAPE]
 
+def _parse_float_pair(env_var: str, default: tuple[float, float]) -> tuple[float, float]:
+    raw = os.environ.get(env_var)
+    if not raw:
+        return default
+    parts = [float(x.strip()) for x in raw.split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"{env_var} must have 2 comma-separated floats, got {raw!r}")
+    return (parts[0], parts[1])
+
+
 # ボール直径のランダム化設定 [m]（環境ごとに起動時に割り当てられ、その環境では学習中固定される）
-# ランダム化する場合の例: BALL_DIAMETER_RANGE = (0.01, 0.06), BALL_DIAMETER_STEP = 0.005（1cm〜6cmの5mm刻み）
-BALL_DIAMETER_RANGE: tuple[float, float] = (0.05, 0.05)  # 今回は 5cm 固定
-BALL_DIAMETER_STEP: float = 0.005
+# 環境変数 SO101_BALL_DIAMETER_RANGE="0.02,0.07", SO101_BALL_DIAMETER_STEP="0.005" で上書き可能
+BALL_DIAMETER_RANGE: tuple[float, float] = _parse_float_pair("SO101_BALL_DIAMETER_RANGE", (0.05, 0.05))
+BALL_DIAMETER_STEP: float = float(os.environ.get("SO101_BALL_DIAMETER_STEP", "0.005"))
+# ボール出現範囲および把持スタート確率の環境変数オーバーライド
+BALL_POS_CENTER: tuple[float, float] = _parse_float_pair("SO101_BALL_POS_CENTER", (0.33, 0.08))
+BALL_POS_NOISE: tuple[float, float] = _parse_float_pair("SO101_BALL_POS_NOISE", (0.03, 0.04))
+BALL_GRASP_PROB: float = float(os.environ.get("SO101_GRASP_PROB", "0.0"))
 # シミュレーション起動時に各環境へ割り当てられたボール半径 [m] を保持するリスト
 _ENV_BALL_RADII: list[float] = []
 
-# 直径5cmボールが無理なく爪の間に入るよう、初期開き角度を少し広め（30度）に設定
-PREGRASP_GRIPPER_POSITION = math.radians(30.0)
+# 直径7cmボールまで無理なく爪の間に入るよう、初期開き角度を50度（先端間隔約9.0cm）に設定
+PREGRASP_GRIPPER_POSITION = math.radians(50.0)
 GRASP_GRIPPER_POSITION = math.radians(-8.9)
 RELEASE_GRIPPER_POSITION = math.radians(36.97)
 
@@ -548,7 +562,7 @@ def _subset(values: dict[str, float], names: list[str]) -> dict[str, float]:
 
 
 # Halving vial friction on PhysX reproduces Newton's in-hand grasp pose.
-VIAL_FRICTION_RANGE = (0.7, 1.3)
+VIAL_FRICTION_RANGE = (0.65, 0.80)
 PHYSX_VIAL_FRICTION_RANGE = tuple(v * 0.5 for v in VIAL_FRICTION_RANGE)
 
 # A softer gripper drive on PhysX reproduces Newton's stall angle against the vial.
@@ -711,8 +725,8 @@ class ActionsCfg:
     gripper_action = RelativeJointPositionActionCfg(
         asset_name="robot",
         joint_names=["gripper"],
-        # Avoid opening a grasp rapidly from a small policy bias.
-        scale=0.02,
+        # 2cm〜7cmの幅広いサイズに追従しつつ探索ノイズでガタつかないスケール
+        scale=0.025,
         use_zero_offset=True,
     )
 
@@ -788,11 +802,11 @@ class EventsCfg:
         func=mdp.reset_ball_step1,
         mode="reset",
         params={
-            "ball_pos_center": (0.33, 0.08),
-            "ball_pos_noise": (0.03, 0.04),
+            "ball_pos_center": BALL_POS_CENTER,
+            "ball_pos_noise": BALL_POS_NOISE,
             "box_pos_center": (0.33, -0.10),
             "box_pos_noise": (0.03, 0.04),
-            "grasp_prob": 0.3,  # ← ここをコメントアウトすれば把持スタートOFF
+            "grasp_prob": BALL_GRASP_PROB,
         },
     )
 
@@ -874,8 +888,8 @@ class RewardsCfg:
     )
     # 持ち上げシェーピング報酬: ボールを浮かせている間、目標持ち上げ高さ（ボール下端+10cm）に近づくほど加点
     lift_progress = RewTerm(func=mdp.lift_progress, weight=0.5, params={"pinch_bonus": 0.1})
-    # キープ継続報酬: 目標高さ（+10cm）以上で5秒間（150ステップ）保持し続ける動機を与える（5秒合計+22.5 < 成功+200）
-    hold_progress = RewTerm(func=mdp.hold_progress, weight=0.15)
+    # キープ継続報酬: 目標高さ（+10cm）以上で5秒間（150ステップ）保持し続ける動機を与える（lift_progress=0.5より高くしてホバリング局所解を防止、5秒合計+90 < 成功+200）
+    hold_progress = RewTerm(func=mdp.hold_progress, weight=0.6)
     # マイルストーン報酬: 把持(+10.0), リフト(+20.0) の1回限りボーナス
     milestones = RewTerm(
         func=mdp.milestones, weight=1.0, params={"grasp_bonus": 10.0, "lift_bonus": 20.0}

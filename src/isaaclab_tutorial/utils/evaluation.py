@@ -165,8 +165,26 @@ def _install_episode_counter(target: int) -> list[str]:
         if terminal_hole is not None:
             for hole in terminal_hole[done_ids][success].tolist():
                 successes_by_hole[hole] += 1
-        progress = env._so101_terminal_progress[done_ids]
-        peak_force = env._so101_terminal_max_rack_force[done_ids]
+        if hasattr(env, "_so101_terminal_progress"):
+            progress = env._so101_terminal_progress[done_ids]
+        else:
+            ball_prog = getattr(env, "_so101_ball_progress", None)
+            if ball_prog is not None:
+                progress = torch.stack(
+                    (
+                        ball_prog.grasped[done_ids].bool(),
+                        ball_prog.lifted[done_ids].bool(),
+                        torch.zeros_like(success, dtype=torch.bool),
+                        torch.zeros_like(success, dtype=torch.bool),
+                    ),
+                    dim=-1,
+                )
+            else:
+                progress = torch.zeros((done_ids.numel(), 4), dtype=torch.bool, device=done_ids.device)
+        if hasattr(env, "_so101_terminal_max_rack_force"):
+            peak_force = env._so101_terminal_max_rack_force[done_ids]
+        else:
+            peak_force = torch.zeros(done_ids.numel(), device=done_ids.device)
         support_force = getattr(env, "_so101_terminal_max_support_force", None)
         support_time = getattr(env, "_so101_terminal_support_contact_time", None)
         if support_force is not None:
@@ -179,9 +197,10 @@ def _install_episode_counter(target: int) -> list[str]:
         counts["lifted"] += int(progress[:, 1].sum())
         counts["inserted"] += int(progress[:, 2].sum())
         counts["unsafe_rack_contact"] += int(progress[:, 3].sum())
-        vial_lost = env.termination_manager.get_term("vial_dropped") | env.termination_manager.get_term(
-            "vial_out_of_bounds"
-        )
+        active_terms = set(env.termination_manager.active_terms)
+        dropped_key = "vial_dropped" if "vial_dropped" in active_terms else "ball_dropped"
+        oob_key = "vial_out_of_bounds" if "vial_out_of_bounds" in active_terms else "ball_out_of_bounds"
+        vial_lost = env.termination_manager.get_term(dropped_key) | env.termination_manager.get_term(oob_key)
         counts["vial_lost"] += int(vial_lost[done_ids].sum())
         counts["timed_out"] += int(env.termination_manager.get_term("time_out")[done_ids].sum())
         sums["peak_rack_force"] += float(peak_force.sum())

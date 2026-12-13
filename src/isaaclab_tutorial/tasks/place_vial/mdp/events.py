@@ -61,48 +61,64 @@ def compute_mass_for_radius(radius: float, base_mass: float = 0.100, base_radius
     return base_mass * (radius / base_radius) ** 3
 
 
-def randomize_ball_mass_by_size(
-    env: ManagerBasedRLEnv,
-    env_ids: torch.Tensor | None,
-    asset_cfg: SceneEntityCfg,
-    base_mass: float = 0.100,
-    mass_scale_range: tuple[float, float] = (1.0, 1.0),
-) -> None:
+class randomize_ball_mass_by_size(ManagerTermBase):
     """各環境のボールサイズ（半径）に応じて同一密度の質量 ``base_mass * (r / r0)^3`` を設定する。"""
-    from isaaclab.envs.mdp import randomize_rigid_body_mass
 
-    from isaaclab_tutorial.tasks.place_vial.config.so101.env_cfg import _ENV_BALL_RADII
+    def __init__(self, cfg: EventTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.asset_cfg: SceneEntityCfg = cfg.params["asset_cfg"]
+        self.asset = env.scene[self.asset_cfg.name]
+        self.default_mass: torch.Tensor | None = None
+        self.default_inertia: torch.Tensor | None = None
 
-    from .task import BALL_RADIUS
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: torch.Tensor | slice | None,
+        asset_cfg: SceneEntityCfg,
+        base_mass: float = 0.100,
+        mass_scale_range: tuple[float, float] = (1.0, 1.0),
+    ) -> None:
+        from isaaclab_tutorial.tasks.place_vial.config.so101.env_cfg import _ENV_BALL_RADII
 
-    ids = _ids(env, env_ids)
-    if len(ids) == 0:
-        return
+        from .task import BALL_RADIUS
 
-    if hasattr(env, "_so101_ball_radius"):
-        all_radii = env._so101_ball_radius
-    elif len(_ENV_BALL_RADII) == env.num_envs:
-        all_radii = torch.tensor(_ENV_BALL_RADII, dtype=torch.float32, device=env.device)
-        env._so101_ball_radius = all_radii
-    else:
-        all_radii = torch.full((env.num_envs,), BALL_RADIUS, dtype=torch.float32, device=env.device)
+        if self.default_mass is None:
+            self.default_mass = self.asset.data.body_mass.torch.clone()
+        if self.default_inertia is None:
+            self.default_inertia = self.asset.data.body_inertia.torch.clone()
 
-    radii_for_ids = all_radii[ids].detach().cpu().tolist()
-    groups: dict[float, list[int]] = {}
-    for env_id, r in zip(ids.detach().cpu().tolist(), radii_for_ids, strict=True):
-        groups.setdefault(round(float(r), 6), []).append(int(env_id))
+        ids = _ids(env, env_ids)
+        if len(ids) == 0:
+            return
 
-    lo_scale, hi_scale = mass_scale_range
-    for r_key, group_list in groups.items():
-        nominal_mass = compute_mass_for_radius(r_key, base_mass=base_mass, base_radius=BALL_RADIUS)
-        group_ids = torch.tensor(group_list, dtype=torch.long, device=env.device)
-        randomize_rigid_body_mass(
-            env,
-            group_ids,
-            asset_cfg=asset_cfg,
-            mass_distribution_params=(nominal_mass * lo_scale, nominal_mass * hi_scale),
-            operation="abs",
-        )
+        if hasattr(env, "_so101_ball_radius"):
+            all_radii = env._so101_ball_radius
+        elif len(_ENV_BALL_RADII) == env.num_envs:
+            all_radii = torch.tensor(_ENV_BALL_RADII, dtype=torch.float32, device=env.device)
+            env._so101_ball_radius = all_radii
+        else:
+            all_radii = torch.full((env.num_envs,), BALL_RADIUS, dtype=torch.float32, device=env.device)
+
+        body_ids = self.asset_cfg.body_ids
+        env_rows = ids[:, None] if not isinstance(body_ids, slice) else ids
+
+        radii = all_radii[ids]
+        nominal_masses = base_mass * (radii / BALL_RADIUS).pow(3)
+        lo_scale, hi_scale = mass_scale_range
+        if hi_scale > lo_scale:
+            scales = torch.empty_like(nominal_masses).uniform_(lo_scale, hi_scale)
+        else:
+            scales = torch.full_like(nominal_masses, lo_scale)
+        target_masses = torch.clamp(nominal_masses * scales, min=1e-4)
+
+        default_sub_mass = self.default_mass[env_rows, body_ids]
+        new_masses = target_masses.to(device=default_sub_mass.device, dtype=default_sub_mass.dtype).unsqueeze(-1).expand_as(default_sub_mass).clone()
+        self.asset.set_masses_index(masses=new_masses, body_ids=body_ids, env_ids=ids)
+
+        ratios = new_masses / torch.clamp(default_sub_mass, min=1e-6)
+        new_inertias = self.default_inertia[env_rows, body_ids] * ratios[..., None]
+        self.asset.set_inertias_index(inertias=new_inertias, body_ids=body_ids, env_ids=ids)
 
 
 # --- STEP 1: ボール把持＆持ち上げ用のリセットイベント ---

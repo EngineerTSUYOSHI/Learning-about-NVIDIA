@@ -66,6 +66,15 @@ class ball_lift_success(ManagerTermBase):
             env._so101_terminal_support_contact_time = self.support_contact_time.clone()
 
         env._so101_terminal_time_to_success_s = self.progress.time_to_success.float() * env.step_dt
+        env._so101_terminal_progress = torch.stack(
+            (
+                self.progress.grasped,
+                self.progress.lifted,
+                torch.zeros_like(success, dtype=torch.bool),
+                torch.zeros_like(success, dtype=torch.bool),
+            ),
+            dim=-1,
+        )
         if not terminate:
             return torch.zeros_like(success)
         return success
