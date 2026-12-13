@@ -11,12 +11,7 @@ from isaaclab.managers import ManagerTermBase, RewardTermCfg
 
 from .progress import ball_place_progress
 from .task import (
-    BALL_LIFT_TARGET_HEIGHT,
-    BALL_PLACE_APPROACH_HEIGHT,
-    BOX_WALL_THICKNESS,
     ball_grasp_point_w,
-    ball_height,
-    ball_in_box,
     ball_in_jaws,
     ball_is_holding,
     ball_lift_height_progress,
@@ -24,7 +19,6 @@ from .task import (
     ball_rest_height,
     contact_force,
     grasp_center_w,
-    gripper_openness,
 )
 
 if TYPE_CHECKING:
@@ -48,10 +42,8 @@ class approach_progress(ManagerTermBase):
         distance = torch.linalg.vector_norm(grasp_center_w(env) - target, dim=-1)
         progress = ((self.previous_distance - distance) / scale).clamp(-1.0, 1.0)
         self.previous_distance = distance
-        # すでにボールを保持中または箱に入った後は接近報酬を0にする
-        progress_state = ball_place_progress(env)
-        inactive = ball_is_holding(env) | progress_state.placed
-        return torch.where(inactive, 0.0, progress.nan_to_num(0.0))
+        # すでにボールを保持中の場合は接近報酬を0にする
+        return torch.where(ball_is_holding(env), 0.0, progress.nan_to_num(0.0))
 
 
 def lift_progress(
@@ -74,31 +66,6 @@ def lift_progress(
     return torch.where(progress_state.lifted, 0.0, raw)
 
 
-def place_goal(env: ManagerBasedRLEnv, std: float = 0.20) -> torch.Tensor:
-    """（旧互換用・Ver4 Pickタスクでは未使用）箱への誘導報酬。箱が無いシーンでは常にゼロを返す。"""
-    if "box" not in env.scene.keys():  # noqa: SIM118
-        return torch.zeros(env.num_envs, device=env.device)
-    progress_state = ball_place_progress(env)
-    holding = ball_is_holding(env)
-    # 箱の中で指を開いた直後も報酬が切れないよう lifted も条件に含め、placed 完了まで維持する
-    active = (progress_state.lifted | (holding & (ball_height(env) >= BALL_PLACE_APPROACH_HEIGHT))) & ~progress_state.placed
-
-    ball_pos = ball_grasp_point_w(env)
-    box_pos = env.scene["box"].data.root_pos_w.torch
-    in_box_xy = ((ball_pos[:, 0] - box_pos[:, 0]).abs() < 0.045) & ((ball_pos[:, 1] - box_pos[:, 1]).abs() < 0.045)
-
-    target = box_pos.clone()
-    above_wall_z = env.scene.env_origins[:, 2] + BALL_LIFT_TARGET_HEIGHT
-    inside_box_z = box_pos[:, 2] + BOX_WALL_THICKNESS + 0.035
-    target[:, 2] = torch.where(in_box_xy, inside_box_z, above_wall_z)
-
-    dist = torch.linalg.vector_norm(ball_pos - target, dim=-1)
-    approach_box = torch.exp(-dist / std)
-    # ボールが箱の内側に入っている時にグリッパーを開くと追加で加点し、リリースを促す
-    in_box_release = torch.where(ball_in_box(env), 0.5 * gripper_openness(env), 0.0)
-    return torch.where(active, approach_box + in_box_release, 0.0)
-
-
 class milestones(ManagerTermBase):
     """エピソード中に一度だけ支払われるマイルストーン報酬（把持: 10.0, リフト: 20.0）。"""
 
@@ -118,7 +85,6 @@ class milestones(ManagerTermBase):
         env: ManagerBasedRLEnv,
         grasp_bonus: float = 10.0,
         lift_bonus: float = 20.0,
-        place_bonus: float = 0.0,
     ) -> torch.Tensor:
         progress = ball_place_progress(env)
         reached = torch.stack((progress.grasped, progress.lifted), dim=-1)

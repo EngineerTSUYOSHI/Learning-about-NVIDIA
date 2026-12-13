@@ -25,10 +25,6 @@ dependencies = [
 [project.entry-points."isaaclab.tasks"]
 isaaclab_tutorial = "isaaclab_tutorial.tasks"
 
-[project.scripts]
-generate-so101-resets = "isaaclab_tutorial.tasks.place_vial.reset.generator:generate_main"
-view-so101-resets = "isaaclab_tutorial.tasks.place_vial.reset.generator:view_main"
-
 [project.optional-dependencies]
 leapp = ["leapp==0.7.2"]
 ovphysx = ["ovphysx"]
