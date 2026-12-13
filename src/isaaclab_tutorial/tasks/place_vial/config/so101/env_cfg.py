@@ -196,24 +196,53 @@ def _spawn_open_box(
     shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.6)
     mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
 
-    s = cfg.size
     h = cfg.height
     t = cfg.wall_thickness
-    # 底板1枚 + 四方の壁4枚（各Cubeは size=1.0 にして scale で寸法を指定）
-    parts = (
-        ("floor", (0.0, 0.0, 0.5 * t), (s, s, t)),
-        ("wall_px", (0.5 * s - 0.5 * t, 0.0, 0.5 * h), (t, s, h)),
-        ("wall_nx", (-0.5 * s + 0.5 * t, 0.0, 0.5 * h), (t, s, h)),
-        ("wall_py", (0.0, 0.5 * s - 0.5 * t, 0.5 * h), (s - 2.0 * t, t, h)),
-        ("wall_ny", (0.0, -0.5 * s + 0.5 * t, 0.5 * h), (s - 2.0 * t, t, h)),
-    )
-    for name, pos, scale in parts:
-        cube = UsdGeom.Cube.Define(stage, f"{prim_path}/{name}")
-        cube.CreateSizeAttr(1.0)
-        cube.AddTranslateOp().Set(Gf.Vec3d(*pos))
-        cube.AddScaleOp().Set(Gf.Vec3f(*scale))
-        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
-        UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(mat)
+    sx = cfg.size_x if cfg.size_x is not None else cfg.size
+    sy = cfg.size_y if cfg.size_y is not None else cfg.size
+
+    if cfg.shape == "circle":
+        # 円形底板（Cylinder）+ 円周分割の側壁セグメント（Cube）で凹形状（空洞円筒）の衝突判定を正確に構成
+        r_out = 0.5 * min(sx, sy)
+        r_mid = r_out - 0.5 * t
+        floor = UsdGeom.Cylinder.Define(stage, f"{prim_path}/floor")
+        floor.CreateAxisAttr("Z")
+        floor.CreateRadiusAttr(r_out)
+        floor.CreateHeightAttr(t)
+        floor.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.5 * t))
+        UsdPhysics.CollisionAPI.Apply(floor.GetPrim())
+        UsdShade.MaterialBindingAPI.Apply(floor.GetPrim()).Bind(mat)
+
+        n_seg = max(8, int(cfg.circle_segments))
+        dtheta = 2.0 * math.pi / n_seg
+        seg_w = 2.0 * r_out * math.tan(0.5 * dtheta) * 1.04
+        for i in range(n_seg):
+            theta = i * dtheta
+            cube = UsdGeom.Cube.Define(stage, f"{prim_path}/wall_{i:02d}")
+            cube.CreateSizeAttr(1.0)
+            cube.AddTranslateOp().Set(Gf.Vec3d(r_mid * math.cos(theta), r_mid * math.sin(theta), 0.5 * h))
+            cube.AddOrientOp().Set(Gf.Quatf(math.cos(0.5 * theta), 0.0, 0.0, math.sin(0.5 * theta)))
+            cube.AddScaleOp().Set(Gf.Vec3f(t, seg_w, h))
+            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+            UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(mat)
+    elif cfg.shape in ("square", "rectangle"):
+        # 底板1枚 + 四方の壁4枚（各Cubeは size=1.0 にして scale で寸法を指定）
+        parts = (
+            ("floor", (0.0, 0.0, 0.5 * t), (sx, sy, t)),
+            ("wall_px", (0.5 * sx - 0.5 * t, 0.0, 0.5 * h), (t, sy, h)),
+            ("wall_nx", (-0.5 * sx + 0.5 * t, 0.0, 0.5 * h), (t, sy, h)),
+            ("wall_py", (0.0, 0.5 * sy - 0.5 * t, 0.5 * h), (sx - 2.0 * t, t, h)),
+            ("wall_ny", (0.0, -0.5 * sy + 0.5 * t, 0.5 * h), (sx - 2.0 * t, t, h)),
+        )
+        for name, pos, scale in parts:
+            cube = UsdGeom.Cube.Define(stage, f"{prim_path}/{name}")
+            cube.CreateSizeAttr(1.0)
+            cube.AddTranslateOp().Set(Gf.Vec3d(*pos))
+            cube.AddScaleOp().Set(Gf.Vec3f(*scale))
+            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+            UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(mat)
+    else:
+        raise ValueError(f"Unknown OpenBoxSpawnCfg.shape={cfg.shape!r}. Choose from ('square', 'rectangle', 'circle').")
 
     _bind_workshop_contact_material(root_prim, prim_path)
     return root_prim
@@ -221,12 +250,16 @@ def _spawn_open_box(
 
 @configclass
 class OpenBoxSpawnCfg(sim_utils.SpawnerCfg):
-    """プリミティブ形状で上開きの箱（11cm x 11cm x 高さ5cm）を生成する設定。"""
+    """プリミティブ形状で上開きの箱（正方形・長方形・丸型）を生成する設定。"""
 
     func = _spawn_open_box
-    size: float = 0.11
+    shape: str = "square"
+    size: float = 0.12
+    size_x: float | None = None
+    size_y: float | None = None
     height: float = 0.05
     wall_thickness: float = 0.006
+    circle_segments: int = 24
     color: tuple[float, float, float] = (0.15, 0.55, 0.30)
 
 

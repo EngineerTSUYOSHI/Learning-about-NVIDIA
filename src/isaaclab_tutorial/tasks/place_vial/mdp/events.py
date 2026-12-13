@@ -216,8 +216,12 @@ class reset_ball_step1(ManagerTermBase):
 
         # 0. 箱（box）を先にランダム配置しておく（把持スタート時の箱干渉チェックに使うため）
         box_xy_local = None
+        box_size_x = 0.0
+        box_size_y = 0.0
         if "box" in env.scene.keys():  # noqa: SIM118
-            from .task import BOX_SIZE
+            from .task import box_geometry_params, box_slot_offsets
+
+            _, box_size_x, box_size_y, _, box_wall_t = box_geometry_params(env)
 
             box_pose = torch.zeros((n, 7), device=env.device)
             bx = torch.empty(n, device=env.device).uniform_(-box_pos_noise[0], box_pos_noise[0])
@@ -232,13 +236,9 @@ class reset_ball_step1(ManagerTermBase):
             box.write_root_pose_to_sim_index(root_pose=box_pose, env_ids=ids)
             box.write_root_velocity_to_sim_index(root_velocity=torch.zeros((n, 6), device=env.device), env_ids=ids)
 
-            # Lv1検証用（VLMタスク等）: シーンに box_ball_0〜2 が存在する場合のみ、箱の中の4スロットのうち3箇所へ自動配置
+            # Lv1検証用（VLMタスク等）: シーンに box_ball_0〜2 が存在する場合のみ、箱形状に応じた4スロットのうち3箇所へ自動配置
             if "box_ball_0" in env.scene.keys():  # noqa: SIM118
-                from .task import BOX_WALL_THICKNESS
-
-                slots = box_pose.new_tensor(
-                    [[-0.027, -0.027], [0.027, -0.027], [-0.027, 0.027], [0.027, 0.027]]
-                )
+                slots = box_pose.new_tensor(box_slot_offsets(env))
                 perms = torch.argsort(torch.rand(n, 4, device=env.device), dim=-1)
                 zero_vel = torch.zeros((n, 6), device=env.device)
                 for slot_idx, name in enumerate(("box_ball_0", "box_ball_1", "box_ball_2")):
@@ -246,7 +246,7 @@ class reset_ball_step1(ManagerTermBase):
                         chosen = slots[perms[:, slot_idx]]
                         b_pose = box_pose.clone()
                         b_pose[:, :2] += chosen
-                        b_pose[:, 2] += BOX_WALL_THICKNESS + radii
+                        b_pose[:, 2] += box_wall_t + radii
                         env.scene[name].write_root_pose_to_sim_index(root_pose=b_pose, env_ids=ids)
                         env.scene[name].write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
                 if not hasattr(env, "_so101_empty_slot_offset"):
@@ -293,11 +293,12 @@ class reset_ball_step1(ManagerTermBase):
                 & (lowest_tip >= desk_top + 0.002)
             )
             if box_xy_local is not None:
-                # 爪・ボールが箱の壁と重ならないよう XY クリアランス（箱半径 + ボール半径 + 2cm）を確保
-                clear_half = 0.5 * BOX_SIZE + radii + 0.020
+                # 爪・ボールが箱の壁と重ならないよう XY クリアランス（箱半幅 + ボール半径 + 2cm）を確保
+                clear_half_x = 0.5 * box_size_x + radii + 0.020
+                clear_half_y = 0.5 * box_size_y + radii + 0.020
                 in_box_footprint = (
-                    ((center_xy[:, 0] - box_xy_local[:, 0]).abs() < clear_half)
-                    & ((center_xy[:, 1] - box_xy_local[:, 1]).abs() < clear_half)
+                    ((center_xy[:, 0] - box_xy_local[:, 0]).abs() < clear_half_x)
+                    & ((center_xy[:, 1] - box_xy_local[:, 1]).abs() < clear_half_y)
                 )
                 valid &= ~in_box_footprint
             is_grasped &= valid

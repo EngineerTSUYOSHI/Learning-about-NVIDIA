@@ -13,6 +13,8 @@
   uv run isaaclab play --rl_library rsl_rl --task IsaacTutorial-Place-Ball-VLM-SO101 --num_envs 1 --checkpoint /path/to/model.pt presets=newton_mjwarp,newton_renderer
 """
 
+import os
+
 from isaaclab.assets import RigidObjectCfg
 from isaaclab.sensors import CameraCfg
 from isaaclab.sim import PinholeCameraCfg
@@ -35,14 +37,29 @@ def _overhead_renderer_cfg() -> MultiBackendRendererCfg:
     return cfg
 
 
+# 箱の形状設定: "square"（12x12cm） | "rectangle"（前後24x左右7cm） | "circle"（外径15cm）
+# 環境変数 SO101_BOX_SHAPE で切り替え可能（例: SO101_BOX_SHAPE=rectangle uv run isaaclab ...）
+TARGET_BOX_SHAPE: str = os.environ.get("SO101_BOX_SHAPE", "square")
+if TARGET_BOX_SHAPE not in mdp.BOX_SHAPES:
+    raise ValueError(f"Unknown SO101_BOX_SHAPE={TARGET_BOX_SHAPE!r}. Choose from {tuple(mdp.BOX_SHAPES)}.")
+_BOX_SPEC = mdp.BOX_SHAPES[TARGET_BOX_SHAPE]
+
+
 @configclass
 class SO101VLMSceneCfg(SO101SceneCfg):
     """箱内ボール3個と俯瞰カメラを追加したVLM検証用シーン設定。"""
 
-    # プリミティブ生成の上開き箱（12cm x 12cm x 高さ5cm、ロボットの少し右前に配置）
+    # プリミティブ生成の上開き箱（SO101_BOX_SHAPE で square / rectangle / circle を切替）
     box = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Box",
-        spawn=OpenBoxSpawnCfg(size=0.12, height=0.05, wall_thickness=0.006),
+        spawn=OpenBoxSpawnCfg(
+            shape=str(_BOX_SPEC["shape"]),
+            size=float(_BOX_SPEC["size_x"]),  # type: ignore[arg-type]
+            size_x=float(_BOX_SPEC["size_x"]),  # type: ignore[arg-type]
+            size_y=float(_BOX_SPEC["size_y"]),  # type: ignore[arg-type]
+            height=float(_BOX_SPEC["height"]),  # type: ignore[arg-type]
+            wall_thickness=float(_BOX_SPEC["wall_thickness"]),  # type: ignore[arg-type]
+        ),
         init_state=RigidObjectCfg.InitialStateCfg(
             pos=(0.33, -0.10, 0.035),
             rot=(0.0, 0.0, 0.0, 1.0),

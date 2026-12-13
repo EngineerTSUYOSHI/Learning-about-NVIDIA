@@ -11,13 +11,65 @@ from isaaclab.utils.math import quat_apply
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
-# 箱（カゴ）の幾何学定数 [m]（外寸 12cm x 12cm x 高さ5cm）
+# 箱（カゴ）の幾何学定数 [m]（既定: 正方形 外寸 12cm x 12cm x 高さ5cm）
 BOX_SIZE = 0.12
-"""箱の外寸（幅・奥行） [m]"""
+"""基準の箱の外寸（正方形の幅・奥行） [m]"""
 BOX_HEIGHT = 0.05
 """箱の高さ [m]"""
 BOX_WALL_THICKNESS = 0.006
 """箱の壁・底板の厚み [m]"""
+
+# 箱形状ごとの標準寸法と 5cm ボール 4 個用スロットオフセット [m]
+# - square:    正方形 12cm x 12cm x 高さ5cm（2x2 配置）
+# - rectangle: 長方形 前後(X)24cm x 左右(Y)7cm x 高さ5cm（1x4 一列配置）
+# - circle:    丸型   外径15cm x 高さ5cm（2x2 配置）
+BOX_SHAPES: dict[str, dict[str, object]] = {
+    "square": {
+        "shape": "square",
+        "size_x": 0.12,
+        "size_y": 0.12,
+        "height": 0.05,
+        "wall_thickness": 0.006,
+        "slots": ((-0.027, -0.027), (0.027, -0.027), (-0.027, 0.027), (0.027, 0.027)),
+    },
+    "rectangle": {
+        "shape": "rectangle",
+        "size_x": 0.24,
+        "size_y": 0.07,
+        "height": 0.05,
+        "wall_thickness": 0.006,
+        "slots": ((-0.084, 0.0), (-0.028, 0.0), (0.028, 0.0), (0.084, 0.0)),
+    },
+    "circle": {
+        "shape": "circle",
+        "size_x": 0.15,
+        "size_y": 0.15,
+        "height": 0.05,
+        "wall_thickness": 0.006,
+        "slots": ((-0.029, -0.029), (0.029, -0.029), (-0.029, 0.029), (0.029, 0.029)),
+    },
+}
+
+
+def box_geometry_params(env: ManagerBasedRLEnv) -> tuple[str, float, float, float, float]:
+    """シーン上の箱の ``(shape, size_x, size_y, height, wall_thickness)`` を返す。"""
+    if "box" not in env.scene.keys():  # noqa: SIM118
+        return "square", BOX_SIZE, BOX_SIZE, BOX_HEIGHT, BOX_WALL_THICKNESS
+    spawn = env.scene["box"].cfg.spawn
+    shape = str(getattr(spawn, "shape", "square"))
+    base_size = float(getattr(spawn, "size", BOX_SIZE))
+    size_x = float(getattr(spawn, "size_x", None) or base_size)
+    size_y = float(getattr(spawn, "size_y", None) or base_size)
+    height = float(getattr(spawn, "height", BOX_HEIGHT))
+    wall_t = float(getattr(spawn, "wall_thickness", BOX_WALL_THICKNESS))
+    return shape, size_x, size_y, height, wall_t
+
+
+def box_slot_offsets(env: ManagerBasedRLEnv) -> tuple[tuple[float, float], ...]:
+    """シーン上の箱形状に応じた 4 スロットのローカル XY オフセット [m] を返す。"""
+    shape, _, _, _, _ = box_geometry_params(env)
+    spec = BOX_SHAPES.get(shape, BOX_SHAPES["square"])
+    return spec["slots"]  # type: ignore[return-value]
 
 # タスクの基準幾何学定数 [m]（環境ごとの動的サイズがある場合は ball_radius(env) 等を優先する）
 BALL_RADIUS = 0.025
@@ -145,14 +197,20 @@ def ball_lift_height_progress(env: ManagerBasedRLEnv) -> torch.Tensor:
 
 
 def ball_in_box(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """各環境のボールサイズに応じて、ボールが箱の内側に入っている場合に True を返す（箱が無い環境では常に False）。"""
+    """各環境のボールサイズ・箱形状（正方形・長方形・丸型）に応じて、ボールが箱の内側に入っている場合に True を返す。"""
     if "box" not in env.scene.keys():  # noqa: SIM118
         return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     ball_pos = env.scene["ball"].data.root_pos_w.torch
     box_pos = env.scene["box"].data.root_pos_w.torch
     rel = ball_pos - box_pos
     r = ball_radius(env)
-    inner_half = 0.5 * BOX_SIZE - BOX_WALL_THICKNESS - 0.5 * r
-    in_xy = (rel[:, 0].abs() <= inner_half) & (rel[:, 1].abs() <= inner_half)
-    in_z = (rel[:, 2] >= BOX_WALL_THICKNESS + 0.5 * r) & (rel[:, 2] <= BOX_HEIGHT + r)
+    shape, size_x, size_y, height, wall_t = box_geometry_params(env)
+    if shape == "circle":
+        inner_radius = 0.5 * min(size_x, size_y) - wall_t - 0.5 * r
+        in_xy = torch.linalg.vector_norm(rel[:, :2], dim=-1) <= inner_radius
+    else:
+        inner_half_x = 0.5 * size_x - wall_t - 0.5 * r
+        inner_half_y = 0.5 * size_y - wall_t - 0.5 * r
+        in_xy = (rel[:, 0].abs() <= inner_half_x) & (rel[:, 1].abs() <= inner_half_y)
+    in_z = (rel[:, 2] >= wall_t + 0.5 * r) & (rel[:, 2] <= height + r)
     return in_xy & in_z

@@ -42,6 +42,7 @@ from .task import (
     ball_is_holding,
     ball_lift_min_height,
     ball_radius,
+    box_geometry_params,
     grasp_center_w,
 )
 
@@ -55,6 +56,24 @@ SLOT_OFFSETS: dict[str, tuple[float, float]] = {
     "top_right": (0.027, -0.027),
     "bottom_left": (-0.027, 0.027),
     "bottom_right": (-0.027, -0.027),
+}
+
+# 箱形状ごとのスロット名 -> ローカルXYオフセット [m]
+SLOT_OFFSETS_BY_SHAPE: dict[str, dict[str, tuple[float, float]]] = {
+    "square": SLOT_OFFSETS,
+    "circle": {
+        "top_left": (0.029, 0.029),
+        "top_right": (0.029, -0.029),
+        "bottom_left": (-0.029, 0.029),
+        "bottom_right": (-0.029, -0.029),
+    },
+    # 長方形（前後X=24cm）: 画像の上(+X)から順に 1, 2, 3, 4
+    "rectangle": {
+        "1": (0.084, 0.0),
+        "2": (0.028, 0.0),
+        "3": (-0.028, 0.0),
+        "4": (-0.084, 0.0),
+    },
 }
 
 
@@ -78,8 +97,16 @@ def _crop_and_annotate_box_image(
     cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
     focal_length: float = 18.0,
     horizontal_aperture: float = 20.955,
+    box_shape: str = "square",
+    box_size_x: float = BOX_SIZE,
+    box_size_y: float = BOX_SIZE,
+    box_height: float = BOX_HEIGHT,
 ):
-    """俯瞰カメラ画像から箱の周辺だけを切り抜き、2x2の十字線と象限ラベルを描画したPIL画像を返す。"""
+    """俯瞰カメラ画像から箱の周辺だけを切り抜き、形状に応じた区切り線とラベルを描画したPIL画像を返す。
+
+    * ``square`` / ``circle``: 2x2 十字線 + ``TL / TR / BL / BR``
+    * ``rectangle``: 縦方向（前後X）に横線3本で4分割 + 上から ``1 / 2 / 3 / 4``
+    """
     from PIL import Image, ImageDraw
 
     img_np = rgb_tensor[0, ..., :3].detach().cpu().numpy()
@@ -89,15 +116,47 @@ def _crop_and_annotate_box_image(
     w, h = pil_img.size
 
     # カメラから箱の上面までの距離 [m] と 1m あたりのピクセル数
-    depth = max(cam_pos[2] - (0.035 + 0.5 * BOX_HEIGHT), 0.1)
+    depth = max(cam_pos[2] - (0.035 + 0.5 * box_height), 0.1)
     fov_w_m = depth * (horizontal_aperture / focal_length)
     px_per_m = w / fov_w_m
 
-    # 画像の右 = -Y、画像の上 = +X に対応
+    # 画像の右 = -Y（幅方向=box_size_y）、画像の上 = +X（高さ方向=box_size_x）に対応
     cx = w * 0.5 - (box_local_xy[1] - cam_pos[1]) * px_per_m
     cy = h * 0.5 - (box_local_xy[0] - cam_pos[0]) * px_per_m
-    half_crop = max(int(0.5 * BOX_SIZE * 1.35 * px_per_m), 32)
 
+    if box_shape == "rectangle":
+        half_crop_w = max(int(0.5 * box_size_y * 1.55 * px_per_m), 24)
+        half_crop_h = max(int(0.5 * box_size_x * 1.12 * px_per_m), 48)
+        left = max(0, int(cx - half_crop_w))
+        top = max(0, int(cy - half_crop_h))
+        right = min(w, int(cx + half_crop_w))
+        bottom = min(h, int(cy + half_crop_h))
+
+        out_w, out_h = 160, 384
+        cropped = pil_img.crop((left, top, right, bottom)).resize((out_w, out_h), Image.Resampling.BILINEAR)
+        draw = ImageDraw.Draw(cropped)
+
+        # 箱の内側上端・下端に対応する出力画像のY座標を求め、4区画に均等分割
+        crop_h_px = max(bottom - top, 1)
+        scale_y = out_h / crop_h_px
+        inner_half_x_px = 0.5 * max(box_size_x - 0.012, 0.05) * px_per_m
+        y_top = max(0.0, (cy - inner_half_x_px - top) * scale_y)
+        y_bot = min(float(out_h), (cy + inner_half_x_px - top) * scale_y)
+        band_h = (y_bot - y_top) / 4.0
+
+        for k in (1, 2, 3):
+            y_line = int(round(y_top + k * band_h))
+            draw.line([(0, y_line), (out_w, y_line)], fill=(255, 255, 0), width=2)
+        for idx in range(4):
+            lx = 8
+            ly = int(round(y_top + idx * band_h + 6))
+            draw.rectangle([(lx - 2, ly - 2), (lx + 16, ly + 16)], fill=(0, 0, 0))
+            draw.text((lx + 3, ly + 1), str(idx + 1), fill=(255, 255, 0))
+        return cropped
+
+    # 正方形・丸型: 2x2 の十字線と象限ラベルを描画
+    box_span = max(box_size_x, box_size_y)
+    half_crop = max(int(0.5 * box_span * 1.35 * px_per_m), 32)
     left = max(0, int(cx - half_crop))
     top = max(0, int(cy - half_crop))
     right = min(w, int(cx + half_crop))
@@ -105,7 +164,6 @@ def _crop_and_annotate_box_image(
 
     cropped = pil_img.crop((left, top, right, bottom)).resize((256, 256), Image.Resampling.BILINEAR)
     draw = ImageDraw.Draw(cropped)
-    # 箱の中心に2x2の区切り線と象限ラベルを描画（VLMの誤認・先頭バイアス防止）
     draw.line([(128, 0), (128, 256)], fill=(255, 255, 0), width=2)
     draw.line([(0, 128), (256, 128)], fill=(255, 255, 0), width=2)
     draw.text((8, 8), "TL", fill=(255, 255, 0))
@@ -124,6 +182,9 @@ def ask_local_vlm_ball_position(
     horizontal_aperture: float = 20.955,
     vlm_url: str = "http://localhost:11434/api/chat",
     vlm_model: str = "qwen2.5vl:7b",
+    box_shape: str = "square",
+    box_size_x: float = BOX_SIZE,
+    box_size_y: float = BOX_SIZE,
 ) -> tuple[float, float]:
     """俯瞰カメラの全体RGB画像をローカルVLMへ送り、緑の箱の外にある青いボールのローカルXY座標 [m] を推定する。"""
     from PIL import Image
@@ -208,63 +269,30 @@ def ask_local_vlm_ball_position(
     ball_y = cam_pos[1] - (u - w * 0.5) / px_per_m
     ball_x = cam_pos[0] - (v - h * 0.5) / px_per_m
 
-    # 緑の箱の内側を誤検出していないか安全チェック
-    half_box = 0.5 * BOX_SIZE + 0.005
-    if abs(ball_x - box_local_xy[0]) < half_box and abs(ball_y - box_local_xy[1]) < half_box:
+    # 緑の箱の内側を誤検出していないか安全チェック（正方形・長方形・丸型対応）
+    dx_box = ball_x - box_local_xy[0]
+    dy_box = ball_y - box_local_xy[1]
+    if box_shape == "circle":
+        inside_box = math.hypot(dx_box, dy_box) < (0.5 * min(box_size_x, box_size_y) + 0.005)
+    else:
+        inside_box = abs(dx_box) < (0.5 * box_size_x + 0.005) and abs(dy_box) < (0.5 * box_size_y + 0.005)
+    if inside_box:
         raise ValueError(
             f"VLMが箱内のボールを誤検出しました (推定: x={ball_x:.3f}, y={ball_y:.3f}, 箱中心: {box_local_xy})"
         )
     return ball_x, ball_y
 
 
-def ask_local_vlm_empty_slot(
-    rgb_tensor: torch.Tensor,
-    box_local_xy: tuple[float, float] = (0.33, -0.10),
-    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
-    focal_length: float = 18.0,
-    horizontal_aperture: float = 20.955,
-    vlm_url: str = "http://localhost:11434/api/chat",
-    vlm_model: str = "qwen2.5vl:7b",
-) -> str:
-    """俯瞰カメラのRGB画像から箱を切り抜いてローカルVLMへ送り、空いているスロット名を判定させる。"""
-    pil_img = _crop_and_annotate_box_image(
-        rgb_tensor,
-        box_local_xy=box_local_xy,
-        cam_pos=cam_pos,
-        focal_length=focal_length,
-        horizontal_aperture=horizontal_aperture,
-    )
-    try:
-        pil_img.save("/tmp/vlm_last_input.png")
-    except OSError:
-        pass
-
-    buf = io.BytesIO()
-    pil_img.save(buf, format="PNG")
-    img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-
-    prompt = (
-        "画像は緑色の箱を真上から拡大し、黄色い十字線で4つの区画に区切ったものです。\n"
-        "左上=TL(top_left)、右上=TR(top_right)、左下=BL(bottom_left)、右下=BR(bottom_right)です。\n"
-        "現在3つの区画に青いボールが入っており、1つの区画だけボールが無く空いています。\n"
-        "青いボールが入っていない空いている区画を1つだけ選び、JSONのみで答えてください:\n"
-        '{"empty_slot": "top_left" | "top_right" | "bottom_left" | "bottom_right"}'
-    )
-    payload = {
-        "model": vlm_model,
-        "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
-        "stream": False,
-        "options": {"temperature": 0.0},
-    }
-    req = urllib.request.Request(
-        vlm_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        res_json = json.loads(resp.read().decode("utf-8"))
-    content = res_json["message"]["content"]
-    print(f"[VLM応答] {content}")
+def _parse_empty_slot_response(content: str, box_shape: str = "square") -> str:
+    """VLMの応答テキストから空きスロットキー（長方形は '1'〜'4'、正方形・丸型は 'top_left' 等）を抽出する。"""
+    if box_shape == "rectangle":
+        match = re.search(r'"empty_slot"\s*:\s*"?([1-4])"?', content)
+        if match:
+            return match.group(1)
+        matches = re.findall(r"(?<![0-9])([1-4])(?![0-9])", content)
+        if matches:
+            return matches[-1]
+        raise ValueError(f"VLMの応答から長方形スロット番号(1〜4)を抽出できませんでした: {content}")
 
     # 1. 厳密な JSON 形式を最優先で抽出
     match = re.search(r'"empty_slot"\s*:\s*"(top_left|top_right|bottom_left|bottom_right)"', content)
@@ -280,6 +308,74 @@ def ask_local_vlm_empty_slot(
     if short_matches:
         return short_map[short_matches[-1]]
     raise ValueError(f"VLMの応答からスロット名を抽出できませんでした: {content}")
+
+
+def ask_local_vlm_empty_slot(
+    rgb_tensor: torch.Tensor,
+    box_local_xy: tuple[float, float] = (0.33, -0.10),
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    vlm_url: str = "http://localhost:11434/api/chat",
+    vlm_model: str = "qwen2.5vl:7b",
+    box_shape: str = "square",
+    box_size_x: float = BOX_SIZE,
+    box_size_y: float = BOX_SIZE,
+    box_height: float = BOX_HEIGHT,
+) -> str:
+    """俯瞰カメラのRGB画像から箱を切り抜いてローカルVLMへ送り、空いているスロットキーを判定させる。"""
+    pil_img = _crop_and_annotate_box_image(
+        rgb_tensor,
+        box_local_xy=box_local_xy,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+        box_shape=box_shape,
+        box_size_x=box_size_x,
+        box_size_y=box_size_y,
+        box_height=box_height,
+    )
+    try:
+        pil_img.save("/tmp/vlm_last_input.png")
+    except OSError:
+        pass
+
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+
+    if box_shape == "rectangle":
+        prompt = (
+            "画像は縦長の緑色の箱を真上から拡大し、黄色い横線で上から順に 1, 2, 3, 4 の4つの区画に区切ったものです。\n"
+            "現在3つの区画に青いボールが入っており、1つの区画だけボールが無く空いています。\n"
+            "青いボールが入っていない空いている区画の番号を1つだけ選び、JSONのみで答えてください:\n"
+            '{"empty_slot": "1" | "2" | "3" | "4"}'
+        )
+    else:
+        shape_desc = "丸い緑色の箱" if box_shape == "circle" else "緑色の箱"
+        prompt = (
+            f"画像は{shape_desc}を真上から拡大し、黄色い十字線で4つの区画に区切ったものです。\n"
+            "左上=TL(top_left)、右上=TR(top_right)、左下=BL(bottom_left)、右下=BR(bottom_right)です。\n"
+            "現在3つの区画に青いボールが入っており、1つの区画だけボールが無く空いています。\n"
+            "青いボールが入っていない空いている区画を1つだけ選び、JSONのみで答えてください:\n"
+            '{"empty_slot": "top_left" | "top_right" | "bottom_left" | "bottom_right"}'
+        )
+    payload = {
+        "model": vlm_model,
+        "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
+        "stream": False,
+        "options": {"temperature": 0.0},
+    }
+    req = urllib.request.Request(
+        vlm_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        res_json = json.loads(resp.read().decode("utf-8"))
+    content = res_json["message"]["content"]
+    print(f"[VLM応答] {content}")
+    return _parse_empty_slot_response(content, box_shape=box_shape)
 
 
 SO101_ALL_JOINTS: tuple[str, ...] = (
@@ -485,6 +581,7 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
             rgb = env.scene.sensors["overhead_camera"].data.output["rgb"].torch
             cam_pos, focal_length, horizontal_aperture = _get_overhead_camera_params(env)
             box_xy = (float(box_local[0, 0]), float(box_local[0, 1]))
+            box_shape, box_size_x, box_size_y, box_height, _ = box_geometry_params(env)
             ball_z = float(0.035 + ball_radius(env)[0])
 
             # ① 箱外ボールの位置推定
@@ -498,6 +595,9 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                     horizontal_aperture=horizontal_aperture,
                     vlm_url=vlm_url,
                     vlm_model=vlm_model,
+                    box_shape=box_shape,
+                    box_size_x=box_size_x,
+                    box_size_y=box_size_y,
                 )
                 env._so101_vlm_ball_xy[:, 0] = bx
                 env._so101_vlm_ball_xy[:, 1] = by
@@ -512,7 +612,7 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                     f"(pos=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f})): {err}"
                 )
 
-            # ② 箱の空きスロット判定
+            # ② 箱の空きスロット判定（正方形・丸型: TL/TR/BL/BR、長方形: 1〜4）
             try:
                 slot_key = ask_local_vlm_empty_slot(
                     rgb,
@@ -522,12 +622,17 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                     horizontal_aperture=horizontal_aperture,
                     vlm_url=vlm_url,
                     vlm_model=vlm_model,
+                    box_shape=box_shape,
+                    box_size_x=box_size_x,
+                    box_size_y=box_size_y,
+                    box_height=box_height,
                 )
-                dx, dy = SLOT_OFFSETS[slot_key]
+                slot_table = SLOT_OFFSETS_BY_SHAPE.get(box_shape, SLOT_OFFSETS)
+                dx, dy = slot_table[slot_key]
                 env._so101_vlm_slot_offset[:, 0] = dx
                 env._so101_vlm_slot_offset[:, 1] = dy
                 print(
-                    f"[VLM判定] 開始時判定スロット: {slot_key} -> offset=({dx:+.3f}, {dy:+.3f}) "
+                    f"[VLM判定] 開始時判定スロット({box_shape}): {slot_key} -> offset=({dx:+.3f}, {dy:+.3f}) "
                     f"(正解: ({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f}))"
                 )
             except Exception as err:

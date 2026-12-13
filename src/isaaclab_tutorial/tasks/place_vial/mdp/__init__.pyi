@@ -4,6 +4,7 @@ __all__ = [
     "BALL_RADIUS",
     "BALL_REST_HEIGHT",
     "BOX_HEIGHT",
+    "BOX_SHAPES",
     "BOX_SIZE",
     "BOX_WALL_THICKNESS",
     "SLOT_OFFSETS",
@@ -55,6 +56,7 @@ from .task import (
     BALL_RADIUS,
     BALL_REST_HEIGHT,
     BOX_HEIGHT,
+    BOX_SHAPES,
     BOX_SIZE,
     BOX_WALL_THICKNESS,
 )
