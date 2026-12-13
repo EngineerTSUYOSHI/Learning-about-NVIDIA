@@ -139,9 +139,20 @@ def _spawn_usd_with_contact_material(
     **kwargs,
 ):
     """Spawn a USD asset and bind the workshop contact material to all of its colliders."""
+    from pxr import Gf, UsdShade
+
     from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
 
     prim = spawn_from_usd(prim_path, cfg, translation=translation, orientation=orientation, **kwargs)
+    color = getattr(cfg, "color", None)
+    if color is not None:
+        stage = prim.GetStage()
+        shader_prim = stage.GetPrimAtPath(f"{prim_path}/Looks/BallMaterial/Shader")
+        if shader_prim and shader_prim.IsValid():
+            shader = UsdShade.Shader(shader_prim)
+            diffuse = shader.GetInput("diffuseColor")
+            if diffuse:
+                diffuse.Set(Gf.Vec3f(*color))
     _bind_workshop_contact_material(prim, prim_path)
     return prim
 
@@ -152,9 +163,10 @@ def _spawn_usd_with_contact_material(
 # コード上から直接プリミティブ形状として生成する方法もあります。
 @configclass
 class BallSpawnCfg(sim_utils.UsdFileCfg):
-    """assets/workshop/ball.usda を読み込み、接触マテリアルをバインドする設定。"""
+    """assets/workshop/ball.usda 等を読み込み、接触マテリアル（および任意色）を適用する設定。"""
 
     func = _spawn_usd_with_contact_material
+    color: tuple[float, float, float] | None = None
 
 
 @clone

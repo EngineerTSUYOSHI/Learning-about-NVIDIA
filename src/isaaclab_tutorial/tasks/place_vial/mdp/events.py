@@ -253,6 +253,44 @@ class reset_ball_step1(ManagerTermBase):
                     env._so101_empty_slot_offset = torch.zeros((env.num_envs, 2), device=env.device)
                 env._so101_empty_slot_offset[ids] = slots[perms[:, 3]]
 
+        # 0-b. 箱Lv5用（3色マルチ箱）: box_red / box_blue / box_yellow が存在する場合、固定位置に配置し各箱へ同色ボール3個を配置
+        multi_box_keys = ("red", "blue", "yellow")
+        if any(f"box_{c}" in env.scene.keys() for c in multi_box_keys):  # noqa: SIM118
+            from .task import BOX_SHAPES, BOX_WALL_THICKNESS
+
+            sq_slots = torch.tensor(BOX_SHAPES["square"]["slots"], dtype=torch.float32, device=env.device)
+            zero_vel = torch.zeros((n, 6), device=env.device)
+            if not hasattr(env, "_so101_multibox_empty_slots"):
+                env._so101_multibox_empty_slots = {
+                    c: torch.zeros((env.num_envs, 2), device=env.device) for c in multi_box_keys
+                }
+            for color in multi_box_keys:
+                box_name = f"box_{color}"
+                if box_name not in env.scene.keys():  # noqa: SIM118
+                    continue
+                box_entity = env.scene[box_name]
+                init_pos = box_entity.cfg.init_state.pos
+                b_pose = torch.zeros((n, 7), device=env.device)
+                b_pose[:, 0] = float(init_pos[0])
+                b_pose[:, 1] = float(init_pos[1])
+                b_pose[:, 2] = float(init_pos[2]) + h
+                b_pose[:, 6] = 1.0
+                b_pose[:, :3] += origins
+                box_entity.write_root_pose_to_sim_index(root_pose=b_pose, env_ids=ids)
+                box_entity.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
+
+                perms = torch.argsort(torch.rand(n, 4, device=env.device), dim=-1)
+                for slot_idx in range(3):
+                    ball_name = f"{box_name}_ball_{slot_idx}"
+                    if ball_name in env.scene.keys():  # noqa: SIM118
+                        chosen = sq_slots[perms[:, slot_idx]]
+                        bb_pose = b_pose.clone()
+                        bb_pose[:, :2] += chosen
+                        bb_pose[:, 2] += BOX_WALL_THICKNESS + radii
+                        env.scene[ball_name].write_root_pose_to_sim_index(root_pose=bb_pose, env_ids=ids)
+                        env.scene[ball_name].write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
+                env._so101_multibox_empty_slots[color][ids] = sq_slots[perms[:, 3]]
+
         # 各環境を「把持スタート」にするか「通常ホームスタート」にするかを確率 grasp_prob で決定
         is_grasped = torch.rand(n, device=env.device) < grasp_prob
         default_pose = self.default_joint_pos.unsqueeze(0).expand(n, -1)

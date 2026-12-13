@@ -39,6 +39,17 @@ gym.register(
 )
 
 gym.register(
+    id="IsaacTutorial-Place-Ball-MultiBox-SO101",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{_PACKAGE}.vlm_env_cfg:SO101MultiBoxVLMEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{_PACKAGE}.agents.rsl_rl_ppo_cfg:SO101StatePPORunnerCfg",
+        "default_agent": "rsl_rl",
+    },
+)
+
+gym.register(
     id="IsaacTutorial-Bimanual-Pack-SO101-Teleop",
     entry_point="isaaclab.envs:ManagerBasedRLEnv",
     disable_env_checker=True,

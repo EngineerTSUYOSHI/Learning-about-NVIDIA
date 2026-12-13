@@ -149,3 +149,108 @@ class SO101VialVLMEnvCfg(SO101VialEnvCfg):
         self.scene.num_envs = 1
         # 検証時は100%机上スタートから一連の動作を確認する
         self.events.reset_ball.params["grasp_prob"] = 0.0
+
+
+# --- 箱 Lv5 用: 赤・青・黄の3箱（12cm正方形、左前・正面・右前固定）＋各箱に同色ボール3個 ---
+MULTI_BOX_COLORS: dict[str, tuple[float, float, float]] = {
+    "red": (0.85, 0.18, 0.18),
+    "blue": (0.15, 0.42, 0.90),
+    "yellow": (0.92, 0.78, 0.12),
+}
+
+# ロボット (0.10, 0.0) 基準で左前・正面・右前に固定配置（各12cm箱、互いに6cm以上の間隔を確保）
+MULTI_BOX_FIXED_POS: dict[str, tuple[float, float, float]] = {
+    "red": (0.26, 0.18, 0.035),      # 左前
+    "blue": (0.36, 0.00, 0.035),     # 正面
+    "yellow": (0.26, -0.18, 0.035),  # 右前
+}
+
+
+def _make_colored_box(name: str, color_key: str) -> RigidObjectCfg:
+    return RigidObjectCfg(
+        prim_path=f"{{ENV_REGEX_NS}}/{name}",
+        spawn=OpenBoxSpawnCfg(
+            shape="square",
+            size=0.12,
+            size_x=0.12,
+            size_y=0.12,
+            height=0.05,
+            wall_thickness=0.006,
+            color=MULTI_BOX_COLORS[color_key],
+        ),
+        init_state=RigidObjectCfg.InitialStateCfg(
+            pos=MULTI_BOX_FIXED_POS[color_key],
+            rot=(0.0, 0.0, 0.0, 1.0),
+        ),
+    )
+
+
+def _make_colored_box_ball(name: str, color_key: str) -> RigidObjectCfg:
+    bx, by, _ = MULTI_BOX_FIXED_POS[color_key]
+    return RigidObjectCfg(
+        prim_path=f"{{ENV_REGEX_NS}}/{name}",
+        spawn=BallSpawnCfg(usd_path=str(BALL_USD), color=MULTI_BOX_COLORS[color_key]),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(bx, by, 0.066), rot=(0.0, 0.0, 0.0, 1.0)),
+    )
+
+
+@configclass
+class SO101MultiBoxSceneCfg(SO101SceneCfg):
+    """箱Lv5用: 赤・青・黄の3箱（12cm正方形・固定配置）＋各箱に同色ボール3個（計9個）＋俯瞰カメラ。"""
+
+    # 3色の箱（左前=赤, 正面=青, 右前=黄）
+    box_red = _make_colored_box("BoxRed", "red")
+    box_blue = _make_colored_box("BoxBlue", "blue")
+    box_yellow = _make_colored_box("BoxYellow", "yellow")
+
+    # 赤箱の既存ボール3個
+    box_red_ball_0 = _make_colored_box_ball("BoxRedBall0", "red")
+    box_red_ball_1 = _make_colored_box_ball("BoxRedBall1", "red")
+    box_red_ball_2 = _make_colored_box_ball("BoxRedBall2", "red")
+
+    # 青箱の既存ボール3個
+    box_blue_ball_0 = _make_colored_box_ball("BoxBlueBall0", "blue")
+    box_blue_ball_1 = _make_colored_box_ball("BoxBlueBall1", "blue")
+    box_blue_ball_2 = _make_colored_box_ball("BoxBlueBall2", "blue")
+
+    # 黄箱の既存ボール3個
+    box_yellow_ball_0 = _make_colored_box_ball("BoxYellowBall0", "yellow")
+    box_yellow_ball_1 = _make_colored_box_ball("BoxYellowBall1", "yellow")
+    box_yellow_ball_2 = _make_colored_box_ball("BoxYellowBall2", "yellow")
+
+    # 3箱＋箱外ボール全体を真上から見下ろす俯瞰カメラ
+    overhead_camera = CameraCfg(
+        prim_path="{ENV_REGEX_NS}/OverheadCamera",
+        spawn=PinholeCameraCfg(focal_length=18.0, horizontal_aperture=20.955),
+        offset=CameraCfg.OffsetCfg(
+            pos=(0.28, 0.0, 0.65),
+            rot=(0.7071068, -0.7071068, 0.0, 0.0),
+            convention="ros",
+        ),
+        data_types=["rgb"],
+        width=640,
+        height=480,
+        update_period=0.0,
+        renderer_cfg=_overhead_renderer_cfg(),
+        background_color=(0.3, 0.3, 0.3),
+    )
+
+
+@configclass
+class SO101MultiBoxVLMEnvCfg(SO101VialEnvCfg):
+    """箱Lv5用: 赤・青・黄の3箱（各同色ボール3個入り）＋箱外ボール1個の検証環境。"""
+
+    scene: SO101MultiBoxSceneCfg = SO101MultiBoxSceneCfg(num_envs=1, env_spacing=0.9, replicate_physics=True)
+
+    def __post_init__(self):
+        super().__post_init__()
+        # 3箱（左前・正面・右前）と干渉しない正面手前に箱外ボール1個を配置（位置は必要に応じて調整可能）
+        self.events.reset_ball.params["ball_pos_center"] = (0.23, 0.00)
+        self.events.reset_ball.params["ball_pos_noise"] = (0.015, 0.025)
+        self.terminations.success.params = {"terminate": False}
+        self.episode_length_s = 30.0
+
+    def play_mode(self):
+        super().play_mode()
+        self.scene.num_envs = 1
+        self.events.reset_ball.params["grasp_prob"] = 0.0
