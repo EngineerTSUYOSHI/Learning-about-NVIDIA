@@ -9,7 +9,7 @@ def Xform "Ball" (
     prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
 )
 {
-    float physics:mass = 0.02
+    float physics:mass = 0.1
 
     # ボール（球体・半径2.5cm = 直径5cm）
     def Sphere "Geometry" (

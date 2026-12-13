@@ -9,7 +9,7 @@ def Xform "Cone" (
     prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
 )
 {
-    float physics:mass = 0.02
+    float physics:mass = 0.1
 
     # 円錐（底面直径5cm・高さ5cm、24角錐凸メッシュ）
     def Mesh "Geometry" (

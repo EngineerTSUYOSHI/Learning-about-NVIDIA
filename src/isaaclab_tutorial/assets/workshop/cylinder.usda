@@ -9,7 +9,7 @@ def Xform "Cylinder" (
     prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
 )
 {
-    float physics:mass = 0.02
+    float physics:mass = 0.1
 
     # 円柱（直径5cm・高さ5cm）
     def Cylinder "Geometry" (

@@ -21,6 +21,7 @@ __all__ = [
     "lift_progress",
     "milestones",
     "progress_flags",
+    "randomize_ball_mass_by_size",
     "randomize_encoder_bias",
     "randomize_joint_viscous_friction",
     "reset_ball_step1",
@@ -35,6 +36,7 @@ from isaaclab.envs.mdp import *
 from isaaclab_tasks.core.lift.mdp import abnormal_robot_state, body_state_b, out_of_bound
 
 from .events import (
+    randomize_ball_mass_by_size,
     randomize_encoder_bias,
     randomize_joint_viscous_friction,
     reset_ball_step1,

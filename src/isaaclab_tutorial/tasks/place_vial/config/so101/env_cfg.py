@@ -727,13 +727,14 @@ class EventsCfg:
             "num_buckets": 32,
         },
     )
+    # 直径5cmで100g（0.100kg）を基準とし、サイズ変更時は同一密度（体積比 (r/r0)^3）で質量を自動スケーリング
     ball_mass = EventTerm(
-        func=mdp.randomize_rigid_body_mass,
+        func=mdp.randomize_ball_mass_by_size,
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("ball"),
-            "mass_distribution_params": (0.015, 0.025),
-            "operation": "abs",
+            "base_mass": 0.100,
+            "mass_scale_range": (1.0, 1.0),
         },
     )
     # 机の上にボール（左下）と箱（右下）をランダム配置してロボットを初期姿勢にするリセット
@@ -815,7 +816,7 @@ class Sim2RealEventsCfg(EventsCfg):
 
     def __post_init__(self):
         self.ball_mass.mode = "reset"
-        self.ball_mass.params["mass_distribution_params"] = (0.012, 0.030)
+        self.ball_mass.params["mass_scale_range"] = (0.85, 1.15)
 
 
 @configclass
@@ -931,4 +932,4 @@ class SO101VialEnvCfg(ManagerBasedRLEnvCfg):
             self.events.ball_material.params.update(
                 static_friction_range=(0.7, 0.7), dynamic_friction_range=(0.7, 0.7), restitution_range=(0.0, 0.0)
             )
-            self.events.ball_mass.params["mass_distribution_params"] = (0.020, 0.020)
+            self.events.ball_mass.params["mass_scale_range"] = (1.0, 1.0)

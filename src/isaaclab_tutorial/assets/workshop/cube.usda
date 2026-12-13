@@ -9,7 +9,7 @@ def Xform "Cube" (
     prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
 )
 {
-    float physics:mass = 0.02
+    float physics:mass = 0.1
 
     # 立方体（1辺5cm）
     def Cube "Geometry" (

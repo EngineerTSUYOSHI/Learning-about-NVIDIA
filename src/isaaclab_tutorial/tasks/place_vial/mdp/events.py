@@ -56,6 +56,55 @@ def randomize_encoder_bias(env: ManagerBasedRLEnv, env_ids: torch.Tensor | None,
     env._so101_encoder_bias[ids] = torch.empty(len(ids), 6, device=env.device).uniform_(-bound, bound)
 
 
+def compute_mass_for_radius(radius: float, base_mass: float = 0.100, base_radius: float = 0.025) -> float:
+    """基準半径 ``base_radius``（既定 2.5cm = 直径5cm）で ``base_mass``（既定 0.100kg = 100g）となる同一密度の質量 [kg] を返す。"""
+    return base_mass * (radius / base_radius) ** 3
+
+
+def randomize_ball_mass_by_size(
+    env: ManagerBasedRLEnv,
+    env_ids: torch.Tensor | None,
+    asset_cfg: SceneEntityCfg,
+    base_mass: float = 0.100,
+    mass_scale_range: tuple[float, float] = (1.0, 1.0),
+) -> None:
+    """各環境のボールサイズ（半径）に応じて同一密度の質量 ``base_mass * (r / r0)^3`` を設定する。"""
+    from isaaclab.envs.mdp import randomize_rigid_body_mass
+
+    from isaaclab_tutorial.tasks.place_vial.config.so101.env_cfg import _ENV_BALL_RADII
+
+    from .task import BALL_RADIUS
+
+    ids = _ids(env, env_ids)
+    if len(ids) == 0:
+        return
+
+    if hasattr(env, "_so101_ball_radius"):
+        all_radii = env._so101_ball_radius
+    elif len(_ENV_BALL_RADII) == env.num_envs:
+        all_radii = torch.tensor(_ENV_BALL_RADII, dtype=torch.float32, device=env.device)
+        env._so101_ball_radius = all_radii
+    else:
+        all_radii = torch.full((env.num_envs,), BALL_RADIUS, dtype=torch.float32, device=env.device)
+
+    radii_for_ids = all_radii[ids].detach().cpu().tolist()
+    groups: dict[float, list[int]] = {}
+    for env_id, r in zip(ids.detach().cpu().tolist(), radii_for_ids, strict=True):
+        groups.setdefault(round(float(r), 6), []).append(int(env_id))
+
+    lo_scale, hi_scale = mass_scale_range
+    for r_key, group_list in groups.items():
+        nominal_mass = compute_mass_for_radius(r_key, base_mass=base_mass, base_radius=BALL_RADIUS)
+        group_ids = torch.tensor(group_list, dtype=torch.long, device=env.device)
+        randomize_rigid_body_mass(
+            env,
+            group_ids,
+            asset_cfg=asset_cfg,
+            mass_distribution_params=(nominal_mass * lo_scale, nominal_mass * hi_scale),
+            operation="abs",
+        )
+
+
 # --- STEP 1: ボール把持＆持ち上げ用のリセットイベント ---
 class reset_ball_step1(ManagerTermBase):
     """ロボットとボールをリセットする。
