@@ -12,6 +12,7 @@ from isaaclab.managers import ManagerTermBase, RewardTermCfg
 from .progress import ball_place_progress
 from .task import (
     ball_grasp_point_w,
+    ball_height,
     ball_in_jaws,
     ball_is_holding,
     ball_lift_height_progress,
@@ -64,6 +65,12 @@ def lift_progress(
     lift_score = pinch_bonus + (1.0 - pinch_bonus) * height_ratio
     raw = torch.where(holding, lift_score, torch.where(in_jaws, pinch_bonus, 0.0))
     return torch.where(progress_state.lifted, 0.0, raw)
+
+
+def hold_progress(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """目標高さ（ボール下端+10cm）以上で両爪保持を継続している間だけ支払われる微小キープ報酬。"""
+    holding_at_target = ball_is_holding(env) & (ball_height(env) >= ball_pick_target_height(env))
+    return holding_at_target.float()
 
 
 class milestones(ManagerTermBase):

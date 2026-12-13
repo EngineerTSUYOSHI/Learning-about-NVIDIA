@@ -16,6 +16,7 @@ __all__ = [
     "ball_lift_success",
     "encoder_joint_pos",
     "encoder_joint_target",
+    "hold_progress",
     "jaw_contact_flags",
     "jaw_support_force",
     "joint_target",
@@ -49,7 +50,7 @@ from .observations import (
     joint_target,
     progress_flags,
 )
-from .rewards import approach_progress, jaw_support_force, lift_progress, milestones, success
+from .rewards import approach_progress, hold_progress, jaw_support_force, lift_progress, milestones, success
 from .task import (
     BALL_LIFT_MIN_HEIGHT,
     BALL_LIFT_TARGET_HEIGHT,

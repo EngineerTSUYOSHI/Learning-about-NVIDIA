@@ -9,11 +9,11 @@ class BallPlaceProgress:
     """エピソード単位のマイルストーンを保持するクラス（Ver4: 純粋Pick特化）。
 
     * ``grasped``: 両爪でボールを机から浮かせて ``grasp_steps`` 連続保持した状態
-    * ``lifted``: ボールが目標高さ（静止高さ+4cm）に到達した状態
-    * ``success``: 目標高さまで持ち上げたまま ``stable_steps`` 連続安定保持した状態
+    * ``lifted``: ボールが目標高さ（ボール下端が机から+10cm）に到達した状態
+    * ``success``: 目標高さまで持ち上げたまま ``stable_steps``（既定 150 = 5.0秒）連続安定保持した状態
     """
 
-    def __init__(self, num_envs: int, device: str | torch.device, stable_steps: int = 10, grasp_steps: int = 2):
+    def __init__(self, num_envs: int, device: str | torch.device, stable_steps: int = 150, grasp_steps: int = 2):
         self.stable_steps = stable_steps
         self.grasp_steps = grasp_steps
         self.grasped = torch.zeros(num_envs, dtype=torch.bool, device=device)

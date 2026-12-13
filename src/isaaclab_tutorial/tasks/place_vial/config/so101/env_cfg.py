@@ -860,13 +860,15 @@ class RewardsCfg:
     approach_progress = RewTerm(
         func=mdp.approach_progress, weight=1.0, params={"height_offset": 0.0}
     )
-    # 持ち上げシェーピング報酬: ボールを浮かせている間、目標持ち上げ高さ（+4cm）に近づくほど加点
+    # 持ち上げシェーピング報酬: ボールを浮かせている間、目標持ち上げ高さ（ボール下端+10cm）に近づくほど加点
     lift_progress = RewTerm(func=mdp.lift_progress, weight=0.5, params={"pinch_bonus": 0.1})
+    # キープ継続報酬: 目標高さ（+10cm）以上で5秒間（150ステップ）保持し続ける動機を与える（5秒合計+22.5 < 成功+200）
+    hold_progress = RewTerm(func=mdp.hold_progress, weight=0.15)
     # マイルストーン報酬: 把持(+10.0), リフト(+20.0) の1回限りボーナス
     milestones = RewTerm(
         func=mdp.milestones, weight=1.0, params={"grasp_bonus": 10.0, "lift_bonus": 20.0}
     )
-    # 完了ボーナス: 目標高さまで持ち上げて安定保持できた時の成功報酬（手前ホバリング局所解を防ぐため200に設定）
+    # 完了ボーナス: 目標高さ（+10cm）まで持ち上げて5秒間（150ステップ）安定保持できた時の成功報酬
     success = RewTerm(func=mdp.success, weight=200.0)
     ball_lost = RewTerm(
         func=mdp.is_terminated_term, weight=-50.0, params={"term_keys": ["ball_out_of_bounds", "ball_dropped"]}
@@ -937,8 +939,8 @@ class SO101VialEnvCfg(ManagerBasedRLEnvCfg):
 
     def __post_init__(self):
         self.decimation = 4
-        # Ver4 Pickタスク: 把持＆持ち上げ完了で即時成功終了するため、タイムアウトを10秒に最適化
-        self.episode_length_s = preset(default=10.0, sim2real=15.0)
+        # Ver4 Pickタスク: 把持＋10cm持ち上げ＋5秒キープ（150ステップ）を余裕をもって完了できるよう15秒に設定
+        self.episode_length_s = preset(default=15.0, sim2real=20.0)
         self.is_finite_horizon = False
         self.sim.dt = 1.0 / 120.0
         # 制御は 30 Hz（decimation=4、既存 30 Hz 学習済みモデル互換）を維持しつつ、描画のみ 60 FPS で滑らかに表示

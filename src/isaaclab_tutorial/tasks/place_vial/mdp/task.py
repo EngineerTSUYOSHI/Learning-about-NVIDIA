@@ -82,8 +82,10 @@ BALL_PLACE_APPROACH_HEIGHT = 0.035 + BOX_HEIGHT + BALL_RADIUS + 0.005
 """箱への水平移動を開始する最低高さ [m]（ボール下端が壁上端を越える高さ、直径5cm時 0.115m）"""
 BALL_LIFT_MIN_HEIGHT = BALL_REST_HEIGHT + 0.004
 """基準の浮上判定高さ [m]（静止高さ+4mm）"""
-BALL_PICK_LIFT_DELTA = 0.040
-"""Ver4 純粋把持（Pick）モデルにおける目標持ち上げ変位 [m]（静止高さ+4cmで把持完了とみなす）"""
+BALL_PICK_LIFT_DELTA = 0.100
+"""Ver4 純粋把持（Pick）モデルにおける目標持ち上げ変位 [m]（ボール下端が机から+10cmで目標到達）"""
+BALL_PICK_STABLE_STEPS = 150
+"""Ver4 純粋把持（Pick）モデルにおける安定保持ステップ数（30 Hz × 5.0 秒 = 150 ステップ）"""
 
 FIXED_FINGERTIP_OFFSET = (-0.01289, -0.00022, -0.0986)
 MOVING_FINGERTIP_OFFSET = (-0.0068, -0.0766, 0.0189)
