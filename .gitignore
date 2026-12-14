@@ -104,3 +104,4 @@ imgui.ini
 *.onnx.data
 *.jit
 !src/isaaclab_tutorial/assets/reset_poses.pt
+!models/*.pt
