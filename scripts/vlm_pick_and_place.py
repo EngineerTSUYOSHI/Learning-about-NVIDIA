@@ -27,7 +27,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint", type=str, required=True, help="学習済み強化学習モデル（.pt）のパス")
     parser.add_argument("--task", type=str, default="IsaacTutorial-Place-Ball-VLM-SO101", help="タスク名")
     parser.add_argument("--vlm_url", type=str, default="http://localhost:11434/api/chat", help="ローカルVLM（Ollama）のAPI URL")
-    parser.add_argument("--vlm_model", type=str, default="qwen2.5vl:7b", help="使用するローカルVLMモデル名")
+    parser.add_argument("--vlm_model", type=str, default="gemma4:12b", help="使用するローカルVLMモデル名")
+    parser.add_argument(
+        "--target_box",
+        type=str,
+        default=None,
+        help="MultiBox時の投入先箱の色（red/blue/yellow または 赤/青/黄、自然文も可。'prompt' で毎エピソード対話入力）",
+    )
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="各エピソード開始前にターミナルから投入先の箱の色を対話指示する",
+    )
     parser.add_argument("--mock_vlm", action="store_true", help="VLMを呼ばず、環境が把握している空きスロットで動作テストする")
     parser.add_argument("--episodes", type=int, default=5, help="テストするエピソード数")
     parser.add_argument("--presets", default="newton_mjwarp,newton_renderer", help="カンマ区切りのプリセット")
@@ -42,10 +53,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import sys
+
     args = _parse_args(argv)
     os.environ["SO101_VLM_MODE"] = "mock" if args.mock_vlm else "auto"
     os.environ["SO101_VLM_URL"] = args.vlm_url
     os.environ["SO101_VLM_MODEL"] = args.vlm_model
+
+    is_multi_box_task = "MultiBox" in args.task
+    interactive_box = args.interactive or (args.target_box == "prompt") or (
+        is_multi_box_task and args.target_box is None and "SO101_TARGET_BOX" not in os.environ and sys.stdin.isatty()
+    )
+    if args.target_box and args.target_box != "prompt":
+        os.environ["SO101_TARGET_BOX"] = args.target_box
 
     load_external_tasks()
     from isaaclab_tasks.utils.hydra import resolve_presets
@@ -63,21 +83,83 @@ def main(argv: list[str] | None = None) -> int:
 
     with launch_simulation(env_cfg, args):
         import torch
-        from rsl_rl.runners import OnPolicyRunner
 
         from isaaclab.envs import ManagerBasedRLEnv
-        from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
+        from isaaclab_rl.rsl_rl import (
+            RslRlVecEnvWrapper,
+            check_rsl_rl_version,
+            create_rsl_rl_runner,
+            handle_deprecated_rsl_rl_cfg,
+        )
 
         raw_env = ManagerBasedRLEnv(env_cfg)
         vec_env = RslRlVecEnvWrapper(raw_env, clip_actions=agent_cfg.clip_actions)
         try:
-            runner = OnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=None, device=raw_env.device)
+            agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, check_rsl_rl_version())
+            runner = create_rsl_rl_runner(vec_env, agent_cfg)
             runner.load(args.checkpoint)
             policy = runner.get_inference_policy(device=raw_env.device)
 
+            from isaaclab_tutorial.tasks.place_vial.mdp.vlm_control import (
+                ask_local_vlm_target_box,
+                resolve_target_box_color,
+            )
+
+            def _resolve_box_with_vlm(instruction: str) -> tuple[str | None, str]:
+                if args.mock_vlm or "overhead_camera" not in raw_env.scene.sensors:
+                    try:
+                        return resolve_target_box_color(instruction), "モック判定"
+                    except ValueError as err:
+                        return None, f"モック判定で色を理解できませんでした（赤/青/黄を含めて入力してください）: {err}"
+                raw_env.scene.sensors["overhead_camera"].update(dt=raw_env.step_dt)
+                rgb = raw_env.scene.sensors["overhead_camera"].data.output["rgb"].torch
+                try:
+                    return ask_local_vlm_target_box(
+                        rgb,
+                        instruction=instruction,
+                        vlm_url=args.vlm_url,
+                        vlm_model=args.vlm_model,
+                    )
+                except Exception as err:
+                    print(f"[VLM箱選択エラー] VLM呼び出し失敗のためフォールバック判定を使用します: {err}")
+                    try:
+                        return resolve_target_box_color(instruction), "フォールバック判定"
+                    except ValueError:
+                        return None, f"VLM接続に失敗し、指示から箱を特定できませんでした: {err}"
+
             for ep in range(args.episodes):
-                obs, _ = vec_env.reset()
-                print(f"\n=== エピソード {ep + 1}/{args.episodes} 開始 ===")
+                vec_env.reset()
+                obs = vec_env.get_observations()
+
+                if interactive_box:
+                    while True:
+                        try:
+                            user_in = input(
+                                f"\n[エピソード {ep + 1}/{args.episodes}] 投入先の箱を自由に指示してください（例: あお / 一番左の箱 / 赤にいれて、qで終了）> "
+                            ).strip()
+                        except EOFError:
+                            return 0
+                        if not user_in:
+                            continue
+                        if user_in.lower() in ("q", "quit", "exit"):
+                            print("終了します。")
+                            return 0
+                        color_key, reason = _resolve_box_with_vlm(user_in)
+                        if color_key is None:
+                            print(f"[再指示のお願い] {reason}")
+                            continue
+                        os.environ["SO101_TARGET_BOX"] = color_key
+                        print(f"[指示確定] 投入先の箱 = {color_key}（理由: {reason}）")
+                        break
+                elif is_multi_box_task and args.target_box and args.target_box != "prompt":
+                    color_key, reason = _resolve_box_with_vlm(args.target_box)
+                    if color_key is None:
+                        print(f"[再指示のお願い] 指示「{args.target_box}」は実行できません: {reason}")
+                        return 1
+                    os.environ["SO101_TARGET_BOX"] = color_key
+                    print(f"[指示確定] 投入先の箱 = {color_key}（理由: {reason}）")
+
+                print(f"\n=== エピソード {ep + 1}/{args.episodes} 開始 (target_box={os.environ.get('SO101_TARGET_BOX', 'default')}) ===")
                 done = False
                 step = 0
                 while not done and raw_env.sim.is_running():

@@ -125,7 +125,7 @@ class VLMActionsCfg:
     gripper_action = mdp.VLMGuidedGripperActionCfg(
         asset_name="robot",
         joint_names=["gripper"],
-        scale=0.02,
+        scale=0.025,
         use_zero_offset=True,
     )
 
@@ -153,16 +153,16 @@ class SO101VialVLMEnvCfg(SO101VialEnvCfg):
 
 # --- 箱 Lv5 用: 赤・青・黄の3箱（12cm正方形、左前・正面・右前固定）＋各箱に同色ボール3個 ---
 MULTI_BOX_COLORS: dict[str, tuple[float, float, float]] = {
-    "red": (0.85, 0.18, 0.18),
+    "red": (0.95, 0.08, 0.04),
     "blue": (0.15, 0.42, 0.90),
-    "yellow": (0.92, 0.78, 0.12),
+    "yellow": (1.0, 0.82, 0.03),
 }
 
 # ロボット (0.10, 0.0) 基準で左前・正面・右前に固定配置（各12cm箱、互いに6cm以上の間隔を確保）
 MULTI_BOX_FIXED_POS: dict[str, tuple[float, float, float]] = {
-    "red": (0.26, 0.18, 0.035),      # 左前
-    "blue": (0.36, 0.00, 0.035),     # 正面
-    "yellow": (0.26, -0.18, 0.035),  # 右前
+    "red": (0.40, 0.18, 0.035),      # 左前
+    "blue": (0.40, 0.00, 0.035),     # 正面
+    "yellow": (0.40, -0.18, 0.035),  # 右前
 }
 
 
@@ -245,13 +245,13 @@ class SO101MultiBoxVLMEnvCfg(SO101VialEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
-        # 3箱（左前・正面・右前）と干渉しない正面手前に箱外ボール1個を配置（位置は必要に応じて調整可能）
-        self.events.reset_ball.params["ball_pos_center"] = (0.23, 0.00)
-        self.events.reset_ball.params["ball_pos_noise"] = (0.015, 0.025)
         self.terminations.success.params = {"terminate": False}
         self.episode_length_s = 30.0
 
     def play_mode(self):
         super().play_mode()
         self.scene.num_envs = 1
+        # 3箱（左前・正面・右前）と干渉しない正面手前に箱外ボール1個を配置（位置は必要に応じて調整可能）
+        self.events.reset_ball.params["ball_pos_center"] = (0.23, 0.00)
+        self.events.reset_ball.params["ball_pos_noise"] = (0.015, 0.025)
         self.events.reset_ball.params["grasp_prob"] = 0.0

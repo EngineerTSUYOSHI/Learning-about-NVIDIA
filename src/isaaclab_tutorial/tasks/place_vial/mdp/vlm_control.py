@@ -77,18 +77,27 @@ SLOT_OFFSETS_BY_SHAPE: dict[str, dict[str, tuple[float, float]]] = {
 }
 
 
-# 箱Lv5（3色マルチ箱）の色名エイリアスと日本語表記
+# 箱Lv5（3色マルチ箱）の色名エイリアスと日本語表記（--mock_vlm 等のフォールバック用）
 TARGET_BOX_ALIASES: dict[str, str] = {
     "red": "red",
     "赤": "red",
     "赤い": "red",
+    "あか": "red",
+    "あかい": "red",
+    "アカ": "red",
     "blue": "blue",
     "青": "blue",
     "青い": "blue",
+    "あお": "blue",
+    "あおい": "blue",
+    "アオ": "blue",
     "yellow": "yellow",
     "黄": "yellow",
     "黄色": "yellow",
     "黄色い": "yellow",
+    "きいろ": "yellow",
+    "きいろい": "yellow",
+    "キイロ": "yellow",
 }
 
 BOX_COLOR_LABELS_JA: dict[str, tuple[str, str]] = {
@@ -99,15 +108,112 @@ BOX_COLOR_LABELS_JA: dict[str, tuple[str, str]] = {
 
 
 def resolve_target_box_color(raw: str | None = None) -> str:
-    """環境変数 ``SO101_TARGET_BOX`` または指定文字列から対象箱の色キー（'red'/'blue'/'yellow'）を返す。"""
+    """環境変数 ``SO101_TARGET_BOX`` または指定文字列（単語・自然文）から対象箱の色キー（'red'/'blue'/'yellow'）を返す。"""
     value = (raw if raw is not None else os.environ.get("SO101_TARGET_BOX", "blue")).strip().lower()
     if value in ("", "auto"):
         return "blue"
     if value in TARGET_BOX_ALIASES:
         return TARGET_BOX_ALIASES[value]
+    # 自然文（「赤い箱に入れて」「あお」「きいろにお願い」「put it in the blue box」等）からの色キーワード抽出
+    for keyword, color_key in (
+        ("yellow", "yellow"),
+        ("黄色", "yellow"),
+        ("きいろ", "yellow"),
+        ("キイロ", "yellow"),
+        ("黄", "yellow"),
+        ("red", "red"),
+        ("あか", "red"),
+        ("アカ", "red"),
+        ("赤", "red"),
+        ("blue", "blue"),
+        ("あお", "blue"),
+        ("アオ", "blue"),
+        ("青", "blue"),
+    ):
+        if keyword in value:
+            return color_key
     raise ValueError(
         f"Unknown SO101_TARGET_BOX={value!r}. Choose from ('red', 'blue', 'yellow', '赤', '青', '黄')."
     )
+
+
+def ask_local_vlm_target_box(
+    rgb_tensor: torch.Tensor,
+    instruction: str,
+    vlm_url: str = "http://localhost:11434/api/chat",
+    vlm_model: str = "gemma4:12b",
+) -> tuple[str | None, str]:
+    """俯瞰カメラ画像とユーザーの自然文指示をローカルVLMへ送り、投入先の箱色（'red'/'blue'/'yellow'）または None を返す。
+
+    存在しない色や意味不明・曖昧な指示の場合は ``(None, reason)`` を返し、呼び出し側で再指示を促せるようにする。
+    """
+    from PIL import Image
+
+    img_np = rgb_tensor[0, ..., :3].detach().cpu().numpy()
+    if img_np.dtype != "uint8":
+        img_np = (img_np.clip(0.0, 1.0) * 255).astype("uint8")
+    pil_img = Image.fromarray(img_np)
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+
+    prompt = (
+        "画像はロボットの作業机を真上から撮影したものです。\n"
+        "机の上には、左に赤い箱（red）、中央に青い箱（blue）、右に黄色い箱（yellow）の3つの箱だけが置かれています。\n"
+        f"ユーザーからの指示: 「{instruction}」\n\n"
+        "ルール:\n"
+        "- ユーザーの指示（ひらがな・色名・位置表現「左/真ん中/右」・連想表現などを含む）が、"
+        "画像上の3つの箱（red / blue / yellow）のいずれか1つに明確に対応する場合は、その色を target_box に選んでください。\n"
+        "- 画像に存在しない色（緑・黒・白・紫・ピンクなど）、箱への投入指示になっていない無関係な文字列、"
+        "または3つのうちどれか1つに特定できない曖昧な指示の場合は、必ず target_box を \"none\" にしてください。\n"
+        "- reason には判断理由を簡潔な日本語で書いてください（\"none\" の場合は再指示を促す文にしてください）。\n"
+        "JSONのみで答えてください:\n"
+        '{"target_box": "red" | "blue" | "yellow" | "none", "reason": "日本語の理由"}'
+    )
+    payload = {
+        "model": vlm_model,
+        "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.0},
+    }
+    req = urllib.request.Request(
+        vlm_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        res_json = json.loads(resp.read().decode("utf-8"))
+    content = res_json["message"]["content"]
+    print(f"[VLM箱選択応答] {content}")
+
+    target_box: str | None = None
+    reason = ""
+    json_match = re.search(r"\{.*\}", content, re.DOTALL)
+    if json_match:
+        try:
+            parsed = json.loads(json_match.group(0))
+            raw_box = str(parsed.get("target_box", "")).strip().lower()
+            reason = str(parsed.get("reason", "")).strip()
+            if raw_box in ("red", "blue", "yellow"):
+                target_box = raw_box
+            elif raw_box in ("none", "null", ""):
+                target_box = None
+        except json.JSONDecodeError:
+            pass
+
+    if target_box is None and not reason:
+        box_match = re.search(r'"target_box"\s*:\s*"(red|blue|yellow|none)"', content, re.IGNORECASE)
+        if box_match:
+            val = box_match.group(1).lower()
+            target_box = None if val == "none" else val
+        reason_match = re.search(r'"reason"\s*:\s*"([^"]*)"', content)
+        if reason_match:
+            reason = reason_match.group(1).strip()
+
+    if target_box is None and not reason:
+        reason = "指示に該当する箱を特定できませんでした。赤・青・黄のいずれか、または左・真ん中・右で再度指示してください。"
+    return target_box, reason
 
 
 def _resolve_active_box(
@@ -304,6 +410,7 @@ def ask_local_vlm_ball_position(
         "model": vlm_model,
         "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
         "stream": False,
+        "think": False,
         "options": {"temperature": 0.0},
     }
     req = urllib.request.Request(
@@ -311,7 +418,7 @@ def ask_local_vlm_ball_position(
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=90) as resp:
         res_json = json.loads(resp.read().decode("utf-8"))
     content = res_json["message"]["content"]
     print(f"[VLMボール検出応答] {content}")
@@ -458,6 +565,7 @@ def ask_local_vlm_empty_slot(
         "model": vlm_model,
         "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
         "stream": False,
+        "think": False,
         "options": {"temperature": 0.0},
     }
     req = urllib.request.Request(
@@ -465,7 +573,7 @@ def ask_local_vlm_empty_slot(
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=90) as resp:
         res_json = json.loads(resp.read().decode("utf-8"))
     content = res_json["message"]["content"]
     print(f"[VLM応答] {content}")
@@ -578,71 +686,93 @@ def _ensure_vlm_state(env: ManagerBasedRLEnv) -> None:
     env._so101_vlm_fk_table: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
-def _calibrate_fk_table(env: ManagerBasedRLEnv) -> tuple[torch.Tensor, torch.Tensor]:
-    """机全域（手前高所〜箱奥スロット・左右のボール配置域まで）をカバーする5関節角度と両爪中心ローカル座標(XYZ)の対応テーブルをFKで構築する。"""
+def _calibrate_fk_table(env: ManagerBasedRLEnv) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """机全域をカバーする5関節角度と両爪中心ローカル座標(XYZ)の対応テーブルをFKで構築する。
+
+    異なる手首角度（``wrist_flex``）のIK解を補間で混ぜないよう、
+    標準テーブル（``wrist_flex=1.15``）と遠距離リーチ用テーブル（``wrist_flex=0.75``）を分離して返す。
+    """
     robot = env.scene["robot"]
     device = env.device
     saved_q = robot.data.joint_pos.torch.clone()
     all_joint_ids = env._so101_vlm_all_joint_ids
 
-    # 左右±100度（±1.75rad）および前方の箱奥スロット(R≈0.29m)まで網羅するよう範囲・密度を設定
-    pans = torch.linspace(-1.75, 1.75, 31, device=device)
-    lifts = torch.linspace(-0.75, 1.05, 16, device=device)
-    elbows = torch.linspace(-1.15, 0.55, 14, device=device)
+    pans = torch.linspace(-1.75, 1.75, 29, device=device)
+    lifts = torch.linspace(-0.75, 1.15, 15, device=device)
+    elbows = torch.linspace(-1.15, 0.55, 13, device=device)
     grid_pan, grid_lift, grid_elbow = torch.meshgrid(pans, lifts, elbows, indexing="ij")
     num_pts = grid_pan.numel()
 
-    # SO101_ALL_JOINTS の名前順に関節角を構築し、all_joint_ids でロボットの関節順へ正確にマッピングする
-    q_ordered = torch.zeros((num_pts, 6), device=device)
-    q_ordered[:, 0] = grid_pan.reshape(-1)
-    q_ordered[:, 1] = grid_lift.reshape(-1)
-    q_ordered[:, 2] = grid_elbow.reshape(-1)
-    q_ordered[:, 3] = 1.15
-    q_ordered[:, 4] = -0.8044
-    # 直径5cmボール把持時の開き角（約18度）に合わせて爪先パッド中点を計測する
-    q_ordered[:, 5] = math.radians(18.0)
-
-    q_sim = torch.zeros_like(q_ordered)
-    q_sim[:, all_joint_ids] = q_ordered
-
-    tcp_local = torch.zeros((num_pts, 3), device=device)
     n = env.num_envs
     all_ids = torch.arange(n, device=device)
     origins = env.scene.env_origins
 
-    for start in range(0, num_pts, n):
-        chunk = q_sim[start : start + n]
-        k = len(chunk)
-        robot.write_joint_position_to_sim_index(position=chunk, env_ids=all_ids[:k])
-        env.sim.forward()
-        tcp_w = grasp_center_w(env)[:k]
-        tcp_local[start : start + k] = tcp_w - origins[:k]
+    def _build_for_wrist(wrist_flex: float) -> tuple[torch.Tensor, torch.Tensor]:
+        q_ordered = torch.zeros((num_pts, 6), device=device)
+        q_ordered[:, 0] = grid_pan.reshape(-1)
+        q_ordered[:, 1] = grid_lift.reshape(-1)
+        q_ordered[:, 2] = grid_elbow.reshape(-1)
+        q_ordered[:, 3] = wrist_flex
+        q_ordered[:, 4] = -0.8044
+        q_ordered[:, 5] = math.radians(18.0)
+
+        q_sim = torch.zeros_like(q_ordered)
+        q_sim[:, all_joint_ids] = q_ordered
+
+        tcp_local = torch.zeros((num_pts, 3), device=device)
+        for start in range(0, num_pts, n):
+            chunk = q_sim[start : start + n]
+            k = len(chunk)
+            robot.write_joint_position_to_sim_index(position=chunk, env_ids=all_ids[:k])
+            env.sim.forward()
+            tcp_w = grasp_center_w(env)[:k]
+            tcp_local[start : start + k] = tcp_w - origins[:k]
+
+        valid_mask = tcp_local[:, 2] >= 0.030
+        return q_ordered[valid_mask, :5], tcp_local[valid_mask]
+
+    q_std, tcp_std = _build_for_wrist(1.15)
+    q_far, tcp_far = _build_for_wrist(0.75)
 
     robot.write_joint_position_to_sim_index(position=saved_q, env_ids=all_ids)
     env.sim.forward()
 
-    # 机面より下にめり込む無効な姿勢を除外する
-    valid_mask = tcp_local[:, 2] >= 0.030
-    q_valid = q_ordered[valid_mask, :5]
-    tcp_valid = tcp_local[valid_mask]
     print(
         f"[VLM制御] アームFKテーブル構築完了 "
-        f"(有効 {len(q_valid)}/{num_pts} サンプル, Z範囲: {float(tcp_valid[:, 2].min()):.3f}〜{float(tcp_valid[:, 2].max()):.3f}m)"
+        f"(標準={len(q_std)}/{num_pts}, 遠距離={len(q_far)}/{num_pts}, "
+        f"Z範囲: {float(tcp_std[:, 2].min()):.3f}〜{float(tcp_std[:, 2].max()):.3f}m)"
     )
-    return q_valid, tcp_valid
+    return q_std, tcp_std, q_far, tcp_far
 
 
 def _solve_arm_joints_from_table(
     env: ManagerBasedRLEnv, target_local_xyz: torch.Tensor
 ) -> torch.Tensor:
-    """FKテーブルから目標ローカル座標 ``target_local_xyz`` [N, 3] に対応する5関節角度 [N, 5] を補間算出する。"""
+    """FKテーブルから目標ローカル座標 ``target_local_xyz`` [N, 3] に対応する5関節角度 [N, 5] を補間算出する。
+
+    標準テーブル（``wrist_flex=1.15``）を優先し、2.5cm以内に届かない遠距離目標のみ
+    遠距離テーブル（``wrist_flex=0.75``）へ切り替える（異なる手首角は決して混在補間しない）。
+    """
     if env._so101_vlm_fk_table is None:
         env._so101_vlm_fk_table = _calibrate_fk_table(env)
-    q_table, tcp_table = env._so101_vlm_fk_table
-    dists = torch.linalg.vector_norm(tcp_table.unsqueeze(0) - target_local_xyz.unsqueeze(1), dim=-1)
-    top_d, top_i = dists.topk(4, largest=False, dim=-1)
-    weights = (-top_d / 0.012).softmax(dim=-1)
-    return (q_table[top_i] * weights.unsqueeze(-1)).sum(dim=1)
+    q_std, tcp_std, q_far, tcp_far = env._so101_vlm_fk_table
+
+    dists_std = torch.linalg.vector_norm(tcp_std.unsqueeze(0) - target_local_xyz.unsqueeze(1), dim=-1)
+    top_d_std, top_i_std = dists_std.topk(4, largest=False, dim=-1)
+    w_std = (-top_d_std / 0.012).softmax(dim=-1)
+    q_out_std = (q_std[top_i_std] * w_std.unsqueeze(-1)).sum(dim=1)
+
+    need_far = top_d_std[:, 0] > 0.025
+    if not need_far.any():
+        return q_out_std
+
+    dists_far = torch.linalg.vector_norm(tcp_far.unsqueeze(0) - target_local_xyz.unsqueeze(1), dim=-1)
+    top_d_far, top_i_far = dists_far.topk(4, largest=False, dim=-1)
+    w_far = (-top_d_far / 0.012).softmax(dim=-1)
+    q_out_far = (q_far[top_i_far] * w_far.unsqueeze(-1)).sum(dim=1)
+
+    use_far = need_far & (top_d_far[:, 0] < top_d_std[:, 0])
+    return torch.where(use_far.unsqueeze(-1), q_out_far, q_out_std)
 
 
 def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
@@ -676,6 +806,7 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
         env._so101_vlm_slot_offset[:] = default_offset
 
         target_tag = f"{box_name}({box_color_key})" if box_color_key is not None else box_name
+        skip_pregrasp = os.environ.get("SO101_SKIP_PREGRASP", "1").lower() not in ("0", "false", "no")
         if vlm_mode != "mock" and "overhead_camera" in env.scene.sensors:
             env.scene.sensors["overhead_camera"].update(dt=env.step_dt)
             rgb = env.scene.sensors["overhead_camera"].data.output["rgb"].torch
@@ -683,34 +814,35 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
             box_xy = (float(box_local[0, 0]), float(box_local[0, 1]))
             ball_z = float(0.035 + ball_radius(env)[0])
 
-            # ① 箱外ボールの位置推定
-            try:
-                bx, by = ask_local_vlm_ball_position(
-                    rgb,
-                    ball_z=ball_z,
-                    box_local_xy=box_xy,
-                    cam_pos=cam_pos,
-                    focal_length=focal_length,
-                    horizontal_aperture=horizontal_aperture,
-                    vlm_url=vlm_url,
-                    vlm_model=vlm_model,
-                    box_shape=box_shape,
-                    box_size_x=box_size_x,
-                    box_size_y=box_size_y,
-                    exclude_boxes=all_box_footprints,
-                )
-                env._so101_vlm_ball_xy[:, 0] = bx
-                env._so101_vlm_ball_xy[:, 1] = by
-                err_cm = math.hypot(bx - float(default_ball_xy[0, 0]), by - float(default_ball_xy[0, 1])) * 100.0
-                print(
-                    f"[VLM判定] 箱外ボール位置: ({bx:.3f}, {by:.3f}) "
-                    f"(正解: ({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f}), 誤差: {err_cm:.1f}cm)"
-                )
-            except Exception as err:
-                print(
-                    f"[VLM判定] ボール位置推定に失敗したため環境のボール実座標を使用します "
-                    f"(pos=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f})): {err}"
-                )
+            # ① 箱外ボールの位置推定（Phase 0 スキップ時は不要なため省略して応答を高速化）
+            if not skip_pregrasp:
+                try:
+                    bx, by = ask_local_vlm_ball_position(
+                        rgb,
+                        ball_z=ball_z,
+                        box_local_xy=box_xy,
+                        cam_pos=cam_pos,
+                        focal_length=focal_length,
+                        horizontal_aperture=horizontal_aperture,
+                        vlm_url=vlm_url,
+                        vlm_model=vlm_model,
+                        box_shape=box_shape,
+                        box_size_x=box_size_x,
+                        box_size_y=box_size_y,
+                        exclude_boxes=all_box_footprints,
+                    )
+                    env._so101_vlm_ball_xy[:, 0] = bx
+                    env._so101_vlm_ball_xy[:, 1] = by
+                    err_cm = math.hypot(bx - float(default_ball_xy[0, 0]), by - float(default_ball_xy[0, 1])) * 100.0
+                    print(
+                        f"[VLM判定] 箱外ボール位置: ({bx:.3f}, {by:.3f}) "
+                        f"(正解: ({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f}), 誤差: {err_cm:.1f}cm)"
+                    )
+                except Exception as err:
+                    print(
+                        f"[VLM判定] ボール位置推定に失敗したため環境のボール実座標を使用します "
+                        f"(pos=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f})): {err}"
+                    )
 
             # ② 指示箱の空きスロット判定（正方形・丸型: TL/TR/BL/BR、長方形: 1〜4）
             try:
@@ -761,35 +893,46 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
     current_arm_q = env.scene["robot"].data.joint_pos.torch[:, arm_joint_ids]
     current_wrist_roll = current_arm_q[:, 4]
 
-    # Phase 0: 関数によるボール真上（プレグラスプ位置）への接近移動
+    # Phase 0: 関数によるボール真上（プレグラスプ位置）への接近移動（SO101_SKIP_PREGRASP=1 の場合は即 Phase 1 へ）
     in_phase0 = phase == 0
     if in_phase0.any():
         queried = env._so101_vlm_queried
-        # 撮影前（ステップ0）はホーム姿勢を維持し、撮影完了後にボール真上へ移動する
-        q_approach = move_arm_approach_ball_joints(
-            env, env._so101_vlm_ball_xy, pregrasp_z, env._so101_vlm_saved_wrist_roll
-        )
-        q_phase0 = torch.where(queried.unsqueeze(-1), q_approach, current_arm_q)
-        env._so101_vlm_target_q = torch.where(in_phase0.unsqueeze(-1), q_phase0, env._so101_vlm_target_q)
-        env._so101_vlm_phase_timer = torch.where(
-            in_phase0 & queried, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer
-        )
-
-        xy_dist_ball = torch.linalg.vector_norm(tcp_local[:, :2] - env._so101_vlm_ball_xy, dim=-1)
-        z_err_ball = (tcp_local[:, 2] - pregrasp_z).abs()
-        approach_done = in_phase0 & queried & (
-            ((xy_dist_ball < 0.015) & (z_err_ball < 0.025)) | (env._so101_vlm_phase_timer >= 90)
-        )
-        if approach_done.any():
-            env._so101_vlm_phase = torch.where(approach_done, torch.tensor(1, device=env.device), env._so101_vlm_phase)
+        skip_pregrasp = os.environ.get("SO101_SKIP_PREGRASP", "1").lower() not in ("0", "false", "no")
+        if skip_pregrasp:
+            approach_done = in_phase0 & queried
+            if approach_done.any():
+                env._so101_vlm_phase = torch.where(approach_done, torch.tensor(1, device=env.device), env._so101_vlm_phase)
+                env._so101_vlm_phase_timer = torch.where(
+                    approach_done, torch.tensor(0, device=env.device), env._so101_vlm_phase_timer
+                )
+                phase = env._so101_vlm_phase
+                print("[3層連携] Phase 0 スキップ -> ホーム姿勢から直接 RL把持フェーズへ移行")
+        else:
+            # 撮影前（ステップ0）はホーム姿勢を維持し、撮影完了後にボール真上へ移動する
+            q_approach = move_arm_approach_ball_joints(
+                env, env._so101_vlm_ball_xy, pregrasp_z, env._so101_vlm_saved_wrist_roll
+            )
+            q_phase0 = torch.where(queried.unsqueeze(-1), q_approach, current_arm_q)
+            env._so101_vlm_target_q = torch.where(in_phase0.unsqueeze(-1), q_phase0, env._so101_vlm_target_q)
             env._so101_vlm_phase_timer = torch.where(
-                approach_done, torch.tensor(0, device=env.device), env._so101_vlm_phase_timer
+                in_phase0 & queried, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer
             )
-            phase = env._so101_vlm_phase
-            print(
-                f"[3層連携] ボール真上到達 (xy誤差={float(xy_dist_ball[0])*100:.1f}cm, "
-                f"tcp_z={float(tcp_local[0, 2]):.3f}m) -> RL把持フェーズへ移行"
+
+            xy_dist_ball = torch.linalg.vector_norm(tcp_local[:, :2] - env._so101_vlm_ball_xy, dim=-1)
+            z_err_ball = (tcp_local[:, 2] - pregrasp_z).abs()
+            approach_done = in_phase0 & queried & (
+                ((xy_dist_ball < 0.015) & (z_err_ball < 0.025)) | (env._so101_vlm_phase_timer >= 90)
             )
+            if approach_done.any():
+                env._so101_vlm_phase = torch.where(approach_done, torch.tensor(1, device=env.device), env._so101_vlm_phase)
+                env._so101_vlm_phase_timer = torch.where(
+                    approach_done, torch.tensor(0, device=env.device), env._so101_vlm_phase_timer
+                )
+                phase = env._so101_vlm_phase
+                print(
+                    f"[3層連携] ボール真上到達 (xy誤差={float(xy_dist_ball[0])*100:.1f}cm, "
+                    f"tcp_z={float(tcp_local[0, 2]):.3f}m) -> RL把持フェーズへ移行"
+                )
 
     # Phase 1: RLモデルによる把持＆浮上中 -> 机から浮上＆把持確認でPhase 2（垂直上昇）へ移行
     newly_grasped = (phase == 1) & holding & (ball_height(env) >= (ball_lift_min_height(env) + 0.008))
@@ -818,11 +961,15 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
             env, lift_z, env._so101_vlm_saved_wrist_roll, lift_xy_local=env._so101_vlm_saved_lift_xy
         )
         env._so101_vlm_target_q = torch.where(in_phase2.unsqueeze(-1), q_lift, env._so101_vlm_target_q)
+        env._so101_vlm_phase_timer = torch.where(
+            in_phase2, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer
+        )
         joint_err = (q_lift - current_arm_q).abs().amax(dim=-1)
-        # TCP高さが目標-1.5cmに達するか、関節角が十分収束しつつ壁越え安全高さ(-2.5cm)に達したら水平移動へ
+        # TCP高さが目標-1.5cmに達するか、関節角が十分収束／一定時間経過しつつ壁越え安全高さ(-3.0cm)に達したら水平移動へ
         lift_reached = in_phase2 & (
             (tcp_local[:, 2] >= (lift_z - 0.015))
             | ((joint_err < 0.035) & (tcp_local[:, 2] >= (lift_z - 0.025)))
+            | ((env._so101_vlm_phase_timer >= 60) & (tcp_local[:, 2] >= (lift_z - 0.030)))
         )
         if lift_reached.any():
             env._so101_vlm_phase = torch.where(lift_reached, torch.tensor(3, device=env.device), env._so101_vlm_phase)
@@ -836,13 +983,21 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
     if in_phase3.any():
         q_move = move_arm_horizontal_joints(env, target_xy_local, lift_z, env._so101_vlm_saved_wrist_roll)
         env._so101_vlm_target_q = torch.where(in_phase3.unsqueeze(-1), q_move, env._so101_vlm_target_q)
+        env._so101_vlm_phase_timer = torch.where(
+            in_phase3, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer
+        )
         xy_dist = torch.linalg.vector_norm(tcp_local[:, :2] - target_xy_local, dim=-1)
         ball_xy_speed = torch.linalg.vector_norm(env.scene["ball"].data.root_lin_vel_w.torch[:, :2], dim=-1)
-        aligned_and_calm = in_phase3 & (xy_dist < 0.015) & (ball_xy_speed < 0.06)
+        aligned_and_calm = in_phase3 & (
+            ((xy_dist < 0.015) & (ball_xy_speed < 0.06))
+            | ((env._so101_vlm_phase_timer >= 90) & (xy_dist < 0.045) & (ball_xy_speed < 0.08))
+        )
         if aligned_and_calm.any():
             env._so101_vlm_phase = torch.where(aligned_and_calm, torch.tensor(4, device=env.device), env._so101_vlm_phase)
             env._so101_vlm_phase_timer = torch.where(aligned_and_calm, torch.tensor(0, device=env.device), env._so101_vlm_phase_timer)
-            print(f"[3層連携] 空きスロット真上到達＆静止 -> 垂直降下フェーズへ移行")
+            print(
+                f"[3層連携] 空きスロット真上到達＆静止 (xy誤差={float(xy_dist[0])*100:.1f}cm) -> 垂直降下フェーズへ移行"
+            )
 
     # Phase 4: 垂直降下（箱の縁付近 drop_z へ降ろす。爪が隣のボールに挟まれないよう縁の少し下で留める）
     in_phase4 = phase == 4
