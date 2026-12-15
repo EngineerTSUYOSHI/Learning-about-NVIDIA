@@ -17,6 +17,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import queue
+import sys
+import threading
+import time
 
 from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.cli import load_external_tasks
@@ -61,9 +65,51 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def main(argv: list[str] | None = None) -> int:
-    import sys
+def _render_initial_frames(raw_env, num_frames: int = 5) -> None:
+    """リセット直後のシーンをビューアへ描画し、入力待ち前に盤面を確認できるようにする。"""
+    for _ in range(num_frames):
+        if not raw_env.sim.is_running():
+            break
+        raw_env.sim.render()
 
+
+def _prompt_while_rendering(raw_env, prompt: str) -> str | None:
+    """メインスレッドでビューア描画を継続しながら、別スレッドで標準入力を受け取る。
+
+    Newton ビューアのカメラ回転・ズーム操作をブロックせずにターミナルから指示を入力できる。
+    EOF またはビューア終了時は ``None`` を返す。
+    """
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+
+    result_queue: queue.Queue[str | None] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        try:
+            line = sys.stdin.readline()
+        except Exception:
+            result_queue.put(None)
+            return
+        if line == "":
+            # EOF（パイプ終了や Ctrl+D）
+            result_queue.put(None)
+        else:
+            result_queue.put(line.strip())
+
+    thread = threading.Thread(target=_reader, name="vlm-stdin-reader", daemon=True)
+    thread.start()
+
+    while raw_env.sim.is_running():
+        try:
+            return result_queue.get_nowait()
+        except queue.Empty:
+            pass
+        raw_env.sim.render()
+        time.sleep(1.0 / 30.0)
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     os.environ["SO101_VLM_MODE"] = "mock" if args.mock_vlm else "auto"
     os.environ["SO101_VLM_URL"] = args.vlm_url
@@ -122,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
             runner.load(args.checkpoint)
             policy = runner.get_inference_policy(device=raw_env.device)
 
-            from isaaclab_tutorial.tasks.place_vial.mdp.vlm_control import (
+            from isaaclab_tutorial.perception import (
                 ask_local_vlm_target_box,
                 resolve_target_box_color,
             )
@@ -152,14 +198,18 @@ def main(argv: list[str] | None = None) -> int:
             for ep in range(args.episodes):
                 vec_env.reset()
                 obs = vec_env.get_observations()
+                # 指示入力より先に初回フレームを描画し、盤面（箱・ボール配置）を画面上で確認できるようにする
+                _render_initial_frames(raw_env, num_frames=5)
+                if not raw_env.sim.is_running():
+                    break
 
                 if interactive_box:
                     while True:
-                        try:
-                            user_in = input(
-                                f"\n[エピソード {ep + 1}/{args.episodes}] 投入先の箱を自由に指示してください（例: あお / 一番左の箱 / 赤にいれて、qで終了）> "
-                            ).strip()
-                        except EOFError:
+                        user_in = _prompt_while_rendering(
+                            raw_env,
+                            f"\n[エピソード {ep + 1}/{args.episodes}] 投入先の箱を自由に指示してください（例: あお / 一番左の箱 / 赤にいれて、qで終了）> ",
+                        )
+                        if user_in is None:
                             return 0
                         if not user_in:
                             continue

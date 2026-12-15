@@ -1,0 +1,371 @@
+"""知覚ドメイン: ローカルVLM（Ollama）への問い合わせ・プロンプト・応答パース。"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import math
+import os
+import re
+import urllib.request
+
+import torch
+
+from isaaclab_tutorial.tasks.place_vial.mdp.task import BOX_HEIGHT, BOX_SIZE
+
+from .camera_geometry import crop_and_annotate_box_image
+
+# 俯瞰カメラ画像上の向きに合わせた4スロットのオフセット [m]
+# 画像の上 = +X（ロボット前方）、画像の下 = -X（手前）、画像の左 = +Y（左）、画像の右 = -Y（右）
+SLOT_OFFSETS: dict[str, tuple[float, float]] = {
+    "top_left": (0.027, 0.027),
+    "top_right": (0.027, -0.027),
+    "bottom_left": (-0.027, 0.027),
+    "bottom_right": (-0.027, -0.027),
+}
+
+# 箱形状ごとのスロット名 -> ローカルXYオフセット [m]
+SLOT_OFFSETS_BY_SHAPE: dict[str, dict[str, tuple[float, float]]] = {
+    "square": SLOT_OFFSETS,
+    "circle": {
+        "top_left": (0.029, 0.029),
+        "top_right": (0.029, -0.029),
+        "bottom_left": (-0.029, 0.029),
+        "bottom_right": (-0.029, -0.029),
+    },
+    # 長方形（前後X=24cm）: 画像の上(+X)から順に 1, 2, 3, 4
+    "rectangle": {
+        "1": (0.084, 0.0),
+        "2": (0.028, 0.0),
+        "3": (-0.028, 0.0),
+        "4": (-0.084, 0.0),
+    },
+}
+
+# 箱Lv5（3色マルチ箱）の色名エイリアスと日本語表記（--mock_vlm 等のフォールバック用）
+TARGET_BOX_ALIASES: dict[str, str] = {
+    "red": "red",
+    "赤": "red",
+    "赤い": "red",
+    "あか": "red",
+    "あかい": "red",
+    "アカ": "red",
+    "blue": "blue",
+    "青": "blue",
+    "青い": "blue",
+    "あお": "blue",
+    "あおい": "blue",
+    "アオ": "blue",
+    "yellow": "yellow",
+    "黄": "yellow",
+    "黄色": "yellow",
+    "黄色い": "yellow",
+    "きいろ": "yellow",
+    "きいろい": "yellow",
+    "キイロ": "yellow",
+}
+
+BOX_COLOR_LABELS_JA: dict[str, tuple[str, str]] = {
+    "red": ("赤い箱", "赤いボール"),
+    "blue": ("青い箱", "青いボール"),
+    "yellow": ("黄色い箱", "黄色いボール"),
+}
+
+
+def resolve_target_box_color(raw: str | None = None) -> str:
+    """環境変数 ``SO101_TARGET_BOX`` または指定文字列（単語・自然文）から対象箱の色キー（'red'/'blue'/'yellow'）を返す。"""
+    value = (raw if raw is not None else os.environ.get("SO101_TARGET_BOX", "blue")).strip().lower()
+    if value in ("", "auto"):
+        return "blue"
+    if value in TARGET_BOX_ALIASES:
+        return TARGET_BOX_ALIASES[value]
+    # 自然文（「赤い箱に入れて」「あお」「きいろにお願い」「put it in the blue box」等）からの色キーワード抽出
+    for keyword, color_key in (
+        ("yellow", "yellow"),
+        ("黄色", "yellow"),
+        ("きいろ", "yellow"),
+        ("キイロ", "yellow"),
+        ("黄", "yellow"),
+        ("red", "red"),
+        ("あか", "red"),
+        ("アカ", "red"),
+        ("赤", "red"),
+        ("blue", "blue"),
+        ("あお", "blue"),
+        ("アオ", "blue"),
+        ("青", "blue"),
+    ):
+        if keyword in value:
+            return color_key
+    raise ValueError(
+        f"Unknown SO101_TARGET_BOX={value!r}. Choose from ('red', 'blue', 'yellow', '赤', '青', '黄')."
+    )
+
+
+def _tensor_to_png_b64(rgb_tensor: torch.Tensor, save_path: str | None = None) -> tuple[str, int, int]:
+    from PIL import Image
+
+    img_np = rgb_tensor[0, ..., :3].detach().cpu().numpy()
+    if img_np.dtype != "uint8":
+        img_np = (img_np.clip(0.0, 1.0) * 255).astype("uint8")
+    pil_img = Image.fromarray(img_np)
+    w, h = pil_img.size
+    if save_path:
+        try:
+            pil_img.save(save_path)
+        except OSError:
+            pass
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), w, h
+
+
+def _post_ollama_chat(vlm_url: str, vlm_model: str, prompt: str, img_b64: str, timeout: int = 90) -> str:
+    payload = {
+        "model": vlm_model,
+        "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.0},
+    }
+    req = urllib.request.Request(
+        vlm_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        res_json = json.loads(resp.read().decode("utf-8"))
+    return res_json["message"]["content"]
+
+
+def ask_local_vlm_target_box(
+    rgb_tensor: torch.Tensor,
+    instruction: str,
+    vlm_url: str = "http://localhost:11434/api/chat",
+    vlm_model: str = "gemma4:12b",
+) -> tuple[str | None, str]:
+    """俯瞰カメラ画像とユーザーの自然文指示をローカルVLMへ送り、投入先の箱色（'red'/'blue'/'yellow'）または None を返す。
+
+    存在しない色や意味不明・曖昧な指示の場合は ``(None, reason)`` を返し、呼び出し側で再指示を促せるようにする。
+    """
+    img_b64, _, _ = _tensor_to_png_b64(rgb_tensor)
+    prompt = (
+        "画像はロボットの作業机を真上から撮影したものです。\n"
+        "机の上には、左に赤い箱（red）、中央に青い箱（blue）、右に黄色い箱（yellow）の3つの箱だけが置かれています。\n"
+        f"ユーザーからの指示: 「{instruction}」\n\n"
+        "ルール:\n"
+        "- ユーザーの指示（ひらがな・色名・位置表現「左/真ん中/右」・連想表現などを含む）が、"
+        "画像上の3つの箱（red / blue / yellow）のいずれか1つに明確に対応する場合は、その色を target_box に選んでください。\n"
+        "- 画像に存在しない色（緑・黒・白・紫・ピンクなど）、箱への投入指示になっていない無関係な文字列、"
+        "または3つのうちどれか1つに特定できない曖昧な指示の場合は、必ず target_box を \"none\" にしてください。\n"
+        "- reason には判断理由を簡潔な日本語で書いてください（\"none\" の場合は再指示を促す文にしてください）。\n"
+        "JSONのみで答えてください:\n"
+        '{"target_box": "red" | "blue" | "yellow" | "none", "reason": "日本語の理由"}'
+    )
+    content = _post_ollama_chat(vlm_url, vlm_model, prompt, img_b64, timeout=90)
+    print(f"[VLM箱選択応答] {content}")
+
+    target_box: str | None = None
+    reason = ""
+    json_match = re.search(r"\{.*\}", content, re.DOTALL)
+    if json_match:
+        try:
+            parsed = json.loads(json_match.group(0))
+            raw_box = str(parsed.get("target_box", "")).strip().lower()
+            reason = str(parsed.get("reason", "")).strip()
+            if raw_box in ("red", "blue", "yellow"):
+                target_box = raw_box
+            elif raw_box in ("none", "null", ""):
+                target_box = None
+        except json.JSONDecodeError:
+            pass
+
+    if target_box is None and not reason:
+        box_match = re.search(r'"target_box"\s*:\s*"(red|blue|yellow|none)"', content, re.IGNORECASE)
+        if box_match:
+            val = box_match.group(1).lower()
+            target_box = None if val == "none" else val
+        reason_match = re.search(r'"reason"\s*:\s*"([^"]*)"', content)
+        if reason_match:
+            reason = reason_match.group(1).strip()
+
+    if target_box is None and not reason:
+        reason = "指示に該当する箱を特定できませんでした。赤・青・黄のいずれか、または左・真ん中・右で再度指示してください。"
+    return target_box, reason
+
+
+def ask_local_vlm_ball_position(
+    rgb_tensor: torch.Tensor,
+    ball_z: float = 0.060,
+    box_local_xy: tuple[float, float] = (0.33, -0.10),
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    vlm_url: str = "http://localhost:11434/api/chat",
+    vlm_model: str = "qwen2.5vl:7b",
+    box_shape: str = "square",
+    box_size_x: float = BOX_SIZE,
+    box_size_y: float = BOX_SIZE,
+    exclude_boxes: list[tuple[str, float, float, float, float]] | None = None,
+) -> tuple[float, float]:
+    """俯瞰カメラの全体RGB画像をローカルVLMへ送り、箱の外にあるターゲットボールのローカルXY座標 [m] を推定する。"""
+    img_b64, w, h = _tensor_to_png_b64(rgb_tensor, save_path="/tmp/vlm_last_full_input.png")
+
+    is_multi_box = exclude_boxes is not None and len(exclude_boxes) > 1
+    if is_multi_box:
+        prompt = (
+            f"画像は机を真上から撮影したものです（解像度: 幅{w}px × 高さ{h}px）。\n"
+            "机の上には赤・青・黄色の3つの箱（各箱の中に同じ色のボールが3個ずつ入っています）と、"
+            "どの箱にも入っていない箱外の青いボールが1個あります。\n"
+            "どの箱の【外】にある単独のボール1個の位置を、画像上のピクセル座標（左上原点: xは0〜"
+            f"{w}, yは0〜{h}）のバウンディングボックス [x1, y1, x2, y2] で検出し、JSONのみで答えてください:\n"
+            '{"bbox_2d": [x1, y1, x2, y2]}'
+        )
+    else:
+        prompt = (
+            f"画像は机を真上から撮影したものです（解像度: 幅{w}px × 高さ{h}px）。\n"
+            "机の上には緑色の箱（中に青いボールが3個入っています）と、箱の外に単独で置かれた青いボールが1個あります。\n"
+            "緑色の箱の【外】にある青いボール1個の位置を、画像上のピクセル座標（左上原点: xは0〜"
+            f"{w}, yは0〜{h}）のバウンディングボックス [x1, y1, x2, y2] で検出し、JSONのみで答えてください:\n"
+            '{"bbox_2d": [x1, y1, x2, y2]}'
+        )
+    content = _post_ollama_chat(vlm_url, vlm_model, prompt, img_b64, timeout=90)
+    print(f"[VLMボール検出応答] {content}")
+
+    # bbox_2d / bbox の4数値 [x1, y1, x2, y2] を最優先で抽出
+    u: float | None = None
+    v: float | None = None
+    bbox_match = re.search(
+        r'"(?:bbox_2d|bbox)"\s*:\s*\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]',
+        content,
+    )
+    if bbox_match:
+        x1, y1, x2, y2 = (float(bbox_match.group(i)) for i in range(1, 5))
+        if max(x1, x2) > w or max(y1, y2) > h:
+            x1, x2 = x1 * w / 1000.0, x2 * w / 1000.0
+            y1, y2 = y1 * h / 1000.0, y2 * h / 1000.0
+        u = 0.5 * (x1 + x2)
+        v = 0.5 * (y1 + y2)
+    else:
+        raw_bbox = re.search(
+            r"\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]", content
+        )
+        if raw_bbox:
+            x1, y1, x2, y2 = (float(raw_bbox.group(i)) for i in range(1, 5))
+            if max(x1, x2) > w or max(y1, y2) > h:
+                x1, x2 = x1 * w / 1000.0, x2 * w / 1000.0
+                y1, y2 = y1 * h / 1000.0, y2 * h / 1000.0
+            u, v = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        else:
+            pt_match = re.search(r"\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]", content)
+            if pt_match:
+                u, v = float(pt_match.group(1)), float(pt_match.group(2))
+                if u > w or v > h:
+                    u, v = u * w / 1000.0, v * h / 1000.0
+
+    if u is None or v is None:
+        raise ValueError(f"VLMの応答からボール座標を抽出できませんでした: {content}")
+
+    # ピンホール逆投影（画像の右=-Y, 画像の上=+X）でボール中心高さ平面上のローカルXY座標 [m] を算出
+    depth = max(cam_pos[2] - ball_z, 0.1)
+    fov_w_m = depth * (horizontal_aperture / focal_length)
+    px_per_m = w / fov_w_m
+    ball_y = cam_pos[1] - (u - w * 0.5) / px_per_m
+    ball_x = cam_pos[0] - (v - h * 0.5) / px_per_m
+
+    # 箱の内側を誤検出していないか安全チェック（単箱・3色マルチ箱、正方形・長方形・丸型対応）
+    boxes_to_check = exclude_boxes or [(box_shape, box_local_xy[0], box_local_xy[1], box_size_x, box_size_y)]
+    for b_shape, b_x, b_y, b_sx, b_sy in boxes_to_check:
+        dx_box = ball_x - b_x
+        dy_box = ball_y - b_y
+        if b_shape == "circle":
+            inside_box = math.hypot(dx_box, dy_box) < (0.5 * min(b_sx, b_sy) + 0.005)
+        else:
+            inside_box = abs(dx_box) < (0.5 * b_sx + 0.005) and abs(dy_box) < (0.5 * b_sy + 0.005)
+        if inside_box:
+            raise ValueError(
+                f"VLMが箱内のボールを誤検出しました (推定: x={ball_x:.3f}, y={ball_y:.3f}, 箱中心: ({b_x:.3f}, {b_y:.3f}))"
+            )
+    return ball_x, ball_y
+
+
+def parse_empty_slot_response(content: str, box_shape: str = "square") -> str:
+    """VLMの応答テキストから空きスロットキー（長方形は '1'〜'4'、正方形・丸型は 'top_left' 等）を抽出する。"""
+    if box_shape == "rectangle":
+        match = re.search(r'"empty_slot"\s*:\s*"?([1-4])"?', content)
+        if match:
+            return match.group(1)
+        matches = re.findall(r"(?<![0-9])([1-4])(?![0-9])", content)
+        if matches:
+            return matches[-1]
+        raise ValueError(f"VLMの応答から長方形スロット番号(1〜4)を抽出できませんでした: {content}")
+
+    match = re.search(r'"empty_slot"\s*:\s*"(top_left|top_right|bottom_left|bottom_right)"', content)
+    if match:
+        return match.group(1)
+    matches = re.findall(r"\b(top_left|top_right|bottom_left|bottom_right)\b", content)
+    if matches:
+        return matches[-1]
+    short_map = {"TL": "top_left", "TR": "top_right", "BL": "bottom_left", "BR": "bottom_right"}
+    short_matches = re.findall(r"\b(TL|TR|BL|BR)\b", content)
+    if short_matches:
+        return short_map[short_matches[-1]]
+    raise ValueError(f"VLMの応答からスロット名を抽出できませんでした: {content}")
+
+
+def ask_local_vlm_empty_slot(
+    rgb_tensor: torch.Tensor,
+    box_local_xy: tuple[float, float] = (0.33, -0.10),
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    vlm_url: str = "http://localhost:11434/api/chat",
+    vlm_model: str = "qwen2.5vl:7b",
+    box_shape: str = "square",
+    box_size_x: float = BOX_SIZE,
+    box_size_y: float = BOX_SIZE,
+    box_height: float = BOX_HEIGHT,
+    box_color_key: str | None = None,
+) -> str:
+    """俯瞰カメラのRGB画像から箱を切り抜いてローカルVLMへ送り、空いているスロットキーを判定させる。"""
+    pil_img = crop_and_annotate_box_image(
+        rgb_tensor,
+        box_local_xy=box_local_xy,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+        box_shape=box_shape,
+        box_size_x=box_size_x,
+        box_size_y=box_size_y,
+        box_height=box_height,
+    )
+    try:
+        pil_img.save("/tmp/vlm_last_input.png")
+    except OSError:
+        pass
+
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+
+    box_label, ball_label = BOX_COLOR_LABELS_JA.get(box_color_key or "", ("緑色の箱", "青いボール"))
+    if box_shape == "rectangle":
+        prompt = (
+            f"画像は縦長の{box_label}を真上から拡大し、黄色い横線で上から順に 1, 2, 3, 4 の4つの区画に区切ったものです。\n"
+            f"現在3つの区画に{ball_label}が入っており、1つの区画だけボールが無く空いています。\n"
+            "ボールが入っていない空いている区画の番号を1つだけ選び、JSONのみで答えてください:\n"
+            '{"empty_slot": "1" | "2" | "3" | "4"}'
+        )
+    else:
+        shape_desc = f"丸い{box_label}" if box_shape == "circle" else box_label
+        prompt = (
+            f"画像は{shape_desc}を真上から拡大し、黄色い十字線で4つの区画に区切ったものです。\n"
+            "左上=TL(top_left)、右上=TR(top_right)、左下=BL(bottom_left)、右下=BR(bottom_right)です。\n"
+            f"現在3つの区画に{ball_label}が入っており、1つの区画だけボールが無く空いています。\n"
+            "ボールが入っていない空いている区画を1つだけ選び、JSONのみで答えてください:\n"
+            '{"empty_slot": "top_left" | "top_right" | "bottom_left" | "bottom_right"}'
+        )
+    content = _post_ollama_chat(vlm_url, vlm_model, prompt, img_b64, timeout=90)
+    print(f"[VLM応答] {content}")
+    return parse_empty_slot_response(content, box_shape=box_shape)
