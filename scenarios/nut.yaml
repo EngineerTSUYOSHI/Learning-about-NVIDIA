@@ -1,0 +1,25 @@
+name: nut
+description: 六角ナット（大型M20相当・外径3.5cm基準、独自CADのUSDへ差し替え可能）を把持してトレイ箱へ投入する工業部品テストシナリオ
+episode_length_s: 30.0
+interactive: false
+
+boxes:
+  - id: box
+    color: gray
+    shape: square
+    size_x: 0.12
+    size_y: 0.12
+    height: 0.045
+    wall_thickness: 0.006
+    pos: [0.33, -0.10, 0.035]
+    initial_balls: 0
+
+objects:
+  - id: nut_1
+    shape: nut
+    # 独自のCAD変換USDを使う場合は以下のように usd_path を指定して差し替え可能:
+    # usd_path: local/assets/nut_m10.usd
+    diameter: 0.035
+    rest_z_offset: 0.006
+    pos_center: [0.27, 0.05]
+    pos_noise: [0.02, 0.03]

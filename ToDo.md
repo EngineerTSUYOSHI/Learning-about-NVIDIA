@@ -67,16 +67,14 @@ Python ロジックには触れず、人間・エージェント双方が迷わ�
 
 箱の数・形状・色・高さ、および物体の数・色・形状・サイズをコードや環境変数の直書きではなく、**YAML / JSON シナリオファイル**で宣言的に切り替えられるようにする。
 
-- [ ] **4-1. シナリオスキーマとローダーの実装**
-  - `scenarios/` ディレクトリを作成し、箱リスト（`id`, `shape`, `size_x/y`, `height`, `color`, `pos`, `initial_balls`）と対象物体リスト（`shape`, `color`, `diameter`, `pos/noise`）を定義できる設定クラスを実装する。
-  - サンプルシナリオを作成:
-    - `scenarios/single_box_square.yaml`（単箱・正方形）
-    - `scenarios/single_box_rect.yaml`（単箱・長方形）
-    - `scenarios/single_box_circle.yaml`（単箱・丸型）
-    - `scenarios/three_color_boxes.yaml`（赤・青・黄 3 箱）
-    - `scenarios/multi_color_balls.yaml`（複数色の箱外ボール：ボール Lv4 向け）
-- [ ] **4-2. 汎用ワークテーブル環境（`SO101WorktableEnvCfg`）への統合**
-  - `--scenario scenarios/three_color_boxes.yaml` のように 1 つの実行口から任意のシーン構成を起動できるようにする。
+- [x] **4-1. シナリオスキーマとローダーの実装**
+  - `scenarios/` ディレクトリを作成し、箱リスト（`id`, `shape`, `size_x/y`, `height`, `color`, `pos`, `initial_balls`）と対象物体リスト（`shape`, `usd_path`, `color`, `diameter`, `scale`, `pos/noise`）を定義できる設定クラスを実装する。
+  - サンプルシナリオを作成（計 12 本）:
+    - 基本・箱形状: `single_box_square.yaml` / `single_box_rect.yaml` / `single_box_circle.yaml` / `three_color_boxes.yaml` / `multi_color_balls.yaml`
+    - 異形状（Lv5）: `shapes_cube.yaml` / `shapes_cylinder.yaml` / `shapes_cone.yaml` / `shapes_triangular_pyramid.yaml` / `mixed_shapes.yaml`
+    - 工業部品（独自 USD 差し替え対応）: `nut.yaml`（六角ナット）/ `screw.yaml`（六角ボルト・ねじ）
+- [x] **4-2. 汎用ワークテーブル環境（`SO101WorktableEnvCfg`）への統合**
+  - `--scenario scenarios/three_color_boxes.yaml`（短縮名 `nut` / `screw` 等も可）や `--box_height 0.10` で 1 つの実行口から任意のシーン構成を起動できるようにする。
   - 既存の Task ID（`IsaacTutorial-Place-Ball-VLM-SO101` / `IsaacTutorial-Place-Ball-MultiBox-SO101`）も互換エイリアスとして残す。
 
 **完了条件 (DoD)**: コード編集なしでシナリオファイルを差し替えるだけで、単箱（3 形状・任意高さ）・3 箱・複数色ボールのシーンを起動できること。

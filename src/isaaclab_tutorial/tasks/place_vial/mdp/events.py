@@ -289,6 +289,7 @@ class reset_ball_step1(ManagerTermBase):
         pregrasp_prob: float = 0.0,
         pregrasp_xy_noise: float = 0.07,
         pregrasp_z_noise: float = 0.025,
+        rest_z_offset: float | None = None,
     ) -> None:
         from .task import (
             ball_lift_min_height,
@@ -306,7 +307,7 @@ class reset_ball_step1(ManagerTermBase):
         support_h = getattr(env, "_so101_support_height", 0.0)
         h = support_h[ids] if isinstance(support_h, torch.Tensor) else support_h
         radii = ball_radius(env)[ids]
-        rest_h = ball_rest_height(env)[ids]
+        rest_h = (0.035 + h + float(rest_z_offset)) if rest_z_offset is not None else ball_rest_height(env)[ids]
         min_lift_h = ball_lift_min_height(env)[ids]
 
         # 0. 箱（box）を先にランダム配置しておく（把持スタート時の箱干渉チェックに使うため）
@@ -347,6 +348,11 @@ class reset_ball_step1(ManagerTermBase):
                 if not hasattr(env, "_so101_empty_slot_offset"):
                     env._so101_empty_slot_offset = torch.zeros((env.num_envs, 2), device=env.device)
                 env._so101_empty_slot_offset[ids] = slots[perms[:, 3]]
+            else:
+                # 空の箱（ナット・ねじトレイ等）の場合は箱中央 (0, 0) を既定投入位置とする
+                if not hasattr(env, "_so101_empty_slot_offset"):
+                    env._so101_empty_slot_offset = torch.zeros((env.num_envs, 2), device=env.device)
+                env._so101_empty_slot_offset[ids] = 0.0
 
         # 0-b. 箱Lv5用（3色マルチ箱）: box_red / box_blue / box_yellow が存在する場合、固定位置に配置し各箱へ同色ボール3個を配置
         multi_box_keys = ("red", "blue", "yellow")
@@ -500,3 +506,34 @@ class reset_ball_step1(ManagerTermBase):
             if not hasattr(env, attr):
                 setattr(env, attr, torch.zeros(shape, device=env.device, dtype=dtype))
             getattr(env, attr)[ids] = val
+
+
+def reset_extra_worktable_objects(
+    env: ManagerBasedRLEnv,
+    env_ids: torch.Tensor | None,
+    object_specs: tuple[tuple[str, tuple[float, float], tuple[float, float], float], ...] = (),
+) -> None:
+    """シナリオで追加配置された 2 個目以降の机上オブジェクト（``extra_obj_*``）をリセットする。"""
+    if not object_specs:
+        return
+    ids = _ids(env, env_ids)
+    n = len(ids)
+    if n == 0:
+        return
+    origins = env.scene.env_origins[ids]
+    support_h = getattr(env, "_so101_support_height", 0.0)
+    h = support_h[ids] if isinstance(support_h, torch.Tensor) else support_h
+    zero_vel = torch.zeros((n, 6), device=env.device)
+
+    for entity_name, center_xy, noise_xy, z_offset in object_specs:
+        if entity_name not in env.scene.keys():  # noqa: SIM118
+            continue
+        pose = torch.zeros((n, 7), device=env.device)
+        pose[:, 0] = center_xy[0] + torch.empty(n, device=env.device).uniform_(-noise_xy[0], noise_xy[0])
+        pose[:, 1] = center_xy[1] + torch.empty(n, device=env.device).uniform_(-noise_xy[1], noise_xy[1])
+        pose[:, 2] = 0.035 + h + z_offset
+        pose[:, 6] = 1.0
+        pose[:, :3] += origins
+        entity = env.scene[entity_name]
+        entity.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids)
+        entity.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)

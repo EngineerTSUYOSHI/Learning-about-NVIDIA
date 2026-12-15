@@ -177,35 +177,40 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                     f"(pos=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f})): {err}"
                 )
 
-            # ② 指示箱の空きスロット判定（正方形・丸型: TL/TR/BL/BR、長方形: 1〜4）
-            try:
-                slot_key = ask_local_vlm_empty_slot(
-                    rgb,
-                    box_local_xy=box_xy,
-                    cam_pos=cam_pos,
-                    focal_length=focal_length,
-                    horizontal_aperture=horizontal_aperture,
-                    vlm_url=vlm_url,
-                    vlm_model=vlm_model,
-                    box_shape=box_shape,
-                    box_size_x=box_size_x,
-                    box_size_y=box_size_y,
-                    box_height=box_height,
-                    box_color_key=box_color_key,
-                )
-                slot_table = SLOT_OFFSETS_BY_SHAPE.get(box_shape, SLOT_OFFSETS)
-                dx, dy = slot_table[slot_key]
-                env._so101_vlm_slot_offset[:, 0] = dx
-                env._so101_vlm_slot_offset[:, 1] = dy
-                print(
-                    f"[VLM判定] 対象箱={target_tag} 判定スロット({box_shape}): {slot_key} -> offset=({dx:+.3f}, {dy:+.3f}) "
-                    f"(正解: ({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f}))"
-                )
-            except Exception as err:
-                print(
-                    f"[VLM判定] 対象箱={target_tag} ローカルVLM未接続のため環境の空きスロット座標を使用します "
-                    f"(offset=({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f})): {err}"
-                )
+            # ② 指示箱の空きスロット判定（箱内既存ボールがある場合はVLM判定、空トレイなら中央(0,0)へ投入）
+            has_initial_balls = f"{box_name}_ball_0" in env.scene.keys()  # noqa: SIM118
+            if not has_initial_balls:
+                env._so101_vlm_slot_offset[:] = 0.0
+                print(f"[VLM判定] 対象箱={target_tag} は空トレイのため中央 (+0.000, +0.000) を投入先とします")
+            else:
+                try:
+                    slot_key = ask_local_vlm_empty_slot(
+                        rgb,
+                        box_local_xy=box_xy,
+                        cam_pos=cam_pos,
+                        focal_length=focal_length,
+                        horizontal_aperture=horizontal_aperture,
+                        vlm_url=vlm_url,
+                        vlm_model=vlm_model,
+                        box_shape=box_shape,
+                        box_size_x=box_size_x,
+                        box_size_y=box_size_y,
+                        box_height=box_height,
+                        box_color_key=box_color_key,
+                    )
+                    slot_table = SLOT_OFFSETS_BY_SHAPE.get(box_shape, SLOT_OFFSETS)
+                    dx, dy = slot_table[slot_key]
+                    env._so101_vlm_slot_offset[:, 0] = dx
+                    env._so101_vlm_slot_offset[:, 1] = dy
+                    print(
+                        f"[VLM判定] 対象箱={target_tag} 判定スロット({box_shape}): {slot_key} -> offset=({dx:+.3f}, {dy:+.3f}) "
+                        f"(正解: ({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f}))"
+                    )
+                except Exception as err:
+                    print(
+                        f"[VLM判定] 対象箱={target_tag} ローカルVLM未接続のため環境の空きスロット座標を使用します "
+                        f"(offset=({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f})): {err}"
+                    )
         else:
             print(
                 f"[VLM判定] 対象箱={target_tag} ボール位置・空きスロット座標を記憶(モック): "

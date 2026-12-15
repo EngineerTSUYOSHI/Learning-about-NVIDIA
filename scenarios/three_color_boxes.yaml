@@ -1,0 +1,46 @@
+name: three_color_boxes
+description: 赤・青・黄の3箱（左前・正面・右前）から、VLMへの自然文指示で指定された箱の空きスロットへボールを投入するシナリオ（箱Lv4/Lv5）
+episode_length_s: 30.0
+interactive: true
+
+boxes:
+  - id: box_red
+    color: red
+    shape: square
+    size_x: 0.12
+    size_y: 0.12
+    height: 0.05
+    wall_thickness: 0.006
+    pos: [0.40, 0.18, 0.035]
+    initial_balls: 3
+    initial_ball_color: red
+
+  - id: box_blue
+    color: blue
+    shape: square
+    size_x: 0.12
+    size_y: 0.12
+    height: 0.05
+    wall_thickness: 0.006
+    pos: [0.40, 0.00, 0.035]
+    initial_balls: 3
+    initial_ball_color: blue
+
+  - id: box_yellow
+    color: yellow
+    shape: square
+    size_x: 0.12
+    size_y: 0.12
+    height: 0.05
+    wall_thickness: 0.006
+    pos: [0.40, -0.18, 0.035]
+    initial_balls: 3
+    initial_ball_color: yellow
+
+objects:
+  - id: ball_1
+    shape: ball
+    color: blue
+    diameter: 0.05
+    pos_center: [0.23, 0.00]
+    pos_noise: [0.015, 0.025]

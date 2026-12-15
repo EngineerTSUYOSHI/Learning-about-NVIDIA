@@ -1,0 +1,24 @@
+name: single_box_square
+description: 単箱（正方形 12x12cm・高さ5cm）の空きスロットへボールを投入する基本シナリオ（ボールLv1〜3・箱Lv1）
+episode_length_s: 30.0
+interactive: false
+
+boxes:
+  - id: box
+    color: green
+    shape: square
+    size_x: 0.12
+    size_y: 0.12
+    height: 0.05
+    wall_thickness: 0.006
+    pos: [0.33, -0.10, 0.035]
+    initial_balls: 3
+    initial_ball_color: blue
+
+objects:
+  - id: ball_1
+    shape: ball
+    color: blue
+    diameter: 0.05
+    pos_center: [0.28, 0.06]
+    pos_noise: [0.03, 0.04]

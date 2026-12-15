@@ -27,9 +27,19 @@ from isaaclab.cli import load_external_tasks
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="VLM連携によるボール箱投入（ステップC・方法A）検証スクリプト")
-    parser.add_argument("--checkpoint", type=str, required=True, help="学習済み強化学習モデル（.pt）のパス")
-    parser.add_argument("--task", type=str, default="IsaacTutorial-Place-Ball-VLM-SO101", help="タスク名")
+    parser = argparse.ArgumentParser(description="VLM連携によるピック＆プレース検証スクリプト（タスク指定／YAMLシナリオ対応）")
+    parser.add_argument("--checkpoint", type=str, default=None, help="学習済み強化学習モデル（.pt）のパス")
+    parser.add_argument("--task", type=str, default="IsaacTutorial-Place-Ball-VLM-SO101", help="タスク名（--scenario 未指定時に使用）")
+    parser.add_argument(
+        "--scenario",
+        type=str,
+        default=None,
+        help="YAMLシナリオファイルまたは短縮名（例: scenarios/three_color_boxes.yaml / nut / screw / shapes_cube）",
+    )
+    parser.add_argument("--box_height", type=float, default=None, help="シナリオ内の箱の高さを一時上書き [m]（例: 0.10）")
+    parser.add_argument("--object_shape", type=str, default=None, help="シナリオ内の主対象形状を一時上書き（ball/cube/cylinder/cone/triangular_pyramid/nut/screw）")
+    parser.add_argument("--object_diameter", type=float, default=None, help="シナリオ内の主対象サイズ（直径）を一時上書き [m]")
+    parser.add_argument("--list_scenarios", action="store_true", help="利用可能なシナリオ一覧を表示して終了する")
     parser.add_argument("--vlm_url", type=str, default="http://localhost:11434/api/chat", help="ローカルVLM（Ollama）のAPI URL")
     parser.add_argument("--vlm_model", type=str, default="gemma4:12b", help="使用するローカルVLMモデル名")
     parser.add_argument(
@@ -111,13 +121,47 @@ def _prompt_while_rendering(raw_env, prompt: str) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.list_scenarios:
+        from isaaclab_tutorial.scenarios import list_scenarios, load_scenario
+
+        paths = list_scenarios()
+        if not paths:
+            print("シナリオが見つかりませんでした。")
+            return 0
+        print("利用可能なシナリオ一覧:")
+        for p in paths:
+            sc = load_scenario(p)
+            print(f"  - {sc.name:<28s} ({p.relative_to(p.parents[1])}): {sc.description}")
+        return 0
+
+    if not args.checkpoint:
+        print("エラー: --checkpoint を指定してください（例: --checkpoint models/model_latest.pt）", file=sys.stderr)
+        return 2
+
     os.environ["SO101_VLM_MODE"] = "mock" if args.mock_vlm else "auto"
     os.environ["SO101_VLM_URL"] = args.vlm_url
     os.environ["SO101_VLM_MODEL"] = args.vlm_model
 
-    is_multi_box_task = "MultiBox" in args.task
+    scenario = None
+    if args.scenario:
+        from isaaclab_tutorial.scenarios import apply_cli_overrides, load_scenario
+
+        scenario = load_scenario(args.scenario)
+        scenario = apply_cli_overrides(
+            scenario,
+            box_height=args.box_height,
+            object_shape=args.object_shape,
+            object_diameter=args.object_diameter,
+        )
+        print(f"[Scenario] {scenario.name}: {scenario.description}")
+        is_multi_box_task = scenario.is_multi_box
+        default_interactive = scenario.default_interactive
+    else:
+        is_multi_box_task = "MultiBox" in args.task
+        default_interactive = is_multi_box_task
+
     interactive_box = args.interactive or (args.target_box == "prompt") or (
-        is_multi_box_task and args.target_box is None and "SO101_TARGET_BOX" not in os.environ and sys.stdin.isatty()
+        default_interactive and args.target_box is None and "SO101_TARGET_BOX" not in os.environ and sys.stdin.isatty()
     )
     if args.target_box and args.target_box != "prompt":
         os.environ["SO101_TARGET_BOX"] = args.target_box
@@ -129,8 +173,14 @@ def main(argv: list[str] | None = None) -> int:
     import isaaclab_tutorial.tasks  # noqa: F401
 
     presets = [p.strip() for p in args.presets.split(",") if p.strip()]
-    env_cfg = resolve_presets(load_cfg_from_registry(args.task, "env_cfg_entry_point"), presets)
-    agent_cfg = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
+    if scenario is not None:
+        from isaaclab_tutorial.tasks.place_vial.config.so101.worktable_env_cfg import build_worktable_env_cfg
+
+        env_cfg = resolve_presets(build_worktable_env_cfg(scenario), presets)
+        agent_cfg = load_cfg_from_registry("IsaacTutorial-Worktable-SO101", "rsl_rl_cfg_entry_point")
+    else:
+        env_cfg = resolve_presets(load_cfg_from_registry(args.task, "env_cfg_entry_point"), presets)
+        agent_cfg = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
     if hasattr(env_cfg, "play_mode"):
         env_cfg.play_mode()
     from isaaclab_rl.entrypoints.common import apply_video_recording, pre_launch_video_config

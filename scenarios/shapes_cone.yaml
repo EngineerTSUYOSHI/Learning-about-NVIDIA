@@ -1,0 +1,24 @@
+name: shapes_cone
+description: 異形状（円錐・底面直径5cm・高さ5cm）を把持して箱の空きスロットへ投入するシナリオ（ボールLv5・高難度）
+episode_length_s: 30.0
+interactive: false
+
+boxes:
+  - id: box
+    color: green
+    shape: square
+    size_x: 0.12
+    size_y: 0.12
+    height: 0.05
+    wall_thickness: 0.006
+    pos: [0.33, -0.10, 0.035]
+    initial_balls: 3
+    initial_ball_color: blue
+
+objects:
+  - id: cone_1
+    shape: cone
+    color: yellow
+    diameter: 0.05
+    pos_center: [0.28, 0.06]
+    pos_noise: [0.025, 0.035]

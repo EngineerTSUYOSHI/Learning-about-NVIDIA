@@ -1,0 +1,38 @@
+name: multi_color_balls
+description: "箱外に赤・青・黄の3色ボールを同時配置したシナリオ（ボールLv4: 色指定ピック＆プレース向け）"
+episode_length_s: 30.0
+interactive: false
+
+boxes:
+  - id: box
+    color: green
+    shape: square
+    size_x: 0.12
+    size_y: 0.12
+    height: 0.05
+    wall_thickness: 0.006
+    pos: [0.35, -0.13, 0.035]
+    initial_balls: 3
+    initial_ball_color: white
+
+objects:
+  - id: ball_red
+    shape: ball
+    color: red
+    diameter: 0.05
+    pos_center: [0.24, 0.08]
+    pos_noise: [0.015, 0.015]
+
+  - id: ball_blue
+    shape: ball
+    color: blue
+    diameter: 0.05
+    pos_center: [0.24, 0.00]
+    pos_noise: [0.015, 0.015]
+
+  - id: ball_yellow
+    shape: ball
+    color: yellow
+    diameter: 0.05
+    pos_center: [0.31, 0.05]
+    pos_noise: [0.015, 0.015]

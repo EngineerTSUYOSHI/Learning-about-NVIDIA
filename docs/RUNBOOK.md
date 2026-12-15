@@ -14,7 +14,7 @@
 # 全 CPU 単体テスト
 make test
 # 直接実行する場合
-uv run python -m pytest tests/test_vlm_hybrid.py tests/test_bimanual_teleop.py -v
+uv run python -m pytest tests/test_scenarios.py tests/test_vlm_hybrid.py tests/test_bimanual_teleop.py -v
 ```
 
 ---
@@ -55,7 +55,25 @@ uv run python scripts/vlm_pick_and_place.py \
 ```
 保存先: `outputs/vlm_videos/videos/play/clip_0000.mp4`
 
-### 2-3. 単箱・3 形状切替（`square` / `rectangle` / `circle`）
+### 2-3. YAML シナリオ指定実行（全 12 シナリオ: 3 形状箱・異形状・ナット・ねじ等）
+```bash
+# 利用可能なシナリオ一覧を表示
+make scenarios
+
+# 短縮名またはファイルパスで実行
+make vlm-scenario SCENARIO=three_color_boxes
+make vlm-scenario SCENARIO=shapes_cube
+make vlm-scenario SCENARIO=nut
+make vlm-scenario SCENARIO=screw
+
+# 箱の高さだけ一時的に 10cm にして試す例（YAML を編集せずに上書き可能）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario single_box_square --box_height 0.10 \
+  --checkpoint models/model_latest.pt --vlm_model gemma4:12b \
+  --episodes 3 --visualizer newton presets=newton_mjwarp,newton_renderer
+```
+
+### 2-4. 単箱・3 形状切替（旧 Task 互換: `square` / `rectangle` / `circle`）
 ```bash
 SO101_BOX_SHAPE=rectangle uv run python scripts/vlm_pick_and_place.py \
   --task IsaacTutorial-Place-Ball-VLM-SO101 \

@@ -163,12 +163,17 @@ def _spawn_usd_with_contact_material(
     color = getattr(cfg, "color", None)
     if color is not None:
         stage = prim.GetStage()
-        shader_prim = stage.GetPrimAtPath(f"{prim_path}/Looks/BallMaterial/Shader")
-        if shader_prim and shader_prim.IsValid():
-            shader = UsdShade.Shader(shader_prim)
-            diffuse = shader.GetInput("diffuseColor")
-            if diffuse:
-                diffuse.Set(Gf.Vec3f(*color))
+        looks_prim = stage.GetPrimAtPath(f"{prim_path}/Looks")
+        if looks_prim and looks_prim.IsValid():
+            for mat_prim in looks_prim.GetChildren():
+                if mat_prim.GetName() == "BoreMaterial":
+                    continue
+                shader_prim = stage.GetPrimAtPath(f"{mat_prim.GetPath()}/Shader")
+                if shader_prim and shader_prim.IsValid():
+                    shader = UsdShade.Shader(shader_prim)
+                    diffuse = shader.GetInput("diffuseColor")
+                    if diffuse:
+                        diffuse.Set(Gf.Vec3f(*color))
     _bind_workshop_contact_material(prim, prim_path)
     return prim
 

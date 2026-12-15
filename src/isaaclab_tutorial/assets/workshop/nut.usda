@@ -1,0 +1,93 @@
+#usda 1.0
+(
+    defaultPrim = "Nut"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Nut" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+)
+{
+    float physics:mass = 0.04
+
+    # 六角ナット本体（外径5cm・厚さ1.6cm 基準、シナリオ側の diameter/scale で実寸調整）
+    def Mesh "Geometry" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "MaterialBindingAPI"]
+    )
+    {
+        float3[] extent = [(-0.025000, -0.021651, -0.008000), (0.025000, 0.021651, 0.008000)]
+        int[] faceVertexCounts = [6, 6, 4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [
+            5, 4, 3, 2, 1, 0,
+            6, 7, 8, 9, 10, 11,
+            0, 1, 7, 6,
+            1, 2, 8, 7,
+            2, 3, 9, 8,
+            3, 4, 10, 9,
+            4, 5, 11, 10,
+            5, 0, 6, 11
+        ]
+        rel material:binding = </Nut/Looks/SteelMaterial>
+        uniform token physics:approximation = "convexHull"
+        point3f[] points = [
+            (0.025000, 0.000000, -0.008000),
+            (0.012500, 0.021651, -0.008000),
+            (-0.012500, 0.021651, -0.008000),
+            (-0.025000, 0.000000, -0.008000),
+            (-0.012500, -0.021651, -0.008000),
+            (0.012500, -0.021651, -0.008000),
+            (0.025000, 0.000000, 0.008000),
+            (0.012500, 0.021651, 0.008000),
+            (-0.012500, 0.021651, 0.008000),
+            (-0.025000, 0.000000, 0.008000),
+            (-0.012500, -0.021651, 0.008000),
+            (0.012500, -0.021651, 0.008000)
+        ]
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    # 中央ねじ穴の見た目表現（衝突判定なし・俯瞰カメラ/VLMからの視認性向上用）
+    def Cylinder "BoreVisual" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </Nut/Looks/BoreMaterial>
+        uniform token axis = "Z"
+        double height = 0.0164
+        double radius = 0.011
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Scope "Looks"
+    {
+        def Material "SteelMaterial"
+        {
+            token outputs:surface.connect = </Nut/Looks/SteelMaterial/Shader.outputs:surface>
+
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.72, 0.74, 0.78)
+                float inputs:metallic = 0.75
+                float inputs:roughness = 0.28
+            }
+        }
+
+        def Material "BoreMaterial"
+        {
+            token outputs:surface.connect = </Nut/Looks/BoreMaterial/Shader.outputs:surface>
+
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.12, 0.12, 0.14)
+                float inputs:metallic = 0.2
+                float inputs:roughness = 0.8
+            }
+        }
+    }
+}
