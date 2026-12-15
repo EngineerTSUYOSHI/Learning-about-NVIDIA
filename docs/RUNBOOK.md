@@ -1,0 +1,176 @@
+# RUNBOOK — 標準実行コマンド集
+
+本リポジトリ（`develop` ブランチ）でよく使う **VLM 3 層ハイブリッド実行・RL 学習・厳密評価・動画録画・テスト・双腕テレオペ** の標準コマンドをまとめた手順書です。
+短縮コマンドはルートの [`Makefile`](../Makefile) でも実行できます（例: `make vlm`, `make test`）。
+
+> **DCV（GUI）表示について**:
+> SSH ターミナルから Newton ビューアを開く場合は、事前に `DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority` を環境変数にセットしてください（`~/.bashrc` へ設定済みの場合は省略可）。
+
+---
+
+## 1. テスト（CPU で数秒）
+
+```bash
+# 全 CPU 単体テスト
+make test
+# 直接実行する場合
+uv run python -m pytest tests/test_vlm_hybrid.py tests/test_bimanual_teleop.py -v
+```
+
+---
+
+## 2. VLM 3 層ハイブリッド実行（最新モデル `models/model_latest.pt`）
+
+### 2-1. 3 箱マルチボックス（対話指示・`gemma4:12b`・GUI 付き）
+```bash
+make vlm
+```
+直接実行する場合:
+```bash
+uv run python scripts/vlm_pick_and_place.py \
+  --task IsaacTutorial-Place-Ball-MultiBox-SO101 \
+  --checkpoint models/model_latest.pt \
+  --vlm_model gemma4:12b \
+  --interactive \
+  --episodes 5 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+```
+
+### 2-2. 動画録画付き VLM 実行（`--video --video_length`）
+```bash
+make vlm-video
+```
+直接実行する場合:
+```bash
+uv run python scripts/vlm_pick_and_place.py \
+  --task IsaacTutorial-Place-Ball-MultiBox-SO101 \
+  --checkpoint models/model_latest.pt \
+  --vlm_model gemma4:12b \
+  --interactive \
+  --episodes 3 \
+  --video --video_length 900 --video_folder outputs/vlm_videos \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+```
+保存先: `outputs/vlm_videos/videos/play/clip_0000.mp4`
+
+### 2-3. 単箱・3 形状切替（`square` / `rectangle` / `circle`）
+```bash
+SO101_BOX_SHAPE=rectangle uv run python scripts/vlm_pick_and_place.py \
+  --task IsaacTutorial-Place-Ball-VLM-SO101 \
+  --checkpoint models/model_latest.pt \
+  --vlm_model gemma4:12b \
+  --episodes 3 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+```
+
+### 2-4. VLM なしモック実行（動作確認・デバッグ用）
+```bash
+uv run python scripts/vlm_pick_and_place.py \
+  --task IsaacTutorial-Place-Ball-MultiBox-SO101 \
+  --checkpoint models/model_latest.pt \
+  --mock_vlm --target_box blue --episodes 2 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+```
+
+---
+
+## 3. 単腕 RL 把持モデルの評価・再生・学習（状態タスク・`presets=newton_mjwarp` のみ）
+
+> **注意**: `IsaacTutorial-Place-Ball-SO101` はカメラ無しの状態タスクのため、`presets=newton_mjwarp` のみを指定します（`newton_renderer` を付けると `Unknown preset` エラーになります）。
+
+### 3-1. 最新モデルの GUI 再生（形状切替: `ball` / `cube` / `cylinder`）
+```bash
+make play-latest SHAPE=ball
+```
+直接実行する場合:
+```bash
+SO101_OBJECT_SHAPE=cube \
+SO101_BALL_DIAMETER_RANGE=0.020,0.070 \
+SO101_BALL_POS_CENTER=0.30,0.00 \
+SO101_BALL_POS_NOISE=0.08,0.18 \
+SO101_GRASP_PROB=0.0 \
+SO101_PREGRASP_PROB=0.85 \
+uv run isaaclab play \
+  --rl_library rsl_rl \
+  --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs 4 \
+  --checkpoint models/model_latest.pt \
+  --visualizer newton \
+  presets=newton_mjwarp
+```
+
+### 3-2. 厳密評価（512〜1024 エピソード・ヘッドレス）
+```bash
+make eval-latest SHAPE=ball
+```
+直接実行する場合:
+```bash
+SO101_OBJECT_SHAPE=ball \
+SO101_BALL_DIAMETER_RANGE=0.020,0.070 \
+SO101_BALL_DIAMETER_STEP=0.005 \
+SO101_BALL_POS_CENTER=0.30,0.00 \
+SO101_BALL_POS_NOISE=0.08,0.18 \
+SO101_GRASP_PROB=0.0 \
+SO101_PREGRASP_PROB=1.0 \
+SO101_PREGRASP_XY_NOISE=0.07 \
+SO101_EVALUATION_EPISODES=512 \
+uv run isaaclab play \
+  --rl_library rsl_rl \
+  --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs 512 \
+  --checkpoint models/model_latest.pt \
+  --visualizer none \
+  --external_callback isaaclab_tutorial.utils.evaluation.install_episode_counter \
+  presets=newton_mjwarp
+```
+
+### 3-3. 追加学習（チェックポイント引き継ぎ・2048 環境）
+```bash
+SO101_OBJECT_SHAPE=ball \
+SO101_BALL_DIAMETER_RANGE=0.020,0.070 \
+SO101_BALL_DIAMETER_STEP=0.005 \
+SO101_BALL_POS_CENTER=0.30,0.00 \
+SO101_BALL_POS_NOISE=0.08,0.18 \
+SO101_GRASP_PROB=0.0 \
+SO101_PREGRASP_PROB=0.85 \
+SO101_PREGRASP_XY_NOISE=0.07 \
+uv run isaaclab train \
+  --rl_library rsl_rl \
+  --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs 2048 \
+  --max_iterations 200 \
+  --checkpoint models/model_latest.pt \
+  --no-resume_optimizer_state \
+  --run_name finetune_run \
+  --visualizer none \
+  presets=newton_mjwarp
+```
+
+---
+
+## 4. 環境変数リファレンス（単腕 RL / VLM）
+
+| 環境変数 | 既定値 | 説明 |
+|---|---|---|
+| `SO101_OBJECT_SHAPE` | `ball` | 把持対象の形状（`ball` / `cube` / `cylinder` / `cone` / `triangular_pyramid`） |
+| `SO101_BALL_DIAMETER_RANGE` | `0.05,0.05` | 物体サイズ範囲 [m]（例: `0.020,0.070`） |
+| `SO101_BALL_DIAMETER_STEP` | `0.005` | サイズ刻み幅 [m] |
+| `SO101_BALL_POS_CENTER` | `0.33,0.08` | 出現範囲中心 XY [m]（広範囲: `0.30,0.00`） |
+| `SO101_BALL_POS_NOISE` | `0.03,0.04` | 出現範囲半径 XY [m]（広範囲: `0.08,0.18`） |
+| `SO101_GRASP_PROB` | `0.0` | 把持状態スタート確率（机スタート 100% は `0.0`） |
+| `SO101_PREGRASP_PROB` | `0.0` | プレグラスプ開始確率（Phase 0 模擬学習時は `0.85`） |
+| `SO101_PREGRASP_XY_NOISE` | `0.07` | プレグラスプ開始時の XY 誤差範囲 [m]（VLM 誤差模擬） |
+| `SO101_BOX_SHAPE` | `square` | 単箱タスクの箱形状（`square` / `rectangle` / `circle`） |
+| `SO101_TARGET_BOX` | `blue` | MultiBox 時の投入先箱（`red` / `blue` / `yellow` 等） |
+| `SO101_VLM_MODEL` | `gemma4:12b` | Ollama の VLM モデル名 |
+| `SO101_VLM_MODE` | `auto` | `mock` 指定で VLM を使わず正解座標で動作確認 |
+
+---
+
+## 5. 双腕テレオペ・模倣学習（別系統・60 Hz）
+
+詳細な実行手順・PS5/キーボード操作表・ACT 学習手順は [`docs/テレオペ実施手順書.md`](テレオペ実施手順書.md) を参照してください。

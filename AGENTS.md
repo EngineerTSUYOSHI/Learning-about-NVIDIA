@@ -21,7 +21,7 @@
 
 ## 2. 現在目指しているレベル別ゴール（RL 検証ロードマップ）
 
-詳細の設計背景は [question.md](question.md) および [修正内容まとめ.md](修正内容まとめ.md) を参照。
+詳細の設計背景は [docs/question.md](docs/question.md) および [docs/修正内容まとめ.md](docs/修正内容まとめ.md) を参照。
 
 ### ボールの課題レベル
 | レベル | 内容 | 位置づけ |
@@ -104,9 +104,12 @@
 
 ## 7. 関連ドキュメントの役割分担
 
-- **RL 系統の改修履歴・報酬設計・VLM 制御の詳細**: [修正内容まとめ.md](修正内容まとめ.md)
-- **レベル別ゴールと 3 層アーキテクチャの設計 Q&A**: [question.md](question.md)
-- **双腕テレオペ・ACT/LeRobot の実行コマンド・操作表**: [テレオペ実施手順書.md](テレオペ実施手順書.md)
+- **標準コマンド集・実行手順（最優先参照）**: [docs/RUNBOOK.md](docs/RUNBOOK.md) / [Makefile](Makefile)
+- **リファクタリング・機能拡張ロードマップ**: [ToDo.md](ToDo.md)
+- **OpenHands 向けマイクロエージェント定義**: [.openhands/microagents/repo.md](.openhands/microagents/repo.md)
+- **RL 系統の改修履歴・報酬設計・VLM 制御の詳細**: [docs/修正内容まとめ.md](docs/修正内容まとめ.md)
+- **レベル別ゴールと 3 層アーキテクチャの設計 Q&A**: [docs/question.md](docs/question.md)
+- **双腕テレオペ・ACT/LeRobot の実行コマンド・操作表**: [docs/テレオペ実施手順書.md](docs/テレオペ実施手順書.md)
 - **公式単腕 Sim2Real 資料**: [docs/SIM2REAL.md](docs/SIM2REAL.md) / [README.md](README.md)
 
 ---
