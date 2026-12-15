@@ -41,6 +41,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--mock_vlm", action="store_true", help="VLMを呼ばず、環境が把握している空きスロットで動作テストする")
     parser.add_argument("--episodes", type=int, default=5, help="テストするエピソード数")
+    parser.add_argument("--video", action="store_true", default=False, help="推論実行時の動画を録画する")
+    parser.add_argument("--video_length", type=int, default=900, help="録画する動画の長さ（ステップ数、既定 900 = 30秒）")
+    parser.add_argument("--video_interval", type=int, default=None, help="録画間隔（ステップ数）")
+    parser.add_argument(
+        "--video_folder",
+        type=str,
+        default=None,
+        help="動画保存先のベースディレクトリ（未指定時はチェックポイントの親ディレクトリ）",
+    )
     parser.add_argument("--presets", default="newton_mjwarp,newton_renderer", help="カンマ区切りのプリセット")
     add_launcher_args(parser)
     args, unknown = parser.parse_known_args(argv)
@@ -78,8 +87,11 @@ def main(argv: list[str] | None = None) -> int:
     agent_cfg = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
     if hasattr(env_cfg, "play_mode"):
         env_cfg.play_mode()
+    from isaaclab_rl.entrypoints.common import apply_video_recording, pre_launch_video_config
+
     if getattr(args, "device", None):
         env_cfg.sim.device = args.device
+    pre_launch_video_config(env_cfg, args)
 
     with launch_simulation(env_cfg, args):
         import torch
@@ -91,6 +103,16 @@ def main(argv: list[str] | None = None) -> int:
             create_rsl_rl_runner,
             handle_deprecated_rsl_rl_cfg,
         )
+
+        if args.video:
+            video_log_dir = args.video_folder or os.path.dirname(os.path.abspath(args.checkpoint))
+            apply_video_recording(
+                env_cfg,
+                log_dir=video_log_dir,
+                args_cli=args,
+                subdir="play",
+                checkpoint_path=args.checkpoint,
+            )
 
         raw_env = ManagerBasedRLEnv(env_cfg)
         vec_env = RslRlVecEnvWrapper(raw_env, clip_actions=agent_cfg.clip_actions)

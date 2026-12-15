@@ -69,6 +69,8 @@ BALL_DIAMETER_STEP: float = float(os.environ.get("SO101_BALL_DIAMETER_STEP", "0.
 BALL_POS_CENTER: tuple[float, float] = _parse_float_pair("SO101_BALL_POS_CENTER", (0.33, 0.08))
 BALL_POS_NOISE: tuple[float, float] = _parse_float_pair("SO101_BALL_POS_NOISE", (0.03, 0.04))
 BALL_GRASP_PROB: float = float(os.environ.get("SO101_GRASP_PROB", "0.0"))
+BALL_PREGRASP_PROB: float = float(os.environ.get("SO101_PREGRASP_PROB", "0.0"))
+BALL_PREGRASP_XY_NOISE: float = float(os.environ.get("SO101_PREGRASP_XY_NOISE", "0.07"))
 # シミュレーション起動時に各環境へ割り当てられたボール半径 [m] を保持するリスト
 _ENV_BALL_RADII: list[float] = []
 
@@ -807,6 +809,8 @@ class EventsCfg:
             "box_pos_center": (0.33, -0.10),
             "box_pos_noise": (0.03, 0.04),
             "grasp_prob": BALL_GRASP_PROB,
+            "pregrasp_prob": BALL_PREGRASP_PROB,
+            "pregrasp_xy_noise": BALL_PREGRASP_XY_NOISE,
         },
     )
 

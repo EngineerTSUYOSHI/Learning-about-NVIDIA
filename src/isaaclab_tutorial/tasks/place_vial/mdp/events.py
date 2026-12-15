@@ -152,6 +152,12 @@ class reset_ball_step1(ManagerTermBase):
         self.grasp_joint_pos = torch.tensor(WORKSHOP_GRASP_JOINT_POSITION, device=env.device)
         self.lift_mid_joint_pos = torch.tensor(WORKSHOP_LIFT_MID_JOINT_POSITION, device=env.device)
         self.grip_table: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.pregrasp_fk_table: tuple[torch.Tensor, torch.Tensor] | None = None
+        robot = env.scene["robot"]
+        self.all_joint_ids, _ = robot.find_joints(
+            ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"],
+            preserve_order=True,
+        )
 
         # 環境ごとのボール半径を env._so101_ball_radius に登録（サイズ自動判定の基準になる）
         if len(_ENV_BALL_RADII) == env.num_envs:
@@ -199,6 +205,76 @@ class reset_ball_step1(ManagerTermBase):
         denom = (g1 - g0).clamp_min(1.0e-8)
         return a0 + (target_gaps - g0) * (a1 - a0) / denom
 
+    def _calibrate_pregrasp_fk_table(self, env: ManagerBasedRLEnv, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Phase 0（関数接近）と同じ条件（wrist_flex=1.15, wrist_roll=-0.8044）でプレグラスプFKテーブルを構築する。"""
+        from isaaclab_tutorial.tasks.place_vial.config.so101.env_cfg import PREGRASP_GRIPPER_POSITION
+
+        from .task import grasp_center_w
+
+        robot = env.scene["robot"]
+        device = env.device
+        saved_q = robot.data.joint_pos.torch.clone()
+        origins = env.scene.env_origins
+
+        pans = torch.linspace(-1.75, 1.75, 25, device=device)
+        lifts = torch.linspace(-0.75, 1.15, 14, device=device)
+        elbows = torch.linspace(-1.15, 0.55, 12, device=device)
+        grid_pan, grid_lift, grid_elbow = torch.meshgrid(pans, lifts, elbows, indexing="ij")
+        num_pts = grid_pan.numel()
+
+        q_ordered = torch.zeros((num_pts, 6), device=device)
+        q_ordered[:, 0] = grid_pan.reshape(-1)
+        q_ordered[:, 1] = grid_lift.reshape(-1)
+        q_ordered[:, 2] = grid_elbow.reshape(-1)
+        q_ordered[:, 3] = 1.15
+        q_ordered[:, 4] = -0.8044
+        q_ordered[:, 5] = PREGRASP_GRIPPER_POSITION
+
+        q_sim = torch.zeros_like(q_ordered)
+        q_sim[:, self.all_joint_ids] = q_ordered
+
+        tcp_local = torch.zeros((num_pts, 3), device=device)
+        n = len(ids)
+        for start in range(0, num_pts, n):
+            chunk = q_sim[start : start + n]
+            k = len(chunk)
+            sub_ids = ids[:k]
+            robot.write_joint_position_to_sim_index(position=chunk, env_ids=sub_ids)
+            env.sim.forward()
+            tcp_local[start : start + k] = grasp_center_w(env)[sub_ids] - origins[sub_ids]
+
+        all_ids = torch.arange(env.num_envs, device=device)
+        robot.write_joint_position_to_sim_index(position=saved_q, env_ids=all_ids)
+        env.sim.forward()
+
+        valid_mask = tcp_local[:, 2] >= 0.055
+        q_valid = q_sim[valid_mask]
+        tcp_valid = tcp_local[valid_mask]
+        print(
+            f"[reset_ball_step1] プレグラスプFKテーブル構築完了 "
+            f"(有効 {len(q_valid)}/{num_pts}, Z: {float(tcp_valid[:, 2].min()):.3f}〜{float(tcp_valid[:, 2].max()):.3f}m)"
+        )
+        return q_valid, tcp_valid
+
+    def _solve_pregrasp_joints(
+        self, env: ManagerBasedRLEnv, ids: torch.Tensor, target_xyz: torch.Tensor
+    ) -> torch.Tensor:
+        """FKテーブルから目標プレグラスプ座標 ``target_xyz`` [N, 3] に対応する6関節角度 [N, 6] を算出する。"""
+        if self.pregrasp_fk_table is None:
+            self.pregrasp_fk_table = self._calibrate_pregrasp_fk_table(env, ids)
+        q_table, tcp_table = self.pregrasp_fk_table
+        out = torch.empty((len(target_xyz), 6), device=env.device)
+        chunk_size = 512
+        for start in range(0, len(target_xyz), chunk_size):
+            end = min(start + chunk_size, len(target_xyz))
+            dists = torch.linalg.vector_norm(
+                tcp_table.unsqueeze(0) - target_xyz[start:end].unsqueeze(1), dim=-1
+            )
+            top_d, top_i = dists.topk(4, largest=False, dim=-1)
+            weights = (-top_d / 0.012).softmax(dim=-1)
+            out[start:end] = (q_table[top_i] * weights.unsqueeze(-1)).sum(dim=1)
+        return out
+
     def __call__(
         self,
         env: ManagerBasedRLEnv,
@@ -210,6 +286,9 @@ class reset_ball_step1(ManagerTermBase):
         grasp_prob: float = 0.0,
         grip_clearance: float = 0.001,
         grip_squeeze: float = 0.15,
+        pregrasp_prob: float = 0.0,
+        pregrasp_xy_noise: float = 0.07,
+        pregrasp_z_noise: float = 0.025,
     ) -> None:
         from .task import (
             ball_lift_min_height,
@@ -357,8 +436,38 @@ class reset_ball_step1(ManagerTermBase):
                 valid &= ~in_box_footprint
             is_grasped &= valid
 
-        # 2. ロボット関節角度・目標角度の確定
-        joint_pos = torch.where(is_grasped.unsqueeze(-1), grasp_pose, default_pose)
+        # 2. ボールの机上ランダム位置を先に決定（プレグラスプスタート時の目標XY計算に使用）
+        ball_pos = torch.zeros((n, 7), device=env.device)
+        u_x = torch.empty(n, device=env.device).uniform_(-ball_pos_noise[0], ball_pos_noise[0])
+        u_y = torch.empty(n, device=env.device).uniform_(-ball_pos_noise[1], ball_pos_noise[1])
+        ball_pos[:, 0] = ball_pos_center[0] + u_x
+        ball_pos[:, 1] = ball_pos_center[1] + u_y
+        ball_pos[:, 2] = rest_h
+        ball_pos[:, 6] = 1.0  # 単位クォータニオン (XYZW: 0, 0, 0, 1)
+        if jaw_center_w is not None:
+            ball_pos[is_grasped, :3] = jaw_center_w[is_grasped] - origins[is_grasped]
+
+        # 2-b. プレグラスプスタート（Phase 0 関数接近＋VLM位置誤差を模擬したボール真上ポーズ）
+        base_pose = default_pose
+        if pregrasp_prob > 0.0:
+            is_pregrasp = (~is_grasped) & (torch.rand(n, device=env.device) < pregrasp_prob)
+            if is_pregrasp.any():
+                pg_xyz = torch.zeros((n, 3), device=env.device)
+                pg_xyz[:, 0] = ball_pos[:, 0] + torch.empty(n, device=env.device).uniform_(
+                    -pregrasp_xy_noise, pregrasp_xy_noise
+                )
+                pg_xyz[:, 1] = ball_pos[:, 1] + torch.empty(n, device=env.device).uniform_(
+                    -pregrasp_xy_noise, pregrasp_xy_noise
+                )
+                pg_z = (0.035 + h + 2.0 * radii + 0.045) + torch.empty(n, device=env.device).uniform_(
+                    -pregrasp_z_noise, pregrasp_z_noise
+                )
+                pg_xyz[:, 2] = pg_z.clamp(min=0.065, max=0.22)
+                pg_pose = self._solve_pregrasp_joints(env, ids, pg_xyz)
+                base_pose = torch.where(is_pregrasp.unsqueeze(-1), pg_pose, default_pose)
+
+        # 3. ロボット関節角度・目標角度の確定
+        joint_pos = torch.where(is_grasped.unsqueeze(-1), grasp_pose, base_pose)
         joint_target = joint_pos.clone()
         # 把持スタートは最初の制御周期だけでも握り込むよう、閉じ方向の目標を与える
         # （相対関節位置アクションのため、2ステップ目以降の握り込みはポリシーの出力で決まる）
@@ -370,18 +479,7 @@ class reset_ball_step1(ManagerTermBase):
         robot.set_joint_position_target_index(target=joint_target, env_ids=ids)
         robot.set_joint_velocity_target_index(target=zeros, env_ids=ids)
 
-        # 3. ボールの配置（通常スタートは机の上、把持スタートは両爪先端の中点へ配置）
-        ball_pos = torch.zeros((n, 7), device=env.device)
-        u_x = torch.empty(n, device=env.device).uniform_(-ball_pos_noise[0], ball_pos_noise[0])
-        u_y = torch.empty(n, device=env.device).uniform_(-ball_pos_noise[1], ball_pos_noise[1])
-        ball_pos[:, 0] = ball_pos_center[0] + u_x
-        ball_pos[:, 1] = ball_pos_center[1] + u_y
-        ball_pos[:, 2] = rest_h
-        ball_pos[:, 6] = 1.0  # 単位クォータニオン (XYZW: 0, 0, 0, 1)
-        if jaw_center_w is not None:
-            ball_pos[is_grasped, :3] = jaw_center_w[is_grasped] - origins[is_grasped]
-
-        # 環境原点のオフセットを適用
+        # 4. ボールの配置（環境原点のオフセットを適用）
         ball_world_pos = ball_pos.clone()
         ball_world_pos[:, :3] += origins
 

@@ -806,7 +806,6 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
         env._so101_vlm_slot_offset[:] = default_offset
 
         target_tag = f"{box_name}({box_color_key})" if box_color_key is not None else box_name
-        skip_pregrasp = os.environ.get("SO101_SKIP_PREGRASP", "1").lower() not in ("0", "false", "no")
         if vlm_mode != "mock" and "overhead_camera" in env.scene.sensors:
             env.scene.sensors["overhead_camera"].update(dt=env.step_dt)
             rgb = env.scene.sensors["overhead_camera"].data.output["rgb"].torch
@@ -814,35 +813,34 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
             box_xy = (float(box_local[0, 0]), float(box_local[0, 1]))
             ball_z = float(0.035 + ball_radius(env)[0])
 
-            # ① 箱外ボールの位置推定（Phase 0 スキップ時は不要なため省略して応答を高速化）
-            if not skip_pregrasp:
-                try:
-                    bx, by = ask_local_vlm_ball_position(
-                        rgb,
-                        ball_z=ball_z,
-                        box_local_xy=box_xy,
-                        cam_pos=cam_pos,
-                        focal_length=focal_length,
-                        horizontal_aperture=horizontal_aperture,
-                        vlm_url=vlm_url,
-                        vlm_model=vlm_model,
-                        box_shape=box_shape,
-                        box_size_x=box_size_x,
-                        box_size_y=box_size_y,
-                        exclude_boxes=all_box_footprints,
-                    )
-                    env._so101_vlm_ball_xy[:, 0] = bx
-                    env._so101_vlm_ball_xy[:, 1] = by
-                    err_cm = math.hypot(bx - float(default_ball_xy[0, 0]), by - float(default_ball_xy[0, 1])) * 100.0
-                    print(
-                        f"[VLM判定] 箱外ボール位置: ({bx:.3f}, {by:.3f}) "
-                        f"(正解: ({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f}), 誤差: {err_cm:.1f}cm)"
-                    )
-                except Exception as err:
-                    print(
-                        f"[VLM判定] ボール位置推定に失敗したため環境のボール実座標を使用します "
-                        f"(pos=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f})): {err}"
-                    )
+            # ① 箱外ボールの位置推定
+            try:
+                bx, by = ask_local_vlm_ball_position(
+                    rgb,
+                    ball_z=ball_z,
+                    box_local_xy=box_xy,
+                    cam_pos=cam_pos,
+                    focal_length=focal_length,
+                    horizontal_aperture=horizontal_aperture,
+                    vlm_url=vlm_url,
+                    vlm_model=vlm_model,
+                    box_shape=box_shape,
+                    box_size_x=box_size_x,
+                    box_size_y=box_size_y,
+                    exclude_boxes=all_box_footprints,
+                )
+                env._so101_vlm_ball_xy[:, 0] = bx
+                env._so101_vlm_ball_xy[:, 1] = by
+                err_cm = math.hypot(bx - float(default_ball_xy[0, 0]), by - float(default_ball_xy[0, 1])) * 100.0
+                print(
+                    f"[VLM判定] 箱外ボール位置: ({bx:.3f}, {by:.3f}) "
+                    f"(正解: ({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f}), 誤差: {err_cm:.1f}cm)"
+                )
+            except Exception as err:
+                print(
+                    f"[VLM判定] ボール位置推定に失敗したため環境のボール実座標を使用します "
+                    f"(pos=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f})): {err}"
+                )
 
             # ② 指示箱の空きスロット判定（正方形・丸型: TL/TR/BL/BR、長方形: 1〜4）
             try:
@@ -893,46 +891,35 @@ def _update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
     current_arm_q = env.scene["robot"].data.joint_pos.torch[:, arm_joint_ids]
     current_wrist_roll = current_arm_q[:, 4]
 
-    # Phase 0: 関数によるボール真上（プレグラスプ位置）への接近移動（SO101_SKIP_PREGRASP=1 の場合は即 Phase 1 へ）
+    # Phase 0: 関数によるボール真上（プレグラスプ位置）への接近移動
     in_phase0 = phase == 0
     if in_phase0.any():
         queried = env._so101_vlm_queried
-        skip_pregrasp = os.environ.get("SO101_SKIP_PREGRASP", "1").lower() not in ("0", "false", "no")
-        if skip_pregrasp:
-            approach_done = in_phase0 & queried
-            if approach_done.any():
-                env._so101_vlm_phase = torch.where(approach_done, torch.tensor(1, device=env.device), env._so101_vlm_phase)
-                env._so101_vlm_phase_timer = torch.where(
-                    approach_done, torch.tensor(0, device=env.device), env._so101_vlm_phase_timer
-                )
-                phase = env._so101_vlm_phase
-                print("[3層連携] Phase 0 スキップ -> ホーム姿勢から直接 RL把持フェーズへ移行")
-        else:
-            # 撮影前（ステップ0）はホーム姿勢を維持し、撮影完了後にボール真上へ移動する
-            q_approach = move_arm_approach_ball_joints(
-                env, env._so101_vlm_ball_xy, pregrasp_z, env._so101_vlm_saved_wrist_roll
-            )
-            q_phase0 = torch.where(queried.unsqueeze(-1), q_approach, current_arm_q)
-            env._so101_vlm_target_q = torch.where(in_phase0.unsqueeze(-1), q_phase0, env._so101_vlm_target_q)
-            env._so101_vlm_phase_timer = torch.where(
-                in_phase0 & queried, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer
-            )
+        # 撮影前（ステップ0）はホーム姿勢を維持し、撮影完了後にボール真上へ移動する
+        q_approach = move_arm_approach_ball_joints(
+            env, env._so101_vlm_ball_xy, pregrasp_z, env._so101_vlm_saved_wrist_roll
+        )
+        q_phase0 = torch.where(queried.unsqueeze(-1), q_approach, current_arm_q)
+        env._so101_vlm_target_q = torch.where(in_phase0.unsqueeze(-1), q_phase0, env._so101_vlm_target_q)
+        env._so101_vlm_phase_timer = torch.where(
+            in_phase0 & queried, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer
+        )
 
-            xy_dist_ball = torch.linalg.vector_norm(tcp_local[:, :2] - env._so101_vlm_ball_xy, dim=-1)
-            z_err_ball = (tcp_local[:, 2] - pregrasp_z).abs()
-            approach_done = in_phase0 & queried & (
-                ((xy_dist_ball < 0.015) & (z_err_ball < 0.025)) | (env._so101_vlm_phase_timer >= 90)
+        xy_dist_ball = torch.linalg.vector_norm(tcp_local[:, :2] - env._so101_vlm_ball_xy, dim=-1)
+        z_err_ball = (tcp_local[:, 2] - pregrasp_z).abs()
+        approach_done = in_phase0 & queried & (
+            ((xy_dist_ball < 0.015) & (z_err_ball < 0.025)) | (env._so101_vlm_phase_timer >= 90)
+        )
+        if approach_done.any():
+            env._so101_vlm_phase = torch.where(approach_done, torch.tensor(1, device=env.device), env._so101_vlm_phase)
+            env._so101_vlm_phase_timer = torch.where(
+                approach_done, torch.tensor(0, device=env.device), env._so101_vlm_phase_timer
             )
-            if approach_done.any():
-                env._so101_vlm_phase = torch.where(approach_done, torch.tensor(1, device=env.device), env._so101_vlm_phase)
-                env._so101_vlm_phase_timer = torch.where(
-                    approach_done, torch.tensor(0, device=env.device), env._so101_vlm_phase_timer
-                )
-                phase = env._so101_vlm_phase
-                print(
-                    f"[3層連携] ボール真上到達 (xy誤差={float(xy_dist_ball[0])*100:.1f}cm, "
-                    f"tcp_z={float(tcp_local[0, 2]):.3f}m) -> RL把持フェーズへ移行"
-                )
+            phase = env._so101_vlm_phase
+            print(
+                f"[3層連携] ボール真上到達 (xy誤差={float(xy_dist_ball[0])*100:.1f}cm, "
+                f"tcp_z={float(tcp_local[0, 2]):.3f}m) -> RL把持フェーズへ移行"
+            )
 
     # Phase 1: RLモデルによる把持＆浮上中 -> 机から浮上＆把持確認でPhase 2（垂直上昇）へ移行
     newly_grasped = (phase == 1) & holding & (ball_height(env) >= (ball_lift_min_height(env) + 0.008))
