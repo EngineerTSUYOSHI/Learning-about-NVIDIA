@@ -74,12 +74,21 @@
 ## 5. 主要ファイルマップ
 
 ### 強化学習（RL）・VLM ハイブリッド系統（`develop` に統合済み）
-- `src/isaaclab_tutorial/tasks/place_vial/config/so101/env_cfg.py`: 単腕 SO-101 学習用環境（制御 30 Hz / 描画 60 FPS、ボールサイズ設定、報酬・終了条件・物理設定）。
-- `src/isaaclab_tutorial/tasks/place_vial/config/so101/vlm_env_cfg.py`: VLM 連携・全体俯瞰カメラ・箱内ボール配置の検証環境。
-- `src/isaaclab_tutorial/tasks/place_vial/mdp/`:
-  - `task.py`（把持・接触・箱/ボール幾何ヘルパー）、`rewards.py`、`terminations.py`、`observations.py`、`events.py`
-  - `vlm_control.py`（VLM 認識＋等速軌道追従＋7 フェーズ連携制御）
-- `scripts/vlm_pick_and_place.py`: VLM 連携検証のスタンドアロン実行スクリプト。
+- **ドメイン別パッケージ（3 層ハイブリッドの中核）**:
+  - `src/isaaclab_tutorial/perception/`: カメラ幾何・ピンホール逆投影（`camera_geometry.py`）、ローカル VLM クライアント・計画プロンプト（`vlm_client.py`）
+  - `src/isaaclab_tutorial/control/`: FK テーブル（標準／遠距離分離）・等速軌道追従・動的高さ計算（`fk_trajectory.py`）
+  - `src/isaaclab_tutorial/planning/`: 状態機械（`vlm_state_machine.py`）、原子スキル `go_home`/`look_around`/`observe`/`pick`/`place`（`skills.py`）、クローズドループ VLM プランナー＆自動リカバリ（`closed_loop_planner.py`）
+  - `src/isaaclab_tutorial/scenarios/`: 宣言的 YAML シナリオのスキーマ・ローダー（`schema.py`, `loader.py`）
+- **シナリオ定義（`scenarios/`）**: 単箱 3 形状・3 色箱・複数色ボール・異形状 4 種・異形状混在・六角ナット・六角ボルト（全 12 本、独自 CAD USD の `usd_path` 指定対応）
+- **タスク環境**:
+  - `src/isaaclab_tutorial/tasks/place_vial/config/so101/env_cfg.py`: 単腕 SO-101 学習用環境（制御 30 Hz / 描画 60 FPS）
+  - `src/isaaclab_tutorial/tasks/place_vial/config/so101/worktable_env_cfg.py`: シナリオ YAML から動的構築する汎用ワークテーブル環境（`IsaacTutorial-Worktable-SO101`）
+  - `src/isaaclab_tutorial/tasks/place_vial/config/so101/vlm_env_cfg.py`: レガシー互換 VLM 環境（単箱・3 色箱）
+  - `src/isaaclab_tutorial/tasks/place_vial/mdp/`: `task.py`（把持・接触・動的箱検出）、`rewards.py`、`terminations.py`、`observations.py`、`events.py`、`vlm_control.py`（ActionTerm ラッパー＆後方互換ファサード）
+- **実行口・テスト**:
+  - `scripts/vlm_pick_and_place.py`: `--scenario` / `--closed_loop` / `--interactive` / `--video` 対応の統合実行スクリプト（短縮コマンド: `make vlm`, `make vlm-scenario`, `make vlm-agent`, `make scenarios`）
+  - `tests/`: `test_vlm_hybrid.py` / `test_scenarios.py` / `test_closed_loop.py`（`make test` で CPU 実行可能）
+  - `models/model_latest.pt`: 最新学習済み RL モデル（2〜7cm・広範囲・3 形状・プレグラスプ対応）
 
 ### 双腕テレオペ・模倣学習系統（`develop` に統合済み）
 - `src/isaaclab_tutorial/tasks/place_vial/config/so101/bimanual_env_cfg.py`: 双腕 60 Hz 環境・3 カメラ（俯瞰＋左右手首 320×240）・背景倉庫 USD 切替（`BIMANUAL_WAREHOUSE_USD`）。

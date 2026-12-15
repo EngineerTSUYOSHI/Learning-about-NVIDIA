@@ -48,8 +48,14 @@ def _camel(name: str) -> str:
     return "".join(part.capitalize() for part in name.replace("-", "_").split("_") if part)
 
 
-def build_worktable_env_cfg(scenario: WorktableScenarioCfg) -> SO101VialEnvCfg:
-    """``WorktableScenarioCfg`` から汎用ワークテーブル環境設定（``SO101WorktableEnvCfg``）を生成する。"""
+def build_worktable_env_cfg(scenario: WorktableScenarioCfg, *, closed_loop: bool = False) -> SO101VialEnvCfg:
+    """``WorktableScenarioCfg`` から汎用ワークテーブル環境設定（``SO101WorktableEnvCfg``）を生成する。
+
+    Args:
+        scenario: ワークテーブルシナリオ設定。
+        closed_loop: ``True`` の場合、終了条件（``ball_dropped`` / ``ball_out_of_bounds`` / ``time_out``）を
+            無効化し、失敗検知とリカバリをクローズドループ・プランナー側へ一本化する。
+    """
     primary_obj = scenario.objects[0]
     primary_z = (
         0.035 + primary_obj.rest_z_offset
@@ -153,6 +159,12 @@ def build_worktable_env_cfg(scenario: WorktableScenarioCfg) -> SO101VialEnvCfg:
         def __post_init__(self):
             super().__post_init__()
             self.terminations.success.params = {"terminate": False}
+            # ワークテーブル検証では落下や机外移動による自動リセットを止め、失敗リカバリをプランナー側で制御する
+            self.terminations.ball_dropped = None
+            self.terminations.ball_out_of_bounds = None
+            self.rewards.ball_lost = None
+            if closed_loop:
+                self.terminations.time_out = None
             self.episode_length_s = float(scenario.episode_length_s)
             if len(scenario.objects) > 1:
                 # 複数オブジェクトシナリオでは実行時に把持対象（ball / extra_obj_1 ...）を動的切替できるようにする
@@ -183,11 +195,8 @@ def build_worktable_env_cfg(scenario: WorktableScenarioCfg) -> SO101VialEnvCfg:
                 )
 
     env_cfg = DynamicWorktableEnvCfg()
-    # 主対象オブジェクトの半径を _ENV_BALL_RADII に設定（pregrasp_z / safe_lift_z / 質量計算がシナリオ寸法に追従）
-    from .env_cfg import _ENV_BALL_RADII
-
-    _ENV_BALL_RADII.clear()
-    _ENV_BALL_RADII.append(0.5 * float(primary_obj.diameter))
+    # グローバル _ENV_BALL_RADII を書き換えず、環境設定の属性として既定対象半径を保持する
+    env_cfg._so101_default_object_radius = 0.5 * float(primary_obj.diameter)  # type: ignore[attr-defined]
     env_cfg._scenario = scenario  # type: ignore[attr-defined]
     return env_cfg
 

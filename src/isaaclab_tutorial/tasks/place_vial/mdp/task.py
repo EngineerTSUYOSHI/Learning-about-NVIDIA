@@ -91,11 +91,30 @@ FIXED_FINGERTIP_OFFSET = (-0.01289, -0.00022, -0.0986)
 MOVING_FINGERTIP_OFFSET = (-0.0068, -0.0766, 0.0189)
 
 
+def discover_scene_boxes(env: ManagerBasedRLEnv) -> list[str]:
+    """シーン内のすべての箱エンティティ名を返す（単箱 ``box``・3色マルチ箱・任意シナリオ箱すべて対応）。"""
+    scene_keys = set(env.scene.keys())  # noqa: SIM118
+    scenario = getattr(getattr(env, "cfg", None), "_scenario", None)
+    if scenario is not None and getattr(scenario, "boxes", None):
+        if len(scenario.boxes) == 1:
+            return ["box"] if "box" in scene_keys else []
+        return [b.id for b in scenario.boxes if b.id in scene_keys]
+    if "box" in scene_keys:
+        return ["box"]
+    preferred = [f"box_{c}" for c in ("red", "blue", "yellow") if f"box_{c}" in scene_keys]
+    others = sorted(
+        k for k in scene_keys if k.startswith("box_") and "_ball_" not in k and k not in preferred
+    )
+    return preferred + others
+
+
 def ball_radius(env: ManagerBasedRLEnv) -> torch.Tensor:
     """各環境のボール半径 [m] を返す（サイズランダム化時は環境ごとに異なる値になる）。"""
     if hasattr(env, "_so101_ball_radius"):
         return env._so101_ball_radius
-    return torch.full((env.num_envs,), BALL_RADIUS, device=env.device)
+    cfg_radius = getattr(getattr(env, "cfg", None), "_so101_default_object_radius", None)
+    r = float(cfg_radius) if cfg_radius is not None else BALL_RADIUS
+    return torch.full((env.num_envs,), r, device=env.device)
 
 
 def ball_rest_height(env: ManagerBasedRLEnv) -> torch.Tensor:
@@ -230,9 +249,8 @@ def _ball_in_single_box(env: ManagerBasedRLEnv, box_name: str) -> torch.Tensor:
 
 
 def ball_in_box(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """各環境のボールサイズ・箱形状（単箱・3色マルチ箱）に応じて、ボールがいずれかの箱の内側に入っている場合に True を返す。"""
-    scene_keys = set(env.scene.keys())  # noqa: SIM118
-    box_names = [name for name in ("box", "box_red", "box_blue", "box_yellow") if name in scene_keys]
+    """各環境のボールサイズ・箱形状（単箱・任意マルチ箱）に応じて、ボールがいずれかの箱の内側に入っている場合に True を返す。"""
+    box_names = discover_scene_boxes(env)
     if not box_names:
         return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     result = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)

@@ -34,6 +34,7 @@ from isaaclab_tutorial.tasks.place_vial.mdp.task import (
     ball_is_holding,
     ball_lift_min_height,
     ball_radius,
+    discover_scene_boxes,
     grasp_center_w,
 )
 
@@ -44,24 +45,44 @@ if TYPE_CHECKING:
 def resolve_active_box(
     env: ManagerBasedRLEnv, origins: torch.Tensor
 ) -> tuple[str, str | None, torch.Tensor, tuple[str, float, float, float], list[tuple[str, float, float, float, float]]]:
-    """シーンから対象箱を解決する（単箱 ``box`` と 3色マルチ箱 ``box_red/blue/yellow`` の両対応）。
+    """シーンから対象箱を解決する（単箱 ``box``・3色マルチ箱・任意シナリオの複数箱に対応）。
+
+    対象箱の指定は ``env._so101_target_box`` を優先し、未設定時のみレガシー互換で
+    環境変数 ``SO101_TARGET_BOX`` を参照する。
 
     Returns:
         ``(box_name, color_key, box_local_pos, (shape, size_x, size_y, height), all_box_footprints)``
     """
-    scene_keys = set(env.scene.keys())  # noqa: SIM118
-    multi_names = [f"box_{c}" for c in ("red", "blue", "yellow") if f"box_{c}" in scene_keys]
+    all_names = discover_scene_boxes(env)
+    multi_names = [b for b in all_names if b != "box"]
     if multi_names:
-        color_key = resolve_target_box_color()
-        box_name = f"box_{color_key}"
-        if box_name not in scene_keys:
+        explicit_target = getattr(env, "_so101_target_box", None)
+        if explicit_target is not None:
+            raw_target = str(explicit_target).strip()
+        else:
+            raw_target = os.environ.get("SO101_TARGET_BOX", "").strip()
+
+        box_name: str | None = None
+        if raw_target:
+            low = raw_target.lower()
+            for cand in multi_names:
+                if low in (cand.lower(), cand.lower().removeprefix("box_")):
+                    box_name = cand
+                    break
+            if box_name is None:
+                try:
+                    resolved_color = resolve_target_box_color(raw_target)
+                    cand_name = f"box_{resolved_color}"
+                    if cand_name in multi_names:
+                        box_name = cand_name
+                except ValueError:
+                    pass
+        if box_name is None:
             box_name = multi_names[0]
-            color_key = box_name.removeprefix("box_")
-        all_names = multi_names
+        color_key: str | None = box_name.removeprefix("box_")
     else:
         color_key = None
         box_name = "box"
-        all_names = ["box"] if "box" in scene_keys else []
 
     box_entity = env.scene[box_name]
     box_local = box_entity.data.root_pos_w.torch - origins
@@ -133,8 +154,12 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
         vlm_model = os.environ.get("SO101_VLM_MODEL", "gemma4:12b")
 
         default_ball_xy = ball_local[:, :2].clone()
-        if box_color_key is not None and hasattr(env, "_so101_multibox_empty_slots"):
-            default_offset = env._so101_multibox_empty_slots[box_color_key].clone()
+        if hasattr(env, "_so101_multibox_empty_slots") and (
+            box_name in env._so101_multibox_empty_slots
+            or (box_color_key is not None and box_color_key in env._so101_multibox_empty_slots)
+        ):
+            slot_key = box_name if box_name in env._so101_multibox_empty_slots else box_color_key
+            default_offset = env._so101_multibox_empty_slots[slot_key].clone()
         else:
             default_offset = getattr(
                 env, "_so101_empty_slot_offset", torch.zeros((env.num_envs, 2), device=env.device)

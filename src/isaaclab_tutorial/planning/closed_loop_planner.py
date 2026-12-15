@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +20,7 @@ from isaaclab_tutorial.perception import (
     get_overhead_camera_params,
     resolve_target_box_color,
 )
+from isaaclab_tutorial.tasks.place_vial.mdp.task import discover_scene_boxes
 
 from .skills import RobotSkills
 from .vlm_state_machine import resolve_active_box
@@ -60,16 +60,15 @@ class ClosedLoopVLMPlanner:
         self._simulate_drop_remaining = simulate_drop_once
 
     def _collect_available_boxes(self) -> list[tuple[str, str]]:
-        """シーン内に存在する箱の ``(entity_name, color_label)`` 一覧を返す。"""
+        """シーン内に存在する箱の ``(entity_name, label)`` 一覧をシナリオ／シーンから動的に収集する。"""
         env = self.skills.raw_env
-        scene_keys = set(env.scene.keys())  # noqa: SIM118
+        box_names = discover_scene_boxes(env)
         boxes: list[tuple[str, str]] = []
-        for color in ("red", "blue", "yellow"):
-            name = f"box_{color}"
-            if name in scene_keys:
-                boxes.append((name, color))
-        if not boxes and "box" in scene_keys:
-            boxes.append(("box", "tabletop box"))
+        for name in box_names:
+            if name == "box":
+                boxes.append((name, "tabletop box"))
+            else:
+                boxes.append((name, name.removeprefix("box_")))
         return boxes
 
     def _mock_plan_step(self, instruction: str, completed_count: int) -> dict[str, Any]:
@@ -77,11 +76,27 @@ class ClosedLoopVLMPlanner:
         available_boxes = self._collect_available_boxes()
         box_ids = [b[0] for b in available_boxes]
         if len(box_ids) > 1:
-            try:
-                color = resolve_target_box_color(instruction)
-            except ValueError as err:
-                return {"action": "reject", "target_box": None, "target_xy": None, "reason": str(err)}
-            target_box = f"box_{color}" if f"box_{color}" in box_ids else box_ids[0]
+            target_box: str | None = None
+            low = instruction.lower()
+            for bid, label in available_boxes:
+                if bid.lower() in low or label.lower() in low:
+                    target_box = bid
+                    break
+            if target_box is None:
+                try:
+                    color = resolve_target_box_color(instruction)
+                    cand = f"box_{color}"
+                    if cand in box_ids:
+                        target_box = cand
+                except ValueError:
+                    pass
+            if target_box is None:
+                return {
+                    "action": "reject",
+                    "target_box": None,
+                    "target_xy": None,
+                    "reason": f"指定された箱はシーンに存在しません（候補: {box_ids}）。",
+                }
         else:
             # 単箱時でも明らかに存在しない色を要求されたら拒否する
             if any(bad in instruction for bad in ("緑の箱", "紫の箱", "存在しない")):
@@ -112,8 +127,7 @@ class ClosedLoopVLMPlanner:
     def _resolve_slot_offset(self, rgb: Any, target_box: str) -> tuple[float, float]:
         """対象箱の空きスロットオフセット ``(dx, dy)`` を解決する（空トレイなら中央 ``(0, 0)``）。"""
         env = self.skills.raw_env
-        if target_box != "box":
-            os.environ["SO101_TARGET_BOX"] = target_box.removeprefix("box_")
+        env._so101_target_box = target_box
         box_name, box_color_key, box_local, (box_shape, box_size_x, box_size_y, box_height), _ = resolve_active_box(
             env, env.scene.env_origins
         )
@@ -126,8 +140,12 @@ class ClosedLoopVLMPlanner:
             return (0.0, 0.0)
 
         # デフォルト（環境が知っている正解スロット）
-        if box_color_key is not None and hasattr(env, "_so101_multibox_empty_slots"):
-            default_t = env._so101_multibox_empty_slots[box_color_key][0]
+        if hasattr(env, "_so101_multibox_empty_slots") and (
+            box_name in env._so101_multibox_empty_slots
+            or (box_color_key is not None and box_color_key in env._so101_multibox_empty_slots)
+        ):
+            s_key = box_name if box_name in env._so101_multibox_empty_slots else box_color_key
+            default_t = env._so101_multibox_empty_slots[s_key][0]
             default_offset = (float(default_t[0]), float(default_t[1]))
         elif hasattr(env, "_so101_empty_slot_offset"):
             default_t = env._so101_empty_slot_offset[0]

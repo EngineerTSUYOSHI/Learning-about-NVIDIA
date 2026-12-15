@@ -19,7 +19,11 @@ agent: CodeActAgent
 - **GPU**: AWS EC2 Tesla T4（VRAM 15 GB）。並列学習は `--num_envs 2048` 程度が安全上限。
 - **プリセットの使い分け**:
   - 状態タスク（`IsaacTutorial-Place-Ball-SO101`、カメラ無し）: **`presets=newton_mjwarp` のみ**（`newton_renderer` を付けるとエラー）。
-  - カメラ付き VLM / 双腕タスク（`IsaacTutorial-Place-Ball-VLM-SO101`, `IsaacTutorial-Place-Ball-MultiBox-SO101`, `IsaacTutorial-Bimanual-Pack-SO101-Teleop`）: **`presets=newton_mjwarp,newton_renderer`**。
+  - カメラ付き VLM / ワークテーブル / 双腕タスク（`IsaacTutorial-Worktable-SO101`, `IsaacTutorial-Place-Ball-VLM-SO101`, `IsaacTutorial-Place-Ball-MultiBox-SO101`, `IsaacTutorial-Bimanual-Pack-SO101-Teleop`）: **`presets=newton_mjwarp,newton_renderer`**。
+- **アーキテクチャ構成**:
+  - `src/isaaclab_tutorial/perception/`（カメラ幾何・VLM クライアント）、`control/`（FK テーブル・軌道生成）、`planning/`（状態機械・原子スキル・クローズドループプランナー）、`scenarios/`（YAML ローダー）
+  - シナリオ YAML は `scenarios/` 配下（`make scenarios` で一覧確認）。汎用環境は `tasks/place_vial/config/so101/worktable_env_cfg.py`。
+  - 実行コマンド例: `make vlm` / `make vlm-scenario SCENARIO=nut` / `make vlm-agent SCENARIO=multi_color_balls`。
 - **Newton MJWarp の制約**:
   - `replicate_physics=False` および 1 プロセス内での異種プリミティブ形状（Sphere / Cube / Cylinder）混在は `SolverMuJoCo` 非対応。複数形状の学習は交互サイクル学習で行う。
   - `with launch_simulation(env_cfg, args):` の中で `isaaclab.envs` を遅延 import すること（起動前 import 禁止）。
@@ -32,7 +36,7 @@ agent: CodeActAgent
 
 ## テスト・検証コマンド
 - CPU 単体テスト（GPU 不要・数秒）:
-  `uv run python -m pytest tests/test_vlm_hybrid.py tests/test_bimanual_teleop.py -v`
+  `make test`（`tests/test_closed_loop.py tests/test_scenarios.py tests/test_vlm_hybrid.py tests/test_bimanual_teleop.py`）
 - 構文チェック:
   `uv run python -m py_compile <modified_files>`
 - 最新学習済みモデル: `models/model_latest.pt`（2〜7 cm・広範囲・3 形状・プレグラスプ開始対応）

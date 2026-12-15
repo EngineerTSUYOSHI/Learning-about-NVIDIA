@@ -193,11 +193,16 @@ def main(argv: list[str] | None = None) -> int:
     if scenario is not None:
         from isaaclab_tutorial.tasks.place_vial.config.so101.worktable_env_cfg import build_worktable_env_cfg
 
-        env_cfg = resolve_presets(build_worktable_env_cfg(scenario), presets)
+        env_cfg = resolve_presets(build_worktable_env_cfg(scenario, closed_loop=args.closed_loop), presets)
         agent_cfg = load_cfg_from_registry("IsaacTutorial-Worktable-SO101", "rsl_rl_cfg_entry_point")
     else:
         env_cfg = resolve_presets(load_cfg_from_registry(args.task, "env_cfg_entry_point"), presets)
         agent_cfg = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
+        if args.closed_loop:
+            env_cfg.terminations.ball_dropped = None
+            env_cfg.terminations.ball_out_of_bounds = None
+            env_cfg.terminations.time_out = None
+            env_cfg.rewards.ball_lost = None
     if hasattr(env_cfg, "play_mode"):
         env_cfg.play_mode()
     from isaaclab_rl.entrypoints.common import apply_video_recording, pre_launch_video_config
@@ -336,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
                         if color_key is None:
                             print(f"[再指示のお願い] {reason}")
                             continue
-                        os.environ["SO101_TARGET_BOX"] = color_key
+                        raw_env._so101_target_box = color_key
                         print(f"[指示確定] 投入先の箱 = {color_key}（理由: {reason}）")
                         break
                 elif is_multi_box_task and args.target_box and args.target_box != "prompt":
@@ -344,10 +349,11 @@ def main(argv: list[str] | None = None) -> int:
                     if color_key is None:
                         print(f"[再指示のお願い] 指示「{args.target_box}」は実行できません: {reason}")
                         return 1
-                    os.environ["SO101_TARGET_BOX"] = color_key
+                    raw_env._so101_target_box = color_key
                     print(f"[指示確定] 投入先の箱 = {color_key}（理由: {reason}）")
 
-                print(f"\n=== エピソード {ep + 1}/{args.episodes} 開始 (target_box={os.environ.get('SO101_TARGET_BOX', 'default')}) ===")
+                active_box_label = getattr(raw_env, "_so101_target_box", os.environ.get("SO101_TARGET_BOX", "default"))
+                print(f"\n=== エピソード {ep + 1}/{args.episodes} 開始 (target_box={active_box_label}) ===")
                 done = False
                 step = 0
                 while not done and raw_env.sim.is_running():

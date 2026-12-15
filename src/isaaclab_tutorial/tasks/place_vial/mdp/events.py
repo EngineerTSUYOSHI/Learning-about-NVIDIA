@@ -92,8 +92,12 @@ class randomize_ball_mass_by_size(ManagerTermBase):
         if len(ids) == 0:
             return
 
+        cfg_radius = getattr(getattr(env, "cfg", None), "_so101_default_object_radius", None)
         if hasattr(env, "_so101_ball_radius"):
             all_radii = env._so101_ball_radius
+        elif cfg_radius is not None:
+            all_radii = torch.full((env.num_envs,), float(cfg_radius), dtype=torch.float32, device=env.device)
+            env._so101_ball_radius = all_radii
         elif len(_ENV_BALL_RADII) == env.num_envs:
             all_radii = torch.tensor(_ENV_BALL_RADII, dtype=torch.float32, device=env.device)
             env._so101_ball_radius = all_radii
@@ -160,7 +164,10 @@ class reset_ball_step1(ManagerTermBase):
         )
 
         # 環境ごとのボール半径を env._so101_ball_radius に登録（サイズ自動判定の基準になる）
-        if len(_ENV_BALL_RADII) == env.num_envs:
+        cfg_radius = getattr(getattr(env, "cfg", None), "_so101_default_object_radius", None)
+        if cfg_radius is not None:
+            env._so101_ball_radius = torch.full((env.num_envs,), float(cfg_radius), dtype=torch.float32, device=env.device)
+        elif len(_ENV_BALL_RADII) == env.num_envs:
             env._so101_ball_radius = torch.tensor(_ENV_BALL_RADII, dtype=torch.float32, device=env.device)
         else:
             env._so101_ball_radius = torch.full((env.num_envs,), BALL_RADIUS, dtype=torch.float32, device=env.device)
@@ -354,22 +361,23 @@ class reset_ball_step1(ManagerTermBase):
                     env._so101_empty_slot_offset = torch.zeros((env.num_envs, 2), device=env.device)
                 env._so101_empty_slot_offset[ids] = 0.0
 
-        # 0-b. 箱Lv5用（3色マルチ箱）: box_red / box_blue / box_yellow が存在する場合、固定位置に配置し各箱へ同色ボール3個を配置
-        multi_box_keys = ("red", "blue", "yellow")
-        if any(f"box_{c}" in env.scene.keys() for c in multi_box_keys):  # noqa: SIM118
-            from .task import BOX_SHAPES, BOX_WALL_THICKNESS
+        # 0-b. マルチ箱（3色マルチ箱および任意の複数箱シナリオ）: 各箱を初期位置へ配置し、存在する既存ボールをスロット配置
+        from .task import BOX_SHAPES, BOX_WALL_THICKNESS, discover_scene_boxes
 
-            sq_slots = torch.tensor(BOX_SHAPES["square"]["slots"], dtype=torch.float32, device=env.device)
+        multi_box_names = [b for b in discover_scene_boxes(env) if b != "box"]
+        if multi_box_names:
             zero_vel = torch.zeros((n, 6), device=env.device)
             if not hasattr(env, "_so101_multibox_empty_slots"):
-                env._so101_multibox_empty_slots = {
-                    c: torch.zeros((env.num_envs, 2), device=env.device) for c in multi_box_keys
-                }
-            for color in multi_box_keys:
-                box_name = f"box_{color}"
-                if box_name not in env.scene.keys():  # noqa: SIM118
-                    continue
+                env._so101_multibox_empty_slots = {}
+            for box_name in multi_box_names:
                 box_entity = env.scene[box_name]
+                spawn = box_entity.cfg.spawn
+                b_shape = str(getattr(spawn, "shape", "square"))
+                b_wall_t = float(getattr(spawn, "wall_thickness", BOX_WALL_THICKNESS))
+                slots = torch.tensor(
+                    BOX_SHAPES.get(b_shape, BOX_SHAPES["square"])["slots"], dtype=torch.float32, device=env.device
+                )
+
                 init_pos = box_entity.cfg.init_state.pos
                 b_pose = torch.zeros((n, 7), device=env.device)
                 b_pose[:, 0] = float(init_pos[0])
@@ -380,17 +388,30 @@ class reset_ball_step1(ManagerTermBase):
                 box_entity.write_root_pose_to_sim_index(root_pose=b_pose, env_ids=ids)
                 box_entity.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
 
-                perms = torch.argsort(torch.rand(n, 4, device=env.device), dim=-1)
-                for slot_idx in range(3):
-                    ball_name = f"{box_name}_ball_{slot_idx}"
-                    if ball_name in env.scene.keys():  # noqa: SIM118
-                        chosen = sq_slots[perms[:, slot_idx]]
-                        bb_pose = b_pose.clone()
-                        bb_pose[:, :2] += chosen
-                        bb_pose[:, 2] += BOX_WALL_THICKNESS + radii
-                        env.scene[ball_name].write_root_pose_to_sim_index(root_pose=bb_pose, env_ids=ids)
-                        env.scene[ball_name].write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
-                env._so101_multibox_empty_slots[color][ids] = sq_slots[perms[:, 3]]
+                color_alias = box_name.removeprefix("box_")
+                for slot_key in (box_name, color_alias):
+                    if slot_key not in env._so101_multibox_empty_slots:
+                        env._so101_multibox_empty_slots[slot_key] = torch.zeros((env.num_envs, 2), device=env.device)
+
+                if f"{box_name}_ball_0" in env.scene.keys():  # noqa: SIM118
+                    perms = torch.argsort(torch.rand(n, len(slots), device=env.device), dim=-1)
+                    placed_slots = 0
+                    for slot_idx in range(min(3, len(slots))):
+                        ball_name = f"{box_name}_ball_{slot_idx}"
+                        if ball_name in env.scene.keys():  # noqa: SIM118
+                            chosen = slots[perms[:, slot_idx]]
+                            bb_pose = b_pose.clone()
+                            bb_pose[:, :2] += chosen
+                            bb_pose[:, 2] += b_wall_t + radii
+                            env.scene[ball_name].write_root_pose_to_sim_index(root_pose=bb_pose, env_ids=ids)
+                            env.scene[ball_name].write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
+                            placed_slots += 1
+                    empty_idx = min(placed_slots, len(slots) - 1)
+                    empty_xy = slots[perms[:, empty_idx]]
+                else:
+                    empty_xy = torch.zeros((n, 2), device=env.device)
+                env._so101_multibox_empty_slots[box_name][ids] = empty_xy
+                env._so101_multibox_empty_slots[color_alias][ids] = empty_xy
 
         # 各環境を「把持スタート」にするか「通常ホームスタート」にするかを確率 grasp_prob で決定
         is_grasped = torch.rand(n, device=env.device) < grasp_prob

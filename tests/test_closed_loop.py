@@ -257,3 +257,49 @@ def test_closed_loop_look_around_reobserves_without_go_home():
     assert skills.look_around_calls == 1
     assert skills.observe_calls == 2
     assert res.completed_placements == 1
+
+
+def test_discover_scene_boxes_supports_arbitrary_boxes():
+    from isaaclab_tutorial.tasks.place_vial.mdp.task import discover_scene_boxes
+
+    class _FakeScene(dict):
+        pass
+
+    scenario = SimpleNamespace(boxes=[SimpleNamespace(id="box_green"), SimpleNamespace(id="box_purple")])
+    env = SimpleNamespace(
+        scene=_FakeScene({"box_green": object(), "box_purple": object(), "box_green_ball_0": object()}),
+        cfg=SimpleNamespace(_scenario=scenario),
+    )
+    assert discover_scene_boxes(env) == ["box_green", "box_purple"]
+
+    # シナリオ無しのレガシーシーンでも任意の box_* を自動検出（*_ball_* は除外）
+    legacy_env = SimpleNamespace(
+        scene=_FakeScene({"box_orange": object(), "box_red": object(), "box_red_ball_0": object()}),
+        cfg=SimpleNamespace(),
+    )
+    assert discover_scene_boxes(legacy_env) == ["box_red", "box_orange"]
+
+
+def test_closed_loop_arbitrary_two_boxes_without_env_var_mutation(monkeypatch):
+    monkeypatch.delenv("SO101_TARGET_BOX", raising=False)
+    skills = _FakeSkills(box_names=("box_green", "box_purple"))
+    planner = ClosedLoopVLMPlanner(skills, mock_vlm=True)  # type: ignore[arg-type]
+    with patch.object(planner, "_resolve_slot_offset", return_value=(0.0, 0.0)):
+        res = planner.run_instruction("put it in box_purple")
+    assert res.status == "done"
+    assert skills.place_calls == [("box_purple", (0.0, 0.0))]
+    import os
+
+    assert "SO101_TARGET_BOX" not in os.environ
+
+
+def test_pick_rejects_far_target_without_snapping():
+    from isaaclab_tutorial.planning import RobotSkills
+
+    skills = object.__new__(RobotSkills)
+    skills.raw_env = SimpleNamespace(_so101_vlm_initialized=True)
+    skills.find_nearest_tabletop_object = lambda xy: ("extra_obj_1", 0.145)  # type: ignore[method-assign]
+    res = RobotSkills.pick(skills, (0.15, 0.02), max_snap_dist=0.085)
+    assert res.ok is False
+    assert res.reason == "no_object_near_target"
+    assert res.details["nearest_object"] == "extra_obj_1"

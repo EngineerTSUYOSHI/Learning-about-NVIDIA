@@ -10,18 +10,19 @@
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 
 from isaaclab_tutorial.tasks.place_vial.mdp.task import (
+    BOX_SHAPES,
     _ball_in_single_box,
     ball_is_holding,
+    discover_scene_boxes,
 )
 
-from .vlm_state_machine import ensure_vlm_state, resolve_active_box
+from .vlm_state_machine import ensure_vlm_state
 
 
 @dataclass
@@ -105,11 +106,7 @@ class RobotSkills:
     def list_remaining_objects_outside_boxes(self) -> list[tuple[str, tuple[float, float]]]:
         """まだどの箱にも入っていない机上オブジェクトの ``(entity_name, (x, y))`` 一覧を返す。"""
         origins = self.raw_env.scene.env_origins[0]
-        _, _, _, _, _ = resolve_active_box(self.raw_env, self.raw_env.scene.env_origins)
-        scene_keys = set(self.raw_env.scene.keys())  # noqa: SIM118
-        box_names = [f"box_{c}" for c in ("red", "blue", "yellow") if f"box_{c}" in scene_keys]
-        if not box_names and "box" in scene_keys:
-            box_names = ["box"]
+        box_names = discover_scene_boxes(self.raw_env)
 
         remaining: list[tuple[str, tuple[float, float]]] = []
         for obj_name in self.list_tabletop_objects():
@@ -120,14 +117,23 @@ class RobotSkills:
         return remaining
 
     def count_objects_in_box(self, box_name: str) -> int:
-        """指定箱の内部に現在入っている物体数（初期ボール＋投入済みオブジェクト）を返す。"""
+        """指定箱の内部に現在入っている物体数（初期ボール＋投入済みオブジェクト）を物理座標で数える。"""
         scene_keys = set(self.raw_env.scene.keys())  # noqa: SIM118
-        initial_count = sum(1 for j in range(3) if f"{box_name}_ball_{j}" in scene_keys)
+        initial_in_box = sum(
+            1
+            for j in range(3)
+            if f"{box_name}_ball_{j}" in scene_keys and self.is_object_in_box(f"{box_name}_ball_{j}", box_name)
+        )
         placed_count = sum(1 for obj_name in self.list_tabletop_objects() if self.is_object_in_box(obj_name, box_name))
-        return initial_count + placed_count
+        return initial_in_box + placed_count
 
     def get_box_capacity(self, box_name: str) -> int:
-        """指定箱の最大収容個数（4スロット箱＝4個）を返す。"""
+        """指定箱のスロット定義に基づく最大収容個数を返す。"""
+        if box_name in self.raw_env.scene.keys():  # noqa: SIM118
+            shape = str(getattr(self.raw_env.scene[box_name].cfg.spawn, "shape", "square"))
+            spec = BOX_SHAPES.get(shape)
+            if spec and "slots" in spec:
+                return len(spec["slots"])  # type: ignore[arg-type]
         return 4
 
     def find_free_slot_offset(self, box_name: str, slot_offsets: tuple[tuple[float, float], ...]) -> tuple[float, float]:
@@ -203,11 +209,28 @@ class RobotSkills:
         grasp_timeout: int = 210,
         lift_timeout: int = 100,
         drop_grace_steps: int = 12,
+        max_snap_dist: float = 0.085,
         simulate_drop_once: bool = False,
     ) -> SkillStatus:
-        """指定座標の対象オブジェクトへ接近（Phase 0）→ RL 把持（Phase 1）→ 垂直持ち上げ（Phase 2）を行う。"""
+        """指定座標の対象オブジェクトへ接近（Phase 0）→ RL 把持（Phase 1）→ 垂直持ち上げ（Phase 2）を行う。
+
+        VLM がアーム本体や何もない場所を指した際に別色の物体へ誤って吸着しないよう、
+        ``max_snap_dist`` [m] 以内に机上オブジェクトが無い場合は ``no_object_near_target`` で失敗を返す。
+        """
         ensure_vlm_state(self.raw_env)
         obj_name, dist_m = self.find_nearest_tabletop_object(target_xy)
+        if dist_m > max_snap_dist:
+            return SkillStatus(
+                ok=False,
+                reason="no_object_near_target",
+                steps=0,
+                details={
+                    "target_xy": target_xy,
+                    "nearest_object": obj_name,
+                    "nearest_dist_m": round(dist_m, 4),
+                    "max_snap_dist_m": max_snap_dist,
+                },
+            )
         self.raw_env._so101_active_object_name = obj_name
 
         arm_ids = self.raw_env._so101_vlm_arm_joint_ids
@@ -244,11 +267,14 @@ class RobotSkills:
                     )
             elif phase == 2:
                 phase2_steps += 1
-                # リカバリ検証用の故意の落下シミュレーション（テスト時のみ）
+                # リカバリ検証用の故意の落下（グリッパーを開いて 15 ステップ進め、実際に机上へ落としてから失敗を返す）
                 if simulate_drop_once and not dropped_injected and phase2_steps == 5:
                     dropped_injected = True
-                    # 強制的にグリッパーを開いて落下させるため Phase 5 を一瞬挟まず直接失敗返却も可だが、物理落下を再現
-                    self.raw_env._so101_vlm_phase[:] = -1
+                    self.raw_env._so101_vlm_phase[:] = 5  # RELEASE: 指を開いて落とす
+                    for _ in range(15):
+                        if not self._step_once():
+                            return SkillStatus(ok=False, reason="sim_stopped", steps=steps, details={"object": obj_name})
+                        steps += 1
                     return SkillStatus(
                         ok=False,
                         reason="dropped_during_lift",
@@ -296,8 +322,8 @@ class RobotSkills:
     ) -> SkillStatus:
         """把持中のオブジェクトを指定箱・指定スロットへ運搬（Phase 3）→ 降下（4）→ 解放（5）→ 退避（6）する。"""
         ensure_vlm_state(self.raw_env)
-        if box_color_or_name and box_color_or_name != "box":
-            os.environ["SO101_TARGET_BOX"] = box_color_or_name.removeprefix("box_")
+        if box_color_or_name:
+            self.raw_env._so101_target_box = box_color_or_name
         self.raw_env._so101_vlm_slot_offset[:, 0] = float(slot_offset[0])
         self.raw_env._so101_vlm_slot_offset[:, 1] = float(slot_offset[1])
         self.raw_env._so101_vlm_phase[:] = 3

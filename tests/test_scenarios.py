@@ -137,3 +137,49 @@ def test_validation_errors():
         resolve_color_rgb("unknown_color_name")
     with pytest.raises(ValueError):
         resolve_color_rgb([1.5, 0.0, 0.0])
+
+
+def test_build_worktable_env_cfg_closed_loop_and_no_global_mutation(tmp_path: Path):
+    from isaaclab_tutorial.tasks.place_vial.config.so101.env_cfg import _ENV_BALL_RADII
+    from isaaclab_tutorial.tasks.place_vial.config.so101.worktable_env_cfg import build_worktable_env_cfg
+
+    before_radii = list(_ENV_BALL_RADII)
+    yml = tmp_path / "two_custom_boxes.yaml"
+    yml.write_text(
+        """
+name: two_custom_boxes
+boxes:
+  - id: box_green
+    color: green
+    shape: square
+    pos: [0.38, 0.12]
+    initial_balls: 0
+  - id: box_purple
+    color: purple
+    shape: circle
+    pos: [0.38, -0.12]
+    initial_balls: 1
+objects:
+  - id: obj_1
+    shape: ball
+    color: blue
+    diameter: 0.04
+    pos_center: [0.25, 0.0]
+""",
+        encoding="utf-8",
+    )
+    sc = load_scenario(yml)
+    cfg = build_worktable_env_cfg(sc, closed_loop=True)
+    # 1. グローバル _ENV_BALL_RADII を書き換えていないこと
+    assert list(_ENV_BALL_RADII) == before_radii
+    assert cfg._so101_default_object_radius == pytest.approx(0.02)
+    # 2. closed_loop=True で自動リセット終了条件および連動報酬が無効化されていること
+    assert cfg.terminations.ball_dropped is None
+    assert cfg.terminations.ball_out_of_bounds is None
+    assert cfg.terminations.time_out is None
+    assert cfg.rewards.ball_lost is None
+    # 3. 任意の箱名（box_green / box_purple）がシーン属性に構築されていること
+    assert hasattr(cfg.scene, "box_green")
+    assert hasattr(cfg.scene, "box_purple")
+    assert hasattr(cfg.scene, "box_purple_ball_0")
+    assert not hasattr(cfg.scene, "box_green_ball_0")
