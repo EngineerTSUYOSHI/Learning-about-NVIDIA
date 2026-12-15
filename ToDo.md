@@ -29,12 +29,12 @@ Python ロジックには触れず、人間・エージェント双方が迷わ�
 
 以降のコード分割・再設計でデグレを起こさないための軽量テスト（GPU / Isaac Lab 不要、`pytest` で数秒）を追加する。
 
-- [ ] **2-1. `tests/test_vlm_hybrid.py` の新規作成**
+- [x] **2-1. `tests/test_vlm_hybrid.py` の新規作成**
   - VLM 応答 JSON パース（ボール bbox 検出・空きスロット判定・対象箱選択＋`none` 拒否）
   - ピンホールカメラ逆投影（ピクセル座標 ↔ ローカル XY 座標）と箱内外誤検出ガード
   - `resolve_target_box_color`（英語・漢字・ひらがな・自然文フォールバック）
   - スロットオフセット計算（`square` / `rectangle` / `circle`）と高さ計算（`compute_pregrasp_z` / `compute_safe_lift_z`）
-- [ ] **2-2. 既存テスト含めた全 CPU テストのグリーン確認**
+- [x] **2-2. 既存テスト含めた全 CPU テストのグリーン確認**
   - `uv run python -m pytest tests/test_vlm_hybrid.py tests/test_bimanual_teleop.py -v` が通ることを確認する。
 
 **完了条件 (DoD)**: GPU なしで主要ロジックの単体テストが 100% パスすること。
