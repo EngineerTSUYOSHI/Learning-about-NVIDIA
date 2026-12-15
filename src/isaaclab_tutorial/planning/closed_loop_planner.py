@@ -1,0 +1,367 @@
+"""クローズドループ VLM プランナー＆モニタリングループ（Phase 5-2）。
+
+1. ``go_home()`` → ``observe()`` で机上全体を撮影
+2. VLM が「次に掴む対象（位置）・投入先の箱・完了/拒否」を判断
+3. ``pick(target_xy)`` → 失敗時は ``go_home()`` → ``observe()`` で現在位置を再認識して自動リトライ（上限付き）
+4. ``place(target_box, slot_offset)`` → 運搬中落下時も自動リトライ
+5. 完了確認（物理判定＋複数物体時は次ステップへ継続）
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Any
+
+from isaaclab_tutorial.perception import (
+    SLOT_OFFSETS,
+    SLOT_OFFSETS_BY_SHAPE,
+    ask_local_vlm_empty_slot,
+    ask_local_vlm_plan_step,
+    get_overhead_camera_params,
+    resolve_target_box_color,
+)
+
+from .skills import RobotSkills
+from .vlm_state_machine import resolve_active_box
+
+
+@dataclass
+class PlannerResult:
+    """1 ユーザー指示に対するクローズドループ実行結果。"""
+
+    status: str  # "done" | "rejected" | "failed" | "stopped"
+    reason: str
+    completed_placements: int = 0
+    retries: int = 0
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+
+class ClosedLoopVLMPlanner:
+    """VLM 状況判断・原子スキル実行・失敗時リカバリを統合するクローズドループ実行器。"""
+
+    def __init__(
+        self,
+        skills: RobotSkills,
+        *,
+        vlm_url: str = "http://localhost:11434/api/chat",
+        vlm_model: str = "gemma4:12b",
+        mock_vlm: bool = False,
+        max_retries: int = 3,
+        max_placements: int = 4,
+        simulate_drop_once: bool = False,
+    ) -> None:
+        self.skills = skills
+        self.vlm_url = vlm_url
+        self.vlm_model = vlm_model
+        self.mock_vlm = mock_vlm
+        self.max_retries = max_retries
+        self.max_placements = max_placements
+        self._simulate_drop_remaining = simulate_drop_once
+
+    def _collect_available_boxes(self) -> list[tuple[str, str]]:
+        """シーン内に存在する箱の ``(entity_name, color_label)`` 一覧を返す。"""
+        env = self.skills.raw_env
+        scene_keys = set(env.scene.keys())  # noqa: SIM118
+        boxes: list[tuple[str, str]] = []
+        for color in ("red", "blue", "yellow"):
+            name = f"box_{color}"
+            if name in scene_keys:
+                boxes.append((name, color))
+        if not boxes and "box" in scene_keys:
+            boxes.append(("box", "tabletop box"))
+        return boxes
+
+    def _mock_plan_step(self, instruction: str, completed_count: int) -> dict[str, Any]:
+        """``--mock_vlm`` 時の決定論的プランナー（CPU テスト・オフライン検証用）。"""
+        available_boxes = self._collect_available_boxes()
+        box_ids = [b[0] for b in available_boxes]
+        if len(box_ids) > 1:
+            try:
+                color = resolve_target_box_color(instruction)
+            except ValueError as err:
+                return {"action": "reject", "target_box": None, "target_xy": None, "reason": str(err)}
+            target_box = f"box_{color}" if f"box_{color}" in box_ids else box_ids[0]
+        else:
+            # 単箱時でも明らかに存在しない色を要求されたら拒否する
+            if any(bad in instruction for bad in ("緑の箱", "紫の箱", "存在しない")):
+                return {
+                    "action": "reject",
+                    "target_box": None,
+                    "target_xy": None,
+                    "reason": "指定された箱はシーンに存在しません。",
+                }
+            target_box = box_ids[0]
+
+        remaining = self.skills.list_remaining_objects_outside_boxes()
+        if not remaining:
+            return {"action": "done", "target_box": None, "target_xy": None, "reason": "すべての対象オブジェクトが箱に入りました。"}
+        # 「全部 / all」指示でなければ 1 個配置完了時点で終了
+        wants_all = any(tok in instruction.lower() for tok in ("全部", "すべて", "全て", "all", "両方"))
+        if completed_count >= 1 and not wants_all:
+            return {"action": "done", "target_box": None, "target_xy": None, "reason": "指定された投入が完了しました。"}
+
+        obj_name, xy = remaining[0]
+        return {
+            "action": "pick_and_place",
+            "target_box": target_box,
+            "target_xy": xy,
+            "reason": f"モック計画: {obj_name} を {target_box} へ投入します。",
+        }
+
+    def _resolve_slot_offset(self, rgb: Any, target_box: str) -> tuple[float, float]:
+        """対象箱の空きスロットオフセット ``(dx, dy)`` を解決する（空トレイなら中央 ``(0, 0)``）。"""
+        env = self.skills.raw_env
+        if target_box != "box":
+            os.environ["SO101_TARGET_BOX"] = target_box.removeprefix("box_")
+        box_name, box_color_key, box_local, (box_shape, box_size_x, box_size_y, box_height), _ = resolve_active_box(
+            env, env.scene.env_origins
+        )
+        has_initial_balls = f"{box_name}_ball_0" in env.scene.keys()  # noqa: SIM118
+        if not has_initial_balls:
+            # 空トレイ／複数オブジェクト投入時は4スロットへ分散配置（単体ナット・ねじは中央(0,0)）
+            if len(self.skills.list_tabletop_objects()) > 1:
+                slot_table = SLOT_OFFSETS_BY_SHAPE.get(box_shape, SLOT_OFFSETS)
+                return self.skills.find_free_slot_offset(box_name, tuple(slot_table.values()))
+            return (0.0, 0.0)
+
+        # デフォルト（環境が知っている正解スロット）
+        if box_color_key is not None and hasattr(env, "_so101_multibox_empty_slots"):
+            default_t = env._so101_multibox_empty_slots[box_color_key][0]
+            default_offset = (float(default_t[0]), float(default_t[1]))
+        elif hasattr(env, "_so101_empty_slot_offset"):
+            default_t = env._so101_empty_slot_offset[0]
+            default_offset = (float(default_t[0]), float(default_t[1]))
+        else:
+            default_offset = (0.0, 0.0)
+
+        if self.mock_vlm:
+            return default_offset
+
+        cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
+        try:
+            slot_key = ask_local_vlm_empty_slot(
+                rgb,
+                box_local_xy=(float(box_local[0, 0]), float(box_local[0, 1])),
+                cam_pos=cam_pos,
+                focal_length=focal_length,
+                horizontal_aperture=horizontal_aperture,
+                vlm_url=self.vlm_url,
+                vlm_model=self.vlm_model,
+                box_shape=box_shape,
+                box_size_x=box_size_x,
+                box_size_y=box_size_y,
+                box_height=box_height,
+                box_color_key=box_color_key,
+            )
+            slot_table = SLOT_OFFSETS_BY_SHAPE.get(box_shape, SLOT_OFFSETS)
+            dx, dy = slot_table[slot_key]
+            print(f"[ClosedLoop] 空きスロット判定: {box_name} -> {slot_key} ({dx:+.3f}, {dy:+.3f})")
+            return (dx, dy)
+        except Exception as err:
+            print(f"[ClosedLoop] 空きスロット判定失敗のため環境既定値を使用: {err}")
+            return default_offset
+
+    def run_instruction(self, instruction: str) -> PlannerResult:
+        """ユーザー指示をクローズドループで計画・実行・リカバリ・完了確認する。"""
+        retries = 0
+        completed = 0
+        looked_around = False
+        skip_next_go_home = False
+        history: list[dict[str, Any]] = []
+        max_cycles = self.max_placements + self.max_retries + 3
+
+        for cycle in range(max_cycles):
+            if not skip_next_go_home:
+                home_res = self.skills.go_home()
+                if not home_res.ok:
+                    return PlannerResult(
+                        status="stopped",
+                        reason=home_res.reason,
+                        completed_placements=completed,
+                        retries=retries,
+                        history=history,
+                    )
+            skip_next_go_home = False
+
+            rgb = self.skills.observe()
+
+            if self.mock_vlm:
+                decision = self._mock_plan_step(instruction, completed)
+            else:
+                available_boxes = self._collect_available_boxes()
+                env = self.skills.raw_env
+                cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
+                _, _, _, _, footprints = resolve_active_box(env, env.scene.env_origins)
+                try:
+                    decision = ask_local_vlm_plan_step(
+                        rgb,
+                        instruction=instruction,
+                        available_boxes=available_boxes,
+                        cam_pos=cam_pos,
+                        focal_length=focal_length,
+                        horizontal_aperture=horizontal_aperture,
+                        vlm_url=self.vlm_url,
+                        vlm_model=self.vlm_model,
+                        exclude_boxes=footprints,
+                        completed_count=completed,
+                    )
+                except Exception as err:
+                    print(f"[ClosedLoop] VLM計画失敗のためモックフォールバック判定を使用: {err}")
+                    decision = self._mock_plan_step(instruction, completed)
+
+            action = decision["action"]
+            reason = decision["reason"]
+            history.append({"cycle": cycle, "decision": decision})
+            print(f"[ClosedLoop] cycle={cycle + 1} action={action} reason={reason}")
+
+            if action == "look_around":
+                if not looked_around:
+                    looked_around = True
+                    print(f"[ClosedLoop] アームを横へ避けて死角を再確認します ({reason})")
+                    look_res = self.skills.look_around()
+                    if not look_res.ok:
+                        return PlannerResult("stopped", look_res.reason, completed, retries, history)
+                    skip_next_go_home = True
+                    continue
+                if completed > 0:
+                    return PlannerResult(
+                        status="done",
+                        reason=f"{completed} 個の投入を完了しました。",
+                        completed_placements=completed,
+                        retries=retries,
+                        history=history,
+                    )
+                return PlannerResult(
+                    status="rejected",
+                    reason=f"アームを退避して再確認しましたが、対象が見つかりませんでした（{reason}）",
+                    completed_placements=completed,
+                    retries=retries,
+                    history=history,
+                )
+
+            if action == "reject":
+                # ユーザーが「アームの下」等と明示している場合は1回だけアームを退避して再確認する
+                if not looked_around and any(k in instruction for k in ("アームの下", "アームの陰", "隠れ", "探して")):
+                    looked_around = True
+                    print("[ClosedLoop] アーム直下の確認指示を検知 -> アームを横へ避けて再確認します")
+                    look_res = self.skills.look_around()
+                    if not look_res.ok:
+                        return PlannerResult("stopped", look_res.reason, completed, retries, history)
+                    skip_next_go_home = True
+                    continue
+                return PlannerResult(
+                    status="rejected",
+                    reason=reason,
+                    completed_placements=completed,
+                    retries=retries,
+                    history=history,
+                )
+            if action == "done":
+                return PlannerResult(
+                    status="done",
+                    reason=reason,
+                    completed_placements=completed,
+                    retries=retries,
+                    history=history,
+                )
+
+            target_box = decision["target_box"]
+            target_xy = decision["target_xy"]
+
+            # 満杯ガード: 対象箱がすでに収容上限に達している場合は無理に投入しない
+            if self.skills.count_objects_in_box(target_box) >= self.skills.get_box_capacity(target_box):
+                msg = f"対象箱（{target_box}）はすでに満杯のため、これ以上入れられません。"
+                print(f"[ClosedLoop] {msg}")
+                return PlannerResult(
+                    status="done" if completed > 0 else "rejected",
+                    reason=msg,
+                    completed_placements=completed,
+                    retries=retries,
+                    history=history,
+                )
+            inject_drop = self._simulate_drop_remaining
+            self._simulate_drop_remaining = False
+
+            pick_res = self.skills.pick(target_xy, simulate_drop_once=inject_drop)
+            history.append({"cycle": cycle, "pick": pick_res.__dict__})
+            if not pick_res.ok:
+                if pick_res.reason == "sim_stopped":
+                    return PlannerResult("stopped", "sim_stopped", completed, retries, history)
+                retries += 1
+                print(
+                    f"[リカバリ {retries}/{self.max_retries}] 把持/持ち上げ失敗 ({pick_res.reason}) "
+                    "-> ホーム復帰して再認識・リトライします"
+                )
+                if retries > self.max_retries:
+                    return PlannerResult(
+                        status="failed",
+                        reason=f"リトライ上限超過 ({pick_res.reason})",
+                        completed_placements=completed,
+                        retries=retries,
+                        history=history,
+                    )
+                continue
+
+            slot_offset = self._resolve_slot_offset(rgb, target_box)
+            place_res = self.skills.place(target_box, slot_offset)
+            history.append({"cycle": cycle, "place": place_res.__dict__})
+            if not place_res.ok:
+                if place_res.reason == "sim_stopped":
+                    return PlannerResult("stopped", "sim_stopped", completed, retries, history)
+                retries += 1
+                print(
+                    f"[リカバリ {retries}/{self.max_retries}] 運搬/投入失敗 ({place_res.reason}) "
+                    "-> ホーム復帰して再認識・リトライします"
+                )
+                if retries > self.max_retries:
+                    return PlannerResult(
+                        status="failed",
+                        reason=f"リトライ上限超過 ({place_res.reason})",
+                        completed_placements=completed,
+                        retries=retries,
+                        history=history,
+                    )
+                continue
+
+            picked_obj = str(pick_res.details.get("object", "ball"))
+            in_box = self.skills.is_object_in_box(picked_obj, target_box)
+            history.append({"cycle": cycle, "verified_in_box": in_box, "object": picked_obj, "box": target_box})
+            if in_box:
+                completed += 1
+                print(f"[ClosedLoop] 投入確認 OK: {picked_obj} -> {target_box} (累計完了={completed})")
+            else:
+                retries += 1
+                print(
+                    f"[リカバリ {retries}/{self.max_retries}] 投入確認で {picked_obj} が {target_box} 外に検出されました "
+                    "-> 再認識してリトライします"
+                )
+                if retries > self.max_retries:
+                    return PlannerResult(
+                        status="failed",
+                        reason="投入確認失敗（リトライ上限超過）",
+                        completed_placements=completed,
+                        retries=retries,
+                        history=history,
+                    )
+                continue
+
+            # 単体指示かつ机上残りがなければ即完了（不要な追加 VLM 問い合わせを省く）
+            remaining = self.skills.list_remaining_objects_outside_boxes()
+            if not remaining or completed >= self.max_placements:
+                self.skills.go_home()
+                return PlannerResult(
+                    status="done",
+                    reason=f"{completed} 個の投入を完了しました。",
+                    completed_placements=completed,
+                    retries=retries,
+                    history=history,
+                )
+
+        return PlannerResult(
+            status="done" if completed > 0 else "failed",
+            reason=f"最大サイクル到達（完了={completed}, リトライ={retries}）",
+            completed_placements=completed,
+            retries=retries,
+            history=history,
+        )

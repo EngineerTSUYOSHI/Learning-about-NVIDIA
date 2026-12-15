@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from isaaclab.managers import SceneEntityCfg
+from isaaclab.managers import ManagerTermBase, SceneEntityCfg
 
 from .progress import ball_place_progress
 from .task import jaw_contacts
@@ -42,3 +42,27 @@ def jaw_contact_flags(env: ManagerBasedRLEnv) -> torch.Tensor:
     """固定爪・可動爪・両爪同時接触の特権観測フラグ（Critic用）。"""
     fixed, moving = jaw_contacts(env)
     return torch.stack((fixed, moving, fixed & moving), dim=-1).float()
+
+
+class active_object_state_b(ManagerTermBase):
+    """現在の把持対象（``env._so101_active_object_name``、既定 ``"ball"``）のロボット基準13次元状態を返す。"""
+
+    def __init__(self, cfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        from isaaclab_tasks.core.lift.mdp import body_state_b
+
+        self._body_state_b = body_state_b(cfg, env)
+        self._cfg_cache: dict[str, SceneEntityCfg] = {}
+
+    def __call__(self, env: ManagerBasedRLEnv, base_asset_cfg: SceneEntityCfg, include_vel: bool = True) -> torch.Tensor:
+        active_name = getattr(env, "_so101_active_object_name", "ball")
+        if active_name not in self._cfg_cache:
+            cfg = SceneEntityCfg(active_name)
+            cfg.resolve(env.scene)
+            self._cfg_cache[active_name] = cfg
+        return self._body_state_b(
+            env,
+            body_asset_cfg=self._cfg_cache[active_name],
+            base_asset_cfg=base_asset_cfg,
+            include_vel=include_vel,
+        )

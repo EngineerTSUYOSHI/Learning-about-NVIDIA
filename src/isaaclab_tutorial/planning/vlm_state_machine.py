@@ -29,6 +29,7 @@ from isaaclab_tutorial.perception.vlm_client import (
 from isaaclab_tutorial.tasks.place_vial.mdp.task import (
     BOX_HEIGHT,
     BOX_SIZE,
+    active_target_object,
     ball_height,
     ball_is_holding,
     ball_lift_min_height,
@@ -118,14 +119,15 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
     box_name, box_color_key, box_local, (box_shape, box_size_x, box_size_y, box_height), all_box_footprints = (
         resolve_active_box(env, origins)
     )
-    ball_local = env.scene["ball"].data.root_pos_w.torch - origins
+    ball_local = active_target_object(env).data.root_pos_w.torch - origins
+    external_control = bool(getattr(env, "_so101_vlm_external_control", False))
 
     # 0. 把持中の接触状態を乱さないよう、アームがホーム姿勢にある開始時点でFKテーブルを事前構築しておく
     if env._so101_vlm_fk_table is None:
         env._so101_vlm_fk_table = calibrate_fk_table(env)
 
-    # 1. エピソード開始直後（アームがまだホーム姿勢で机上を隠していない時）に全体カメラでボール位置と空きスロットを記憶する
-    if (env.episode_length_buf >= 1).any() and not env._so101_vlm_queried.all():
+    # 1. エピソード開始直後（外部クローズドループ制御でない場合のみ）に全体カメラでボール位置と空きスロットを記憶する
+    if not external_control and (env.episode_length_buf >= 1).any() and not env._so101_vlm_queried.all():
         vlm_mode = os.environ.get("SO101_VLM_MODE", "auto").lower()
         vlm_url = os.environ.get("SO101_VLM_URL", "http://localhost:11434/api/chat")
         vlm_model = os.environ.get("SO101_VLM_MODEL", "gemma4:12b")
@@ -231,6 +233,22 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
     current_arm_q = env.scene["robot"].data.joint_pos.torch[:, arm_joint_ids]
     current_wrist_roll = current_arm_q[:, 4]
 
+    # Phase -2: LOOK_AROUND（アームを横へ大きく避けて直下の死角を俯瞰カメラで確認する姿勢）
+    in_look = phase == -2
+    if in_look.any():
+        look_arm_q = torch.tensor([1.15, -1.35, 1.25, 0.80, -0.8044], device=env.device).unsqueeze(0).expand_as(current_arm_q)
+        env._so101_vlm_target_q = torch.where(in_look.unsqueeze(-1), look_arm_q, env._so101_vlm_target_q)
+        env._so101_vlm_phase_timer = torch.where(in_look, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer)
+
+    # Phase -1: GO_HOME（クローズドループの observe() 前にホーム姿勢へ退避）
+    in_home = phase == -1
+    if in_home.any():
+        from isaaclab_tutorial.tasks.place_vial.config.so101.env_cfg import WORKSHOP_INITIAL_JOINT_POSITION
+
+        home_arm_q = torch.tensor(WORKSHOP_INITIAL_JOINT_POSITION[:5], device=env.device).unsqueeze(0).expand_as(current_arm_q)
+        env._so101_vlm_target_q = torch.where(in_home.unsqueeze(-1), home_arm_q, env._so101_vlm_target_q)
+        env._so101_vlm_phase_timer = torch.where(in_home, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer)
+
     # Phase 0: 関数によるボール真上（プレグラスプ位置）への接近移動
     in_phase0 = phase == 0
     if in_phase0.any():
@@ -309,7 +327,7 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
             in_phase3, env._so101_vlm_phase_timer + 1, env._so101_vlm_phase_timer
         )
         xy_dist = torch.linalg.vector_norm(tcp_local[:, :2] - target_xy_local, dim=-1)
-        ball_xy_speed = torch.linalg.vector_norm(env.scene["ball"].data.root_lin_vel_w.torch[:, :2], dim=-1)
+        ball_xy_speed = torch.linalg.vector_norm(active_target_object(env).data.root_lin_vel_w.torch[:, :2], dim=-1)
         aligned_and_calm = in_phase3 & (
             ((xy_dist < 0.015) & (ball_xy_speed < 0.06))
             | ((env._so101_vlm_phase_timer >= 90) & (xy_dist < 0.045) & (ball_xy_speed < 0.08))

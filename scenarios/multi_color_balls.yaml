@@ -12,27 +12,26 @@ boxes:
     height: 0.05
     wall_thickness: 0.006
     pos: [0.35, -0.13, 0.035]
-    initial_balls: 3
-    initial_ball_color: white
+    initial_balls: 0
 
 objects:
   - id: ball_red
     shape: ball
     color: red
     diameter: 0.05
-    pos_center: [0.24, 0.08]
+    pos_center: [0.25, 0.15]
     pos_noise: [0.015, 0.015]
 
   - id: ball_blue
     shape: ball
     color: blue
     diameter: 0.05
-    pos_center: [0.24, 0.00]
+    pos_center: [0.33, 0.07]
     pos_noise: [0.015, 0.015]
 
   - id: ball_yellow
     shape: ball
     color: yellow
     diameter: 0.05
-    pos_center: [0.31, 0.05]
+    pos_center: [0.24, 0.06]
     pos_noise: [0.015, 0.015]

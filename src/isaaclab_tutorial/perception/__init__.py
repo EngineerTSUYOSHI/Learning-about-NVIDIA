@@ -8,8 +8,10 @@ from .vlm_client import (
     TARGET_BOX_ALIASES,
     ask_local_vlm_ball_position,
     ask_local_vlm_empty_slot,
+    ask_local_vlm_plan_step,
     ask_local_vlm_target_box,
     parse_empty_slot_response,
+    parse_plan_step_response,
     resolve_target_box_color,
 )
 
@@ -20,9 +22,11 @@ __all__ = [
     "TARGET_BOX_ALIASES",
     "ask_local_vlm_ball_position",
     "ask_local_vlm_empty_slot",
+    "ask_local_vlm_plan_step",
     "ask_local_vlm_target_box",
     "crop_and_annotate_box_image",
     "get_overhead_camera_params",
     "parse_empty_slot_response",
+    "parse_plan_step_response",
     "resolve_target_box_color",
 ]

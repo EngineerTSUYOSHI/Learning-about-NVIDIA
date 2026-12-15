@@ -12,8 +12,7 @@ boxes:
     height: 0.05
     wall_thickness: 0.006
     pos: [0.35, -0.13, 0.035]
-    initial_balls: 3
-    initial_ball_color: white
+    initial_balls: 0
 
 objects:
   - id: ball_1

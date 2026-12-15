@@ -1,4 +1,4 @@
-.PHONY: help test scenarios vlm vlm-scenario vlm-video vlm-single play-latest eval-latest
+.PHONY: help test scenarios vlm vlm-scenario vlm-agent vlm-video vlm-single play-latest eval-latest
 
 CHECKPOINT ?= models/model_latest.pt
 VLM_MODEL ?= gemma4:12b
@@ -15,6 +15,7 @@ help:
 	@echo "  make scenarios                            : 利用可能なYAMLシナリオ一覧を表示"
 	@echo "  make vlm                                  : 3箱VLM対話実行 (gemma4:12b + Newton GUI)"
 	@echo "  make vlm-scenario SCENARIO=nut            : 任意シナリオでVLM実行 (nut/screw/shapes_cube等)"
+	@echo "  make vlm-agent SCENARIO=three_color_boxes : クローズドループVLM実行（失敗時自動リカバリ付）"
 	@echo "  make vlm-video                            : 3箱VLM対話実行 + 動画録画 (outputs/vlm_videos)"
 	@echo "  make vlm-single BOX_SHAPE=rectangle       : 単箱VLM実行 (square/rectangle/circle)"
 	@echo "  make play-latest SHAPE=cube               : 最新RLモデルをGUI再生 (ball/cube/cylinder)"
@@ -22,7 +23,7 @@ help:
 	@echo "詳細は docs/RUNBOOK.md を参照してください。"
 
 test:
-	uv run python -m pytest tests/test_scenarios.py tests/test_vlm_hybrid.py tests/test_bimanual_teleop.py -v
+	uv run python -m pytest tests/test_closed_loop.py tests/test_scenarios.py tests/test_vlm_hybrid.py tests/test_bimanual_teleop.py -v
 
 scenarios:
 	uv run python scripts/vlm_pick_and_place.py --list_scenarios
@@ -32,6 +33,16 @@ vlm-scenario:
 		--scenario $(SCENARIO) \
 		--checkpoint $(CHECKPOINT) \
 		--vlm_model $(VLM_MODEL) \
+		--episodes $(EPISODES) \
+		--visualizer newton \
+		presets=newton_mjwarp,newton_renderer
+
+vlm-agent:
+	uv run python scripts/vlm_pick_and_place.py \
+		--scenario $(SCENARIO) \
+		--checkpoint $(CHECKPOINT) \
+		--vlm_model $(VLM_MODEL) \
+		--closed_loop \
 		--episodes $(EPISODES) \
 		--visualizer newton \
 		presets=newton_mjwarp,newton_renderer

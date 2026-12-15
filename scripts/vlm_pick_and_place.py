@@ -53,6 +53,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="各エピソード開始前にターミナルから投入先の箱の色を対話指示する",
     )
+    parser.add_argument(
+        "--closed_loop",
+        action="store_true",
+        help="Phase 5 クローズドループモード（VLM状況判断→原子スキル実行→失敗時自動リカバリ→完了確認）を有効化する",
+    )
+    parser.add_argument(
+        "--instruction",
+        type=str,
+        default=None,
+        help="クローズドループ実行時の自然文指示（未指定時は対話入力。例: '赤いボールを箱に入れて'）",
+    )
+    parser.add_argument("--max_retries", type=int, default=3, help="クローズドループ実行時の失敗リトライ上限回数")
+    parser.add_argument(
+        "--simulate_drop",
+        action="store_true",
+        help="リカバリ検証用: 初回把持直後に故意に落下させて自動リトライ動作を確認する",
+    )
     parser.add_argument("--mock_vlm", action="store_true", help="VLMを呼ばず、環境が把握している空きスロットで動作テストする")
     parser.add_argument("--episodes", type=int, default=5, help="テストするエピソード数")
     parser.add_argument("--video", action="store_true", default=False, help="推論実行時の動画を録画する")
@@ -244,6 +261,55 @@ def main(argv: list[str] | None = None) -> int:
                         return resolve_target_box_color(instruction), "フォールバック判定"
                     except ValueError:
                         return None, f"VLM接続に失敗し、指示から箱を特定できませんでした: {err}"
+
+            if args.closed_loop:
+                from isaaclab_tutorial.planning import ClosedLoopVLMPlanner, RobotSkills
+
+                skills = RobotSkills(vec_env, raw_env, policy)
+                planner = ClosedLoopVLMPlanner(
+                    skills,
+                    vlm_url=args.vlm_url,
+                    vlm_model=args.vlm_model,
+                    mock_vlm=args.mock_vlm,
+                    max_retries=args.max_retries,
+                    simulate_drop_once=args.simulate_drop,
+                )
+                for ep in range(args.episodes):
+                    skills.reset_episode()
+                    _render_initial_frames(raw_env, num_frames=5)
+                    if not raw_env.sim.is_running():
+                        break
+
+                    while True:
+                        if args.instruction:
+                            instruction = args.instruction
+                        else:
+                            user_in = _prompt_while_rendering(
+                                raw_env,
+                                f"\n[クローズドループ {ep + 1}/{args.episodes}] 指示を自由に入力してください（例: 赤い箱にいれて / 全部箱に入れて、qで終了）> ",
+                            )
+                            if user_in is None:
+                                return 0
+                            if not user_in:
+                                continue
+                            if user_in.lower() in ("q", "quit", "exit"):
+                                print("終了します。")
+                                return 0
+                            instruction = user_in
+
+                        print(f"\n=== エピソード {ep + 1}/{args.episodes} クローズドループ開始 (指示: {instruction}) ===")
+                        result = planner.run_instruction(instruction)
+                        print(
+                            f"=== エピソード {ep + 1} 結果: status={result.status} "
+                            f"(完了={result.completed_placements}, リトライ={result.retries}, 理由={result.reason}) ==="
+                        )
+                        if result.status == "rejected" and not args.instruction:
+                            print(f"[再指示のお願い] {result.reason}")
+                            continue
+                        if result.status == "stopped":
+                            return 0
+                        break
+                return 0
 
             for ep in range(args.episodes):
                 vec_env.reset()

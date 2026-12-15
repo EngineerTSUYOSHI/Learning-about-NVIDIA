@@ -1,0 +1,339 @@
+"""ロボット原子スキル（Tools）インターフェース（Phase 5-1）。
+
+クローズドループ VLM プランナーから呼び出される 4 つの基本スキルを提供する:
+  - ``go_home()``: ホーム姿勢へ退避し、俯瞰カメラの視界をクリアにする
+  - ``observe()``: 俯瞰カメラから最新 RGB フレームを取得する
+  - ``pick(target_xy)``: 関数接近（Phase 0）→ RL 把持（Phase 1）→ 垂直持ち上げ（Phase 2）を実行し、把持成否を返す
+  - ``place(box_name, slot_offset)``: 水平運搬（Phase 3）→ 降下（Phase 4）→ リリース（Phase 5）→ 退避（Phase 6）を実行し、落下検知と成否を返す
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+
+from isaaclab_tutorial.tasks.place_vial.mdp.task import (
+    _ball_in_single_box,
+    ball_is_holding,
+)
+
+from .vlm_state_machine import ensure_vlm_state, resolve_active_box
+
+
+@dataclass
+class SkillStatus:
+    """原子スキルの実行結果。"""
+
+    ok: bool
+    reason: str
+    steps: int = 0
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+class RobotSkills:
+    """Isaac Lab 環境と RL ポリシーをラップする原子スキル実行器。"""
+
+    def __init__(self, vec_env: Any, raw_env: Any, policy: Any) -> None:
+        self.vec_env = vec_env
+        self.raw_env = raw_env
+        self.policy = policy
+        self.obs: Any = None
+        self.total_steps: int = 0
+        # 外部クローズドループ制御モードを有効化（step 0 の自動ワンショット VLM 問い合わせを停止）
+        self.raw_env._so101_vlm_external_control = True
+        ensure_vlm_state(self.raw_env)
+
+    def reset_episode(self) -> None:
+        """環境をリセットして初期観測を取得する。"""
+        self.raw_env._so101_active_object_name = "ball"
+        self.vec_env.reset()
+        self.obs = self.vec_env.get_observations()
+        self.raw_env._so101_vlm_external_control = True
+        self.raw_env._so101_vlm_queried[:] = True
+        self.raw_env._so101_vlm_phase[:] = -1  # 開始時はホーム姿勢維持
+        self.total_steps = 0
+
+    def _step_once(self) -> bool:
+        """1 制御ステップ（30 Hz）進める。シミュレータ終了時は False を返す。"""
+        if not self.raw_env.sim.is_running():
+            return False
+        if self.obs is None:
+            self.obs = self.vec_env.get_observations()
+        with torch.inference_mode():
+            actions = self.policy(self.obs)
+        # クローズドループ実行中はエピソード時間切れによる勝手なリセットを防ぐ
+        if hasattr(self.raw_env, "episode_length_buf") and hasattr(self.raw_env, "max_episode_length"):
+            if int(self.raw_env.episode_length_buf[0].item()) >= int(self.raw_env.max_episode_length) - 2:
+                self.raw_env.episode_length_buf[:] = 1
+        self.obs, _, _, _ = self.vec_env.step(actions)
+        self.total_steps += 1
+        return True
+
+    def list_tabletop_objects(self) -> list[str]:
+        """シーン内の把持対象オブジェクト名（``ball`` と ``extra_obj_*``）を返す。"""
+        keys = set(self.raw_env.scene.keys())  # noqa: SIM118
+        names = ["ball"] if "ball" in keys else []
+        extras = sorted(k for k in keys if k.startswith("extra_obj_"))
+        return names + extras
+
+    def find_nearest_tabletop_object(self, target_xy: tuple[float, float]) -> tuple[str, float]:
+        """指定したローカル XY に最も近い机上オブジェクト名と距離 [m] を返す。"""
+        origins = self.raw_env.scene.env_origins[0]
+        best_name = "ball"
+        best_dist = float("inf")
+        for name in self.list_tabletop_objects():
+            pos = self.raw_env.scene[name].data.root_pos_w.torch[0] - origins
+            d = math.hypot(float(pos[0]) - target_xy[0], float(pos[1]) - target_xy[1])
+            if d < best_dist:
+                best_dist = d
+                best_name = name
+        return best_name, best_dist
+
+    def is_object_in_box(self, object_name: str, box_name: str) -> bool:
+        """指定オブジェクトが指定箱の内部に入っているかを物理座標で判定する。"""
+        prev = getattr(self.raw_env, "_so101_active_object_name", "ball")
+        try:
+            self.raw_env._so101_active_object_name = object_name
+            return bool(_ball_in_single_box(self.raw_env, box_name)[0].item())
+        finally:
+            self.raw_env._so101_active_object_name = prev
+
+    def list_remaining_objects_outside_boxes(self) -> list[tuple[str, tuple[float, float]]]:
+        """まだどの箱にも入っていない机上オブジェクトの ``(entity_name, (x, y))`` 一覧を返す。"""
+        origins = self.raw_env.scene.env_origins[0]
+        _, _, _, _, _ = resolve_active_box(self.raw_env, self.raw_env.scene.env_origins)
+        scene_keys = set(self.raw_env.scene.keys())  # noqa: SIM118
+        box_names = [f"box_{c}" for c in ("red", "blue", "yellow") if f"box_{c}" in scene_keys]
+        if not box_names and "box" in scene_keys:
+            box_names = ["box"]
+
+        remaining: list[tuple[str, tuple[float, float]]] = []
+        for obj_name in self.list_tabletop_objects():
+            if any(self.is_object_in_box(obj_name, bname) for bname in box_names):
+                continue
+            pos = self.raw_env.scene[obj_name].data.root_pos_w.torch[0] - origins
+            remaining.append((obj_name, (float(pos[0]), float(pos[1]))))
+        return remaining
+
+    def count_objects_in_box(self, box_name: str) -> int:
+        """指定箱の内部に現在入っている物体数（初期ボール＋投入済みオブジェクト）を返す。"""
+        scene_keys = set(self.raw_env.scene.keys())  # noqa: SIM118
+        initial_count = sum(1 for j in range(3) if f"{box_name}_ball_{j}" in scene_keys)
+        placed_count = sum(1 for obj_name in self.list_tabletop_objects() if self.is_object_in_box(obj_name, box_name))
+        return initial_count + placed_count
+
+    def get_box_capacity(self, box_name: str) -> int:
+        """指定箱の最大収容個数（4スロット箱＝4個）を返す。"""
+        return 4
+
+    def find_free_slot_offset(self, box_name: str, slot_offsets: tuple[tuple[float, float], ...]) -> tuple[float, float]:
+        """空トレイ／複数投入時に、すでに物体があるスロットを避けて空いているスロットの ``(dx, dy)`` を返す。"""
+        origins = self.raw_env.scene.env_origins[0]
+        box_xy = (self.raw_env.scene[box_name].data.root_pos_w.torch[0] - origins)[:2]
+        occupied_xy: list[tuple[float, float]] = []
+        for obj_name in self.list_tabletop_objects():
+            if self.is_object_in_box(obj_name, box_name):
+                p = (self.raw_env.scene[obj_name].data.root_pos_w.torch[0] - origins)[:2]
+                occupied_xy.append((float(p[0] - box_xy[0]), float(p[1] - box_xy[1])))
+        for dx, dy in slot_offsets:
+            if all(math.hypot(dx - ox, dy - oy) > 0.032 for ox, oy in occupied_xy):
+                return (dx, dy)
+        return slot_offsets[0]
+
+    def look_around(self, max_steps: int = 60) -> SkillStatus:
+        """アームを横へ大きく退避させ、アーム直下の死角を俯瞰カメラから確認できるようにする。"""
+        ensure_vlm_state(self.raw_env)
+        arm_ids = self.raw_env._so101_vlm_arm_joint_ids
+        current_q = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
+        look_q = torch.tensor([1.15, -1.35, 1.25, 0.80, -0.8044], device=self.raw_env.device).unsqueeze(0)
+        self.raw_env._so101_vlm_phase[:] = -2
+        self.raw_env._so101_vlm_phase_timer[:] = 0
+        self.raw_env._so101_vlm_cmd_q[:] = current_q
+        self.raw_env._so101_vlm_target_q[:] = look_q
+
+        steps = 0
+        for _ in range(max_steps):
+            if not self._step_once():
+                return SkillStatus(ok=False, reason="sim_stopped", steps=steps)
+            steps += 1
+            q_now = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
+            if float((q_now - look_q).abs().amax().item()) < 0.08:
+                break
+        return SkillStatus(ok=True, reason="looked_around", steps=steps)
+
+    def go_home(self, max_steps: int = 55) -> SkillStatus:
+        """アームをホーム姿勢へ退避し、グリッパーを開く。"""
+        from isaaclab_tutorial.tasks.place_vial.config.so101.env_cfg import WORKSHOP_INITIAL_JOINT_POSITION
+
+        ensure_vlm_state(self.raw_env)
+        arm_ids = self.raw_env._so101_vlm_arm_joint_ids
+        current_q = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
+        home_q = torch.tensor(WORKSHOP_INITIAL_JOINT_POSITION[:5], device=self.raw_env.device).unsqueeze(0)
+        self.raw_env._so101_vlm_phase[:] = -1
+        self.raw_env._so101_vlm_phase_timer[:] = 0
+        self.raw_env._so101_vlm_cmd_q[:] = current_q
+        self.raw_env._so101_vlm_target_q[:] = home_q
+
+        steps = 0
+        for _ in range(max_steps):
+            if not self._step_once():
+                return SkillStatus(ok=False, reason="sim_stopped", steps=steps)
+            steps += 1
+            q_now = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
+            if float((q_now - home_q).abs().amax().item()) < 0.06:
+                break
+        return SkillStatus(ok=True, reason="at_home", steps=steps)
+
+    def observe(self) -> torch.Tensor:
+        """全体俯瞰カメラを更新・描画して最新 RGB テンソル ``(1, H, W, 3)`` を返す。"""
+        self.raw_env.sim.render()
+        cam = self.raw_env.scene.sensors["overhead_camera"]
+        cam.update(dt=self.raw_env.step_dt)
+        return cam.data.output["rgb"].torch.clone()
+
+    def pick(
+        self,
+        target_xy: tuple[float, float],
+        *,
+        approach_timeout: int = 100,
+        grasp_timeout: int = 210,
+        lift_timeout: int = 100,
+        drop_grace_steps: int = 12,
+        simulate_drop_once: bool = False,
+    ) -> SkillStatus:
+        """指定座標の対象オブジェクトへ接近（Phase 0）→ RL 把持（Phase 1）→ 垂直持ち上げ（Phase 2）を行う。"""
+        ensure_vlm_state(self.raw_env)
+        obj_name, dist_m = self.find_nearest_tabletop_object(target_xy)
+        self.raw_env._so101_active_object_name = obj_name
+
+        arm_ids = self.raw_env._so101_vlm_arm_joint_ids
+        current_q = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
+        self.raw_env._so101_vlm_ball_xy[:, 0] = float(target_xy[0])
+        self.raw_env._so101_vlm_ball_xy[:, 1] = float(target_xy[1])
+        self.raw_env._so101_vlm_queried[:] = True
+        self.raw_env._so101_vlm_phase[:] = 0
+        self.raw_env._so101_vlm_phase_timer[:] = 0
+        self.raw_env._so101_vlm_cmd_q[:] = current_q
+        self.raw_env._so101_vlm_target_q[:] = current_q
+
+        steps = 0
+        phase1_steps = 0
+        phase2_steps = 0
+        not_holding_streak = 0
+        dropped_injected = False
+        max_total = approach_timeout + grasp_timeout + lift_timeout
+
+        for _ in range(max_total):
+            if not self._step_once():
+                return SkillStatus(ok=False, reason="sim_stopped", steps=steps, details={"object": obj_name})
+            steps += 1
+            phase = int(self.raw_env._so101_vlm_phase[0].item())
+
+            if phase == 1:
+                phase1_steps += 1
+                if phase1_steps > grasp_timeout:
+                    return SkillStatus(
+                        ok=False,
+                        reason="grasp_timeout",
+                        steps=steps,
+                        details={"object": obj_name, "target_xy": target_xy, "nearest_dist_m": dist_m},
+                    )
+            elif phase == 2:
+                phase2_steps += 1
+                # リカバリ検証用の故意の落下シミュレーション（テスト時のみ）
+                if simulate_drop_once and not dropped_injected and phase2_steps == 5:
+                    dropped_injected = True
+                    # 強制的にグリッパーを開いて落下させるため Phase 5 を一瞬挟まず直接失敗返却も可だが、物理落下を再現
+                    self.raw_env._so101_vlm_phase[:] = -1
+                    return SkillStatus(
+                        ok=False,
+                        reason="dropped_during_lift",
+                        steps=steps,
+                        details={"object": obj_name, "simulated": True},
+                    )
+                if not bool(ball_is_holding(self.raw_env)[0].item()):
+                    not_holding_streak += 1
+                    if not_holding_streak >= drop_grace_steps:
+                        return SkillStatus(
+                            ok=False,
+                            reason="dropped_during_lift",
+                            steps=steps,
+                            details={"object": obj_name},
+                        )
+                else:
+                    not_holding_streak = 0
+                if phase2_steps > lift_timeout:
+                    return SkillStatus(
+                        ok=False,
+                        reason="lift_timeout",
+                        steps=steps,
+                        details={"object": obj_name},
+                    )
+            elif phase >= 3:
+                # Phase 2 垂直持ち上げ完了（Phase 3 遷移直後）で pick スキル成功！
+                return SkillStatus(
+                    ok=True,
+                    reason="picked",
+                    steps=steps,
+                    details={"object": obj_name, "target_xy": target_xy},
+                )
+
+        return SkillStatus(ok=False, reason="pick_timeout", steps=steps, details={"object": obj_name})
+
+    def place(
+        self,
+        box_color_or_name: str | None,
+        slot_offset: tuple[float, float],
+        *,
+        transport_timeout: int = 130,
+        drop_timeout: int = 40,
+        retract_steps: int = 25,
+        drop_grace_steps: int = 12,
+    ) -> SkillStatus:
+        """把持中のオブジェクトを指定箱・指定スロットへ運搬（Phase 3）→ 降下（4）→ 解放（5）→ 退避（6）する。"""
+        ensure_vlm_state(self.raw_env)
+        if box_color_or_name and box_color_or_name != "box":
+            os.environ["SO101_TARGET_BOX"] = box_color_or_name.removeprefix("box_")
+        self.raw_env._so101_vlm_slot_offset[:, 0] = float(slot_offset[0])
+        self.raw_env._so101_vlm_slot_offset[:, 1] = float(slot_offset[1])
+        self.raw_env._so101_vlm_phase[:] = 3
+        self.raw_env._so101_vlm_phase_timer[:] = 0
+
+        steps = 0
+        phase3_steps = 0
+        phase4_steps = 0
+        phase6_steps = 0
+        not_holding_streak = 0
+        max_total = transport_timeout + drop_timeout + retract_steps + 30
+
+        for _ in range(max_total):
+            if not self._step_once():
+                return SkillStatus(ok=False, reason="sim_stopped", steps=steps)
+            steps += 1
+            phase = int(self.raw_env._so101_vlm_phase[0].item())
+
+            if phase == 3:
+                phase3_steps += 1
+                if not bool(ball_is_holding(self.raw_env)[0].item()):
+                    not_holding_streak += 1
+                    if not_holding_streak >= drop_grace_steps:
+                        return SkillStatus(ok=False, reason="dropped_during_transport", steps=steps)
+                else:
+                    not_holding_streak = 0
+                if phase3_steps > transport_timeout:
+                    return SkillStatus(ok=False, reason="transport_timeout", steps=steps)
+            elif phase == 4:
+                phase4_steps += 1
+                if phase4_steps > drop_timeout:
+                    self.raw_env._so101_vlm_phase[:] = 5
+                    self.raw_env._so101_vlm_phase_timer[:] = 0
+            elif phase == 6:
+                phase6_steps += 1
+                if phase6_steps >= retract_steps:
+                    return SkillStatus(ok=True, reason="placed", steps=steps)
+
+        return SkillStatus(ok=False, reason="place_timeout", steps=steps)

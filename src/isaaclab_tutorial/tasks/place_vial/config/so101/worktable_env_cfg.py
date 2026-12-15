@@ -11,6 +11,8 @@ from typing import Any
 
 from isaaclab.assets import RigidObjectCfg
 from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import CameraCfg
 from isaaclab.sim import PinholeCameraCfg
 from isaaclab.utils.configclass import configclass
@@ -18,6 +20,7 @@ from isaaclab.utils.configclass import configclass
 from isaaclab_tutorial.assets import BALL_USD
 from isaaclab_tutorial.scenarios import WorktableScenarioCfg, load_scenario
 from isaaclab_tutorial.tasks.place_vial.mdp.events import reset_extra_worktable_objects
+from isaaclab_tutorial.tasks.place_vial.mdp.observations import active_object_state_b
 
 from .env_cfg import BallSpawnCfg, OpenBoxSpawnCfg, SO101SceneCfg, SO101VialEnvCfg
 from .vlm_env_cfg import VLMActionsCfg, _overhead_renderer_cfg
@@ -72,11 +75,14 @@ def build_worktable_env_cfg(scenario: WorktableScenarioCfg) -> SO101VialEnvCfg:
 
     # 2. 追加の机上オブジェクト（複数色ボール・異形状混在シナリオ用）
     extra_specs: list[tuple[str, tuple[float, float], tuple[float, float], float]] = []
+    extra_prim_paths: list[str] = []
     for idx, obj in enumerate(scenario.objects[1:], start=1):
         entity_name = f"extra_obj_{idx}"
+        prim_path = f"{{ENV_REGEX_NS}}/ExtraObj{idx}"
+        extra_prim_paths.append(prim_path)
         z_offset = obj.rest_z_offset if obj.rest_z_offset is not None else 0.5 * obj.diameter
         scene_attrs[entity_name] = RigidObjectCfg(
-            prim_path=f"{{ENV_REGEX_NS}}/ExtraObj{idx}",
+            prim_path=prim_path,
             spawn=BallSpawnCfg(
                 usd_path=str(obj.usd_path),
                 scale=obj.resolved_scale,
@@ -88,6 +94,16 @@ def build_worktable_env_cfg(scenario: WorktableScenarioCfg) -> SO101VialEnvCfg:
             ),
         )
         extra_specs.append((entity_name, obj.pos_center, obj.pos_noise, float(z_offset)))
+
+    if extra_prim_paths:
+        from isaaclab.sensors import ContactSensorCfg
+
+        # 可動爪の接触センサーフィルタに追加オブジェクト（ExtraObj1...）も含め、どの対象を掴んでも把持検知できるようにする
+        scene_attrs["moving_jaw_contact"] = ContactSensorCfg(
+            prim_path="{ENV_REGEX_NS}/Robot/moving_jaw_so101_v1",
+            filter_prim_paths_expr=["{ENV_REGEX_NS}/Ball", *extra_prim_paths],
+            history_length=4,
+        )
 
     # 3. 箱と箱内初期ボール
     single_box = len(scenario.boxes) == 1
@@ -138,6 +154,14 @@ def build_worktable_env_cfg(scenario: WorktableScenarioCfg) -> SO101VialEnvCfg:
             super().__post_init__()
             self.terminations.success.params = {"terminate": False}
             self.episode_length_s = float(scenario.episode_length_s)
+            if len(scenario.objects) > 1:
+                # 複数オブジェクトシナリオでは実行時に把持対象（ball / extra_obj_1 ...）を動的切替できるようにする
+                dyn_ball_obs = ObsTerm(
+                    func=active_object_state_b,
+                    params={"base_asset_cfg": SceneEntityCfg("robot")},
+                )
+                self.observations.policy.ball = dyn_ball_obs
+                self.observations.critic.ball = dyn_ball_obs
 
         def play_mode(self):
             super().play_mode()

@@ -1,0 +1,259 @@
+"""CPU-only unit tests for Phase 5 closed-loop VLM planning and failure recovery."""
+
+from __future__ import annotations
+
+import io
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from isaaclab_tutorial.perception import ask_local_vlm_plan_step, parse_plan_step_response
+from isaaclab_tutorial.planning import ClosedLoopVLMPlanner, SkillStatus
+
+
+def _mock_urlopen_json(content_text: str):
+    body = json.dumps({"message": {"content": content_text}}).encode("utf-8")
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    return _Resp(body)
+
+
+class _FakeSkills:
+    """In-memory stub of RobotSkills for deterministic CPU testing of ClosedLoopVLMPlanner."""
+
+    def __init__(
+        self,
+        *,
+        box_names: tuple[str, ...] = ("box_red", "box_blue", "box_yellow"),
+        objects: list[tuple[str, tuple[float, float]]] | None = None,
+        pick_outcomes: list[SkillStatus] | None = None,
+        place_outcomes: list[SkillStatus] | None = None,
+        verify_outcomes: list[bool] | None = None,
+    ) -> None:
+        self.box_names = box_names
+        self.remaining = list(objects or [("ball", (0.24, 0.01))])
+        self.pick_outcomes = list(pick_outcomes or [])
+        self.place_outcomes = list(place_outcomes or [])
+        self.verify_outcomes = list(verify_outcomes or [])
+        self.go_home_calls = 0
+        self.look_around_calls = 0
+        self.observe_calls = 0
+        self.box_initial_count = 0
+        self.box_capacity = 4
+        self.pick_calls: list[tuple[float, float]] = []
+        self.place_calls: list[tuple[str | None, tuple[float, float]]] = []
+        self.placed_objects: set[str] = set()
+
+        class _FakeScene(dict):
+            env_origins = torch.zeros((1, 3))
+
+        scene = _FakeScene({name: object() for name in box_names})
+        self.raw_env = SimpleNamespace(scene=scene)
+
+    def count_objects_in_box(self, box_name: str) -> int:
+        return self.box_initial_count + len(self.placed_objects)
+
+    def get_box_capacity(self, box_name: str) -> int:
+        return self.box_capacity
+
+    def look_around(self, max_steps: int = 60) -> SkillStatus:
+        self.look_around_calls += 1
+        return SkillStatus(ok=True, reason="looked_around", steps=5)
+
+    def go_home(self, max_steps: int = 55) -> SkillStatus:
+        self.go_home_calls += 1
+        return SkillStatus(ok=True, reason="at_home", steps=5)
+
+    def observe(self) -> torch.Tensor:
+        self.observe_calls += 1
+        return torch.zeros((1, 480, 640, 3), dtype=torch.uint8)
+
+    def list_remaining_objects_outside_boxes(self) -> list[tuple[str, tuple[float, float]]]:
+        return [(n, xy) for n, xy in self.remaining if n not in self.placed_objects]
+
+    def pick(self, target_xy: tuple[float, float], *, simulate_drop_once: bool = False, **kwargs) -> SkillStatus:
+        self.pick_calls.append(target_xy)
+        if simulate_drop_once:
+            return SkillStatus(ok=False, reason="dropped_during_lift", details={"object": self.remaining[0][0]})
+        if self.pick_outcomes:
+            return self.pick_outcomes.pop(0)
+        rem = self.list_remaining_objects_outside_boxes()
+        obj_name = rem[0][0] if rem else "ball"
+        return SkillStatus(ok=True, reason="picked", details={"object": obj_name})
+
+    def place(self, box_color_or_name: str | None, slot_offset: tuple[float, float], **kwargs) -> SkillStatus:
+        self.place_calls.append((box_color_or_name, slot_offset))
+        if self.place_outcomes:
+            return self.place_outcomes.pop(0)
+        return SkillStatus(ok=True, reason="placed")
+
+    def is_object_in_box(self, object_name: str, box_name: str) -> bool:
+        if self.verify_outcomes:
+            ok = self.verify_outcomes.pop(0)
+        else:
+            ok = True
+        if ok:
+            self.placed_objects.add(object_name)
+        return ok
+
+
+def test_parse_plan_step_pick_done_reject():
+    cam = (0.28, 0.0, 0.65)
+    # Valid pick_and_place
+    res = parse_plan_step_response(
+        '```json\n{"action": "pick_and_place", "target_box": "red", "bbox_2d": [450, 450, 550, 550], "reason": "赤箱へ"}\n```',
+        ["box_red", "box_blue", "box_yellow"],
+        cam_pos=cam,
+        focal_length=18.0,
+        horizontal_aperture=20.955,
+    )
+    assert res["action"] == "pick_and_place"
+    assert res["target_box"] == "box_red"
+    assert res["target_xy"] == pytest.approx((0.28, 0.0), abs=1e-4)
+
+    # Reject
+    rej = parse_plan_step_response(
+        '{"action": "reject", "target_box": null, "bbox_2d": null, "reason": "緑の箱はありません"}',
+        ["box_red", "box_blue", "box_yellow"],
+        cam_pos=cam,
+        focal_length=18.0,
+        horizontal_aperture=20.955,
+    )
+    assert rej["action"] == "reject"
+    assert "緑" in str(rej["reason"])
+
+    # Done
+    done = parse_plan_step_response(
+        '{"action": "done", "target_box": null, "bbox_2d": null, "reason": "完了"}',
+        ["box"],
+        cam_pos=cam,
+        focal_length=18.0,
+        horizontal_aperture=20.955,
+    )
+    assert done["action"] == "done"
+
+
+def test_ask_local_vlm_plan_step_disables_think():
+    captured = {}
+
+    def fake_urlopen(req, timeout=0):
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return _mock_urlopen_json(
+            '{"action": "pick_and_place", "target_box": "box_blue", "bbox_2d": [480, 480, 520, 520], "reason": "青箱"}'
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        res = ask_local_vlm_plan_step(
+            torch.zeros((1, 480, 640, 3), dtype=torch.uint8),
+            instruction="青い箱に入れて",
+            available_boxes=[("box_red", "red"), ("box_blue", "blue")],
+            cam_pos=(0.28, 0.0, 0.65),
+            focal_length=18.0,
+            horizontal_aperture=20.955,
+            vlm_model="gemma4:12b",
+        )
+    assert captured["payload"]["think"] is False
+    assert res["action"] == "pick_and_place"
+    assert res["target_box"] == "box_blue"
+
+
+def test_closed_loop_rejects_invalid_instruction():
+    skills = _FakeSkills()
+    planner = ClosedLoopVLMPlanner(skills, mock_vlm=True)  # type: ignore[arg-type]
+    res = planner.run_instruction("緑の箱に入れて")
+    assert res.status == "rejected"
+    assert res.completed_placements == 0
+    assert len(skills.pick_calls) == 0
+
+
+def test_closed_loop_recovers_after_simulated_drop():
+    skills = _FakeSkills()
+    planner = ClosedLoopVLMPlanner(skills, mock_vlm=True, max_retries=2, simulate_drop_once=True)  # type: ignore[arg-type]
+    with patch.object(planner, "_resolve_slot_offset", return_value=(0.027, -0.027)):
+        res = planner.run_instruction("赤い箱に入れて")
+    assert res.status == "done"
+    assert res.completed_placements == 1
+    assert res.retries == 1
+    assert len(skills.pick_calls) == 2
+    assert skills.observe_calls >= 2
+
+
+def test_closed_loop_recovers_after_transport_drop_and_fails_at_max_retries():
+    skills = _FakeSkills(
+        place_outcomes=[
+            SkillStatus(ok=False, reason="dropped_during_transport"),
+            SkillStatus(ok=False, reason="dropped_during_transport"),
+        ]
+    )
+    planner = ClosedLoopVLMPlanner(skills, mock_vlm=True, max_retries=1)  # type: ignore[arg-type]
+    with patch.object(planner, "_resolve_slot_offset", return_value=(0.0, 0.0)):
+        res = planner.run_instruction("青い箱に入れて")
+    assert res.status == "failed"
+    assert res.retries == 2
+
+
+def test_closed_loop_multi_object_all_instruction():
+    skills = _FakeSkills(
+        box_names=("box",),
+        objects=[("ball", (0.24, 0.08)), ("extra_obj_1", (0.24, 0.00)), ("extra_obj_2", (0.31, 0.05))],
+    )
+    planner = ClosedLoopVLMPlanner(skills, mock_vlm=True, max_placements=3)  # type: ignore[arg-type]
+    with patch.object(planner, "_resolve_slot_offset", return_value=(0.0, 0.0)):
+        res = planner.run_instruction("全部箱に入れて")
+    assert res.status == "done"
+    assert res.completed_placements == 3
+    assert len(skills.pick_calls) == 3
+    assert len(skills.place_calls) == 3
+
+
+def test_closed_loop_stops_when_box_is_full():
+    skills = _FakeSkills(
+        box_names=("box",),
+        objects=[("ball", (0.24, 0.08)), ("extra_obj_1", (0.33, 0.07))],
+    )
+    skills.box_initial_count = 3
+    skills.box_capacity = 4
+    planner = ClosedLoopVLMPlanner(skills, mock_vlm=True, max_placements=3)  # type: ignore[arg-type]
+    with patch.object(planner, "_resolve_slot_offset", return_value=(0.0, 0.0)):
+        res = planner.run_instruction("全部箱に入れて")
+    assert res.status == "done"
+    assert res.completed_placements == 1
+    assert "満杯" in res.reason
+
+
+def test_closed_loop_look_around_reobserves_without_go_home():
+    res_look = parse_plan_step_response(
+        '{"action": "look_around", "target_box": null, "bbox_2d": null, "reason": "アームの下を確認します"}',
+        ["box"],
+        cam_pos=(0.28, 0.0, 0.65),
+        focal_length=18.0,
+        horizontal_aperture=20.955,
+    )
+    assert res_look["action"] == "look_around"
+
+    skills = _FakeSkills(box_names=("box",))
+    planner = ClosedLoopVLMPlanner(skills, mock_vlm=False)  # type: ignore[arg-type]
+    decisions = [
+        {"action": "look_around", "target_box": None, "target_xy": None, "reason": "アーム下を確認"},
+        {"action": "pick_and_place", "target_box": "box", "target_xy": (0.24, 0.01), "reason": "発見"},
+    ]
+    with (
+        patch("isaaclab_tutorial.planning.closed_loop_planner.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.resolve_active_box", return_value=("box", None, torch.zeros((1, 3)), ("square", 0.12, 0.12, 0.05), [])),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_local_vlm_plan_step", side_effect=decisions),
+        patch.object(planner, "_resolve_slot_offset", return_value=(0.027, 0.027)),
+    ):
+        res = planner.run_instruction("アームの下にある黄色いボールを入れて")
+    assert res.status == "done"
+    assert skills.look_around_calls == 1
+    assert skills.observe_calls == 2
+    assert res.completed_placements == 1

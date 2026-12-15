@@ -349,7 +349,7 @@ def ask_local_vlm_empty_slot(
     pil_img.save(buf, format="PNG")
     img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
 
-    box_label, ball_label = BOX_COLOR_LABELS_JA.get(box_color_key or "", ("緑色の箱", "青いボール"))
+    box_label, ball_label = BOX_COLOR_LABELS_JA.get(box_color_key or "", ("箱", "既存のボール"))
     if box_shape == "rectangle":
         prompt = (
             f"画像は縦長の{box_label}を真上から拡大し、黄色い横線で上から順に 1, 2, 3, 4 の4つの区画に区切ったものです。\n"
@@ -369,3 +369,157 @@ def ask_local_vlm_empty_slot(
     content = _post_ollama_chat(vlm_url, vlm_model, prompt, img_b64, timeout=90)
     print(f"[VLM応答] {content}")
     return parse_empty_slot_response(content, box_shape=box_shape)
+
+
+def parse_plan_step_response(
+    content: str,
+    available_box_ids: list[str],
+    *,
+    cam_pos: tuple[float, float, float],
+    focal_length: float,
+    horizontal_aperture: float,
+    img_w: int = 640,
+    img_h: int = 480,
+    object_z: float = 0.06,
+    exclude_boxes: list[tuple[str, float, float, float, float]] | None = None,
+) -> dict[str, object]:
+    """VLM クローズドループ計画応答 JSON をパースし、action / target_box / target_xy / reason を返す。"""
+    json_match = re.search(r"\{.*\}", content, re.DOTALL)
+    if not json_match:
+        raise ValueError(f"VLM計画応答からJSONを取得できませんでした: {content!r}")
+    data = json.loads(json_match.group(0))
+    action = str(data.get("action", "reject")).strip().lower()
+    reason = str(data.get("reason", "")).strip() or "理由未記載"
+    if action not in ("pick_and_place", "done", "reject", "look_around"):
+        action = "reject"
+
+    if action in ("done", "reject", "look_around"):
+        return {"action": action, "target_box": None, "target_xy": None, "reason": reason}
+
+    raw_box = data.get("target_box")
+    target_box: str | None = None
+    if raw_box is not None:
+        raw_box_s = str(raw_box).strip().lower()
+        for bid in available_box_ids:
+            if raw_box_s in (bid.lower(), bid.lower().removeprefix("box_")):
+                target_box = bid
+                break
+    if target_box is None and len(available_box_ids) == 1:
+        target_box = available_box_ids[0]
+    if target_box is None:
+        return {
+            "action": "reject",
+            "target_box": None,
+            "target_xy": None,
+            "reason": f"指定された箱（{raw_box!r}）がシーンに存在しません（候補: {available_box_ids}）",
+        }
+
+    bbox = data.get("bbox_2d")
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        raise ValueError(f"VLM計画応答に有効な bbox_2d が含まれていません: {data!r}")
+    ymin, xmin, ymax, xmax = [float(v) for v in bbox]
+    u = 0.5 * (xmin + xmax) / 1000.0 * img_w
+    v = 0.5 * (ymin + ymax) / 1000.0 * img_h
+
+    dz = cam_pos[2] - object_z
+    fx = (focal_length / horizontal_aperture) * img_w
+    fy = fx
+    dx_cam = (u - 0.5 * img_w) / fx * dz
+    dy_cam = (v - 0.5 * img_h) / fy * dz
+    obj_x = cam_pos[0] - dy_cam
+    obj_y = cam_pos[1] - dx_cam
+
+    if exclude_boxes:
+        for b_shape, bx, by, bsx, bsy in exclude_boxes:
+            if b_shape == "circle":
+                if math.hypot(obj_x - bx, obj_y - by) < 0.5 * min(bsx, bsy) + 0.01:
+                    raise ValueError(f"VLMが箱内のオブジェクトを誤検出しました: ({obj_x:.3f}, {obj_y:.3f})")
+            else:
+                if abs(obj_x - bx) < 0.5 * bsx + 0.01 and abs(obj_y - by) < 0.5 * bsy + 0.01:
+                    raise ValueError(f"VLMが箱内のオブジェクトを誤検出しました: ({obj_x:.3f}, {obj_y:.3f})")
+
+    return {
+        "action": "pick_and_place",
+        "target_box": target_box,
+        "target_xy": (obj_x, obj_y),
+        "reason": reason,
+    }
+
+
+def ask_local_vlm_plan_step(
+    rgb_tensor: torch.Tensor,
+    *,
+    instruction: str,
+    available_boxes: list[tuple[str, str]],
+    cam_pos: tuple[float, float, float],
+    focal_length: float,
+    horizontal_aperture: float,
+    vlm_url: str = "http://localhost:11434/api/chat",
+    vlm_model: str = "gemma4:12b",
+    object_z: float = 0.06,
+    exclude_boxes: list[tuple[str, float, float, float, float]] | None = None,
+    completed_count: int = 0,
+) -> dict[str, object]:
+    """俯瞰画像とユーザー指示から「次に掴む物体の bbox・投入先の箱・完了/拒否」を VLM に判断させる。"""
+    import numpy as np
+    from PIL import Image
+
+    img_np = rgb_tensor[0].detach().cpu().numpy()
+    if img_np.dtype != np.uint8:
+        img_np = np.clip(img_np * 255.0, 0, 255).astype(np.uint8)
+    img_h, img_w = img_np.shape[:2]
+
+    buf = io.BytesIO()
+    Image.fromarray(img_np).save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    box_desc = ", ".join(f"{bid}({color})" for bid, color in available_boxes)
+    available_ids = [bid for bid, _ in available_boxes]
+
+    prompt = (
+        "This is a top-down view of a robot worktable.\n"
+        f"Available box IDs on the table: {box_desc}.\n"
+        f'User instruction: "{instruction}"\n'
+        f"Already completed placements in this instruction: {completed_count}.\n"
+        "Decide the next single action:\n"
+        "1. If the user mentions an object under/behind the robot arm, OR if the requested object might be hidden "
+        "under the robot arm, return action='look_around' with a short Japanese reason so the arm moves aside to check.\n"
+        "2. If the user requests a box or object that clearly does NOT exist on the table "
+        "(and completed_count == 0), return action='reject' with a polite Japanese reason.\n"
+        "3. If the user's goal is already satisfied (e.g. no matching target object remains OUTSIDE the boxes), "
+        "return action='done' with a short Japanese reason.\n"
+        "4. Otherwise, return action='pick_and_place', set target_box to one of "
+        f"{available_ids}, and set bbox_2d to [ymin, xmin, ymax, xmax] (0-1000 normalized) of the ONE target object "
+        "lying OUTSIDE all boxes that should be picked next (do NOT select objects already inside boxes or the robot arm).\n"
+        "Respond ONLY with JSON: "
+        '{"action": "pick_and_place" | "look_around" | "done" | "reject", "target_box": "<id or null>", '
+        '"bbox_2d": [ymin, xmin, ymax, xmax] or null, "reason": "<short Japanese explanation>"}'
+    )
+    payload = {
+        "model": vlm_model,
+        "stream": False,
+        "think": False,
+        "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
+        "options": {"temperature": 0.0},
+    }
+    req = urllib.request.Request(
+        vlm_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        res_json = json.loads(resp.read().decode("utf-8"))
+    content = str(res_json.get("message", {}).get("content", "")).strip()
+    print(f"[VLM計画応答] {content}")
+    return parse_plan_step_response(
+        content,
+        available_ids,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+        img_w=img_w,
+        img_h=img_h,
+        object_z=object_z,
+        exclude_boxes=exclude_boxes,
+    )

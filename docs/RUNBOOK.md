@@ -66,6 +66,11 @@ make vlm-scenario SCENARIO=shapes_cube
 make vlm-scenario SCENARIO=nut
 make vlm-scenario SCENARIO=screw
 
+# 任意シナリオでクローズドループ（失敗時自動リカバリ・複数対象対応）実行
+make vlm-agent SCENARIO=three_color_boxes
+make vlm-agent SCENARIO=multi_color_balls
+make vlm-agent SCENARIO=mixed_shapes
+
 # 箱の高さだけ一時的に 10cm にして試す例（YAML を編集せずに上書き可能）
 uv run python scripts/vlm_pick_and_place.py \
   --scenario single_box_square --box_height 0.10 \
