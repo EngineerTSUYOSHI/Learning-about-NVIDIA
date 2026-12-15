@@ -783,3 +783,44 @@ def test_eval_diagnostics_and_verify_hdf5(tmp_path):
     assert report["pred_finite"] is True
     assert out_json.exists()
     assert len(report["findings"]) >= 1
+
+
+def test_single_arm_leader_protocol_and_lerobot_conversion(tmp_path):
+    """実機 SO-ARM101 リーダー連動の abs_joint_pos 往復と LeRobot->Sim ラジアン変換を検証。"""
+    import importlib.util
+    import json
+    import math
+    from pathlib import Path
+
+    from isaaclab_tutorial.teleop.protocol import DualSenseState
+
+    q = (0.1, -0.5, 0.4, 1.1, -0.8, 0.35)
+    raw = DualSenseState(abs_joint_pos=q, save_btn=True).to_json_line()
+    restored = DualSenseState.from_json_line(raw)
+    assert restored.abs_joint_pos == q
+    assert restored.save_btn is True
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "so101_leader_client.py"
+    spec = importlib.util.spec_from_file_location("so101_leader_client", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    calib = tmp_path / "my_so101.json"
+    calib.write_text(json.dumps({"gripper": {"range_min": 1000, "range_max": 2442}}), encoding="utf-8")
+    g_scale = mod.compute_gripper_scale_from_calibration(calib)
+    assert abs(g_scale - 0.0221254) < 1e-4
+
+    obs = {
+        "shoulder_pan.pos": 90.0,
+        "shoulder_lift.pos": -45.0,
+        "elbow_flex.pos": 30.0,
+        "wrist_flex.pos": 60.0,
+        "wrist_roll.pos": -30.0,
+        "gripper.pos": 50.0,
+    }
+    rad = mod.lerobot_obs_to_sim_radians(obs, gripper_scale=g_scale, invert_joints={"wrist_roll"})
+    assert abs(rad[0] - math.pi / 2) < 1e-6
+    assert abs(rad[1] - (-math.pi / 4)) < 1e-6
+    assert abs(rad[4] - (math.pi / 6)) < 1e-6  # inverted
+    assert abs(rad[5] - (g_scale * 50.0 + mod.DEFAULT_GRIPPER_OFFSET_RAD)) < 1e-6

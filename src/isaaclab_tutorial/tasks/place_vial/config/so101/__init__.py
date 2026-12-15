@@ -77,3 +77,21 @@ gym.register(
         "env_cfg_entry_point": f"{_PACKAGE}.bimanual_env_cfg:BimanualSO101TeleopNoCamEnvCfg",
     },
 )
+
+gym.register(
+    id="IsaacTutorial-SingleArm-SO101-Teleop",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{_PACKAGE}.single_arm_teleop_env_cfg:SingleArmSO101TeleopEnvCfg",
+    },
+)
+
+gym.register(
+    id="IsaacTutorial-SingleArm-SO101-Teleop-NoCam",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{_PACKAGE}.single_arm_teleop_env_cfg:SingleArmSO101TeleopNoCamEnvCfg",
+    },
+)

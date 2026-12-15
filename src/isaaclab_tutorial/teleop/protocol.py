@@ -59,6 +59,7 @@ class DualSenseState:
     sq_cir: int = 0  # +1: ○, -1: □（右腕 wrist_roll）
     left_joint_cmd: tuple[float, float, float, float, float, float] | None = None
     right_joint_cmd: tuple[float, float, float, float, float, float] | None = None
+    abs_joint_pos: tuple[float, float, float, float, float, float] | None = None  # 実機リーダーアーム用（6軸絶対目標角 [rad]）
     save_btn: bool = False  # Options / Enter: エピソード保存＆リセット
     discard_btn: bool = False  # Create(Share) / Backspace: 失敗破棄＆リセット
     home_btn: bool = False  # Touchpad / Tab: ホーム姿勢復帰
@@ -72,6 +73,8 @@ class DualSenseState:
             del payload["left_joint_cmd"]
         if payload["right_joint_cmd"] is None:
             del payload["right_joint_cmd"]
+        if payload["abs_joint_pos"] is None:
+            del payload["abs_joint_pos"]
         return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
     @classmethod
@@ -94,6 +97,7 @@ class DualSenseState:
             sq_cir=int(data.get("sq_cir", 0)),
             left_joint_cmd=_parse_joint_cmd(data.get("left_joint_cmd")),
             right_joint_cmd=_parse_joint_cmd(data.get("right_joint_cmd")),
+            abs_joint_pos=_parse_joint_cmd(data.get("abs_joint_pos")),
             save_btn=bool(data.get("save_btn", False)),
             discard_btn=bool(data.get("discard_btn", False)),
             home_btn=bool(data.get("home_btn", False)),

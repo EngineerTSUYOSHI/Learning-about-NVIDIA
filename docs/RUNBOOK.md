@@ -197,3 +197,35 @@ uv run isaaclab train \
 ## 5. 双腕テレオペ・模倣学習（別系統・60 Hz）
 
 詳細な実行手順・PS5/キーボード操作表・ACT 学習手順は [`docs/テレオペ実施手順書.md`](テレオペ実施手順書.md) を参照してください。
+
+
+---
+
+## 6. 実機 SO-ARM101（1台・LeRobot キャリブレーション済）→ Sim リアルタイム連動テレオペ
+
+実機の SO-ARM101 をローカル PC（Mac / Windows）に USB 接続し、トルク OFF で手で動かして EC2 上の単腕 Sim（60 Hz・2 カメラ）をリアルタイム同期・HDF5 録画します。
+
+### 6-1. ローカル PC で角度読み取りのみ確認（`--dry-run`）
+```bash
+# Mac の例（フォロワーをトルクOFFでリーダー利用する場合は --robot-type so101_follower）
+python scripts/so101_leader_client.py --port /dev/tty.usbmodemXXXX --robot-id my_so101 --dry-run
+
+# Windows の例
+python scripts/so101_leader_client.py --port COM3 --robot-id my_so101 --dry-run
+```
+
+### 6-2. EC2 の Sim と連動してテレオペ＆録画
+1. **EC2 側（DCV 表示）**:
+   ```bash
+   make teleop-single
+   ```
+2. **ローカル PC 側（別ターミナルで SSH トンネル）**:
+   ```bash
+   ssh -i ~/.ssh/isaac-sim-dev.pem -N -L 8765:127.0.0.1:8765 ubuntu@<EC2_IP>
+   ```
+3. **ローカル PC 側（実機クライアント起動）**:
+   ```bash
+   python scripts/so101_leader_client.py --port /dev/tty.usbmodemXXXX --robot-id my_so101
+   ```
+   - 回転方向が逆の関節があれば `--invert-joints shoulder_pan` 等で反転可能
+   - 操作キー: `Enter`/`s`（保存＆リセット）/ `r`（破棄＆リセット）/ `p`（一時停止）/ `h`（ホーム）/ `q`（終了）
