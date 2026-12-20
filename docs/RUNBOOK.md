@@ -89,7 +89,7 @@ SO101_BOX_SHAPE=rectangle uv run python scripts/vlm_pick_and_place.py \
   presets=newton_mjwarp,newton_renderer
 ```
 
-### 2-4. VLM なしモック実行（動作確認・デバッグ用）
+### 2-5. VLM なしモック実行（動作確認・デバッグ用）
 ```bash
 uv run python scripts/vlm_pick_and_place.py \
   --task IsaacTutorial-Place-Ball-MultiBox-SO101 \
@@ -98,6 +98,35 @@ uv run python scripts/vlm_pick_and_place.py \
   --visualizer newton \
   presets=newton_mjwarp,newton_renderer
 ```
+
+### 2-6. 工場・倉庫シーン USD 取り込みデモ（`--background_usd` / `--hide_desk`）
+単腕ワークテーブル環境（`--scenario`）に、NVIDIA 公式倉庫または Isaac Sim で作成した独自工場 USD を**見た目専用背景（物理コライダ自動除去）**として読み込めます。既存モデル（`models/model_latest.pt`）をそのまま再学習なしでデモ可能です。
+
+```bash
+# NVIDIA 公式倉庫 USD を背景にして試す
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario single_box_square \
+  --checkpoint models/model_latest.pt \
+  --background_usd warehouse \
+  --background_pos 0,0,-0.78 \
+  --mock_vlm --episodes 3 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
+# 現場で作った独自工場 USD を取り込む（工場 USD 側に机がある場合は --hide_desk を付与）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario single_box_square \
+  --checkpoint models/model_latest.pt \
+  --background_usd local/factory/scene.usd \
+  --background_pos 0,0,-0.78 \
+  --background_yaw_deg 0 \
+  --hide_desk \
+  --mock_vlm --episodes 3 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+```
+
+> **補足**: シナリオ YAML に `background_usd` / `background_pos` / `background_yaw_deg` / `background_scale` / `hide_desk` を直接記述するか、環境変数 `SO101_BACKGROUND_USD` 等でも指定できます。`--hide_desk` を付けると、物理天板の接触判定だけを残して既存机の見た目のみ非表示になります。
 
 ---
 
@@ -171,6 +200,44 @@ uv run isaaclab train \
   --run_name finetune_run \
   --visualizer none \
   presets=newton_mjwarp
+```
+
+### 3-4. 手首カメラ蒸留（状態教師 `models/model_latest.pt` → 実機展開用カメラ生徒モデル）
+状態ベースの教師モデル（`models/model_latest.pt`）をラベル生成器として、**手首カメラ RGB（64×48・2フレーム履歴）＋関節状態のみ** で把持する生徒モデルを DAgger 蒸留します。
+
+```bash
+# 標準蒸留（EC2 T4 / VRAM 15GB 向けの推奨並列数: 128〜256）
+SO101_BALL_DIAMETER_RANGE=0.020,0.070 \
+SO101_BALL_POS_CENTER=0.30,0.00 \
+SO101_BALL_POS_NOISE=0.08,0.18 \
+SO101_PREGRASP_PROB=0.85 \
+uv run isaaclab train \
+  --rl_library rsl_rl \
+  --task IsaacTutorial-Place-Ball-SO101-Camera \
+  --num_envs 128 \
+  --max_iterations 1600 \
+  --checkpoint /abs/path/to/models/model_latest.pt \
+  --visualizer none \
+  presets=newton_mjwarp,newton_renderer
+
+# 実機展開向け（物理・外観・カメラ配置の Sim2Real ランダム化付き）
+uv run isaaclab train \
+  --rl_library rsl_rl \
+  --task IsaacTutorial-Place-Ball-SO101-Camera \
+  --num_envs 128 \
+  --max_iterations 1600 \
+  --checkpoint /abs/path/to/models/model_latest.pt \
+  --visualizer none \
+  presets=newton_mjwarp,newton_renderer,sim2real
+
+# 蒸留済み生徒モデルの GUI 再生確認
+uv run isaaclab play \
+  --rl_library rsl_rl \
+  --task IsaacTutorial-Place-Ball-SO101-Camera \
+  --num_envs 4 \
+  --checkpoint /abs/path/to/logs/rsl_rl/so101_ball_camera_distillation/<run>/model_XXXX.pt \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
 ```
 
 ---

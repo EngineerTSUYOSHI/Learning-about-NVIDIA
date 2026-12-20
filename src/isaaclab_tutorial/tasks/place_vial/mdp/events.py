@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from isaaclab.managers import EventTermCfg, ManagerTermBase, SceneEntityCfg
+from isaaclab.utils.math import combine_frame_transforms, quat_from_euler_xyz, subtract_frame_transforms
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -558,3 +559,41 @@ def reset_extra_worktable_objects(
         entity = env.scene[entity_name]
         entity.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids)
         entity.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
+
+
+class randomize_wrist_camera_mount(ManagerTermBase):
+    """Offset the wrist camera from its nominal mount by a per-episode translation [m] and rotation [rad]."""
+
+    def __init__(self, cfg: EventTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.nominal_position = self.nominal_orientation = None
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: torch.Tensor | None,
+        sensor_cfg: SceneEntityCfg,
+        asset_cfg: SceneEntityCfg,
+        position_range: float,
+        rotation_range: float,
+    ) -> None:
+        ids = _ids(env, env_ids)
+        camera = env.scene.sensors[sensor_cfg.name]
+        robot = env.scene[asset_cfg.name]
+        env.sim.forward()
+        carrier_position = robot.data.body_pos_w.torch[:, asset_cfg.body_ids[0]]
+        carrier_orientation = robot.data.body_quat_w.torch[:, asset_cfg.body_ids[0]]
+        if self.nominal_position is None:
+            self.nominal_position, self.nominal_orientation = subtract_frame_transforms(
+                carrier_position, carrier_orientation, camera.data.pos_w.torch, camera.data.quat_w_ros.torch
+            )
+        translation = torch.empty(len(ids), 3, device=env.device).uniform_(-position_range, position_range)
+        rotation = quat_from_euler_xyz(*torch.empty_like(translation).uniform_(-rotation_range, rotation_range).T)
+        local_position, local_orientation = combine_frame_transforms(
+            self.nominal_position[ids], self.nominal_orientation[ids], translation, rotation
+        )
+        position, orientation = combine_frame_transforms(
+            carrier_position[ids], carrier_orientation[ids], local_position, local_orientation
+        )
+        camera.set_world_poses(position, orientation, env_ids=ids, convention="ros")
+        camera.reset(env_ids=ids)

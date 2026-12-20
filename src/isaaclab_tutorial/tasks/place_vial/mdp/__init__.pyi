@@ -14,6 +14,7 @@ __all__ = [
     "ask_local_vlm_empty_slot",
     "ball_dropped",
     "ball_lift_success",
+    "camera_sampling_grid",
     "encoder_joint_pos",
     "encoder_joint_target",
     "hold_progress",
@@ -26,8 +27,10 @@ __all__ = [
     "randomize_ball_mass_by_size",
     "randomize_encoder_bias",
     "randomize_joint_viscous_friction",
+    "randomize_wrist_camera_mount",
     "reset_ball_step1",
     "success",
+    "wrist_rgb",
     "abnormal_robot_state",
     "body_state_b",
     "out_of_bound",
@@ -41,14 +44,17 @@ from .events import (
     randomize_ball_mass_by_size,
     randomize_encoder_bias,
     randomize_joint_viscous_friction,
+    randomize_wrist_camera_mount,
     reset_ball_step1,
 )
 from .observations import (
+    camera_sampling_grid,
     encoder_joint_pos,
     encoder_joint_target,
     jaw_contact_flags,
     joint_target,
     progress_flags,
+    wrist_rgb,
 )
 from .rewards import approach_progress, hold_progress, jaw_support_force, lift_progress, milestones, success
 from .task import (
