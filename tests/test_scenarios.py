@@ -183,3 +183,89 @@ objects:
     assert hasattr(cfg.scene, "box_purple")
     assert hasattr(cfg.scene, "box_purple_ball_0")
     assert not hasattr(cfg.scene, "box_green_ball_0")
+    assert not hasattr(cfg.scene, "background")
+
+
+def test_background_usd_scenario_yaml_and_cli_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("SO101_BACKGROUND_USD", raising=False)
+    monkeypatch.delenv("SO101_BACKGROUND_POS", raising=False)
+    monkeypatch.delenv("SO101_BACKGROUND_YAW_DEG", raising=False)
+    monkeypatch.delenv("SO101_BACKGROUND_SCALE", raising=False)
+    monkeypatch.delenv("SO101_HIDE_DESK", raising=False)
+
+    dummy_bg = tmp_path / "factory_scene.usd"
+    dummy_bg.write_text("#usda 1.0\n", encoding="utf-8")
+    yml = tmp_path / "factory.yaml"
+    yml.write_text(
+        f"""
+name: factory_demo
+background_usd: {dummy_bg}
+background_pos: [0.1, -0.2, -0.75]
+background_yaw_deg: 90.0
+background_scale: [1.0, 1.0, 1.0]
+hide_desk: true
+boxes:
+  - id: box
+    color: green
+    shape: square
+    pos: [0.33, -0.10]
+    initial_balls: 0
+objects:
+  - id: ball_1
+    shape: ball
+    color: blue
+""",
+        encoding="utf-8",
+    )
+    sc = load_scenario(yml)
+    assert sc.background_usd == str(dummy_bg)
+    assert sc.background_pos == pytest.approx((0.1, -0.2, -0.75))
+    assert sc.background_yaw_deg == pytest.approx(90.0)
+    assert sc.background_scale == pytest.approx((1.0, 1.0, 1.0))
+    assert sc.hide_desk is True
+
+    overridden = apply_cli_overrides(
+        sc,
+        background_usd="warehouse",
+        background_pos=(0.0, 0.0, -0.8),
+        background_yaw_deg=45.0,
+        background_scale=(0.5, 0.5, 0.5),
+        hide_desk=False,
+    )
+    assert overridden.background_usd == "warehouse"
+    assert overridden.background_pos == pytest.approx((0.0, 0.0, -0.8))
+    assert overridden.background_yaw_deg == pytest.approx(45.0)
+    assert overridden.background_scale == pytest.approx((0.5, 0.5, 0.5))
+    assert overridden.hide_desk is False
+    # 元シナリオは変更されないこと
+    assert sc.background_usd == str(dummy_bg)
+    assert sc.hide_desk is True
+
+
+def test_build_worktable_env_cfg_with_background_and_hide_desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from isaaclab_tutorial.tasks.place_vial.config.so101.worktable_env_cfg import (
+        WAREHOUSE_USD_URL,
+        _spawn_invisible_desk_with_contact_material,
+        _spawn_visual_only_usd,
+        build_worktable_env_cfg,
+    )
+
+    monkeypatch.delenv("SO101_BACKGROUND_USD", raising=False)
+    monkeypatch.delenv("SO101_BACKGROUND_POS", raising=False)
+    monkeypatch.delenv("SO101_BACKGROUND_YAW_DEG", raising=False)
+    monkeypatch.delenv("SO101_BACKGROUND_SCALE", raising=False)
+    monkeypatch.delenv("SO101_HIDE_DESK", raising=False)
+
+    sc = apply_cli_overrides(
+        load_scenario("single_box_square"),
+        background_usd="warehouse",
+        background_pos=(0.0, 0.0, -0.78),
+        background_yaw_deg=90.0,
+        hide_desk=True,
+    )
+    cfg = build_worktable_env_cfg(sc)
+    assert hasattr(cfg.scene, "background")
+    assert cfg.scene.background.spawn.usd_path == WAREHOUSE_USD_URL
+    assert cfg.scene.background.spawn.func is _spawn_visual_only_usd
+    assert cfg.scene.background.init_state.pos == pytest.approx((0.0, 0.0, -0.78))
+    assert cfg.scene.desk.spawn.func is _spawn_invisible_desk_with_contact_material

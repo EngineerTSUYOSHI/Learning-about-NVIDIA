@@ -214,6 +214,25 @@ def load_scenario(path_or_name: str | Path) -> WorktableScenarioCfg:
     if len(set(box_ids)) != len(box_ids):
         raise ValueError(f"Duplicate box ids in {path}: {box_ids}")
 
+    bg_usd_raw = data.get("background_usd")
+    background_usd: str | None = None
+    if bg_usd_raw is not None:
+        bg_s = str(bg_usd_raw).strip()
+        if bg_s:
+            background_usd = bg_s
+    bg_pos_raw = data.get("background_pos", [0.0, 0.0, -0.78])
+    background_pos = _parse_pos_3d(bg_pos_raw, default_z=-0.78)
+    background_yaw_deg = float(data.get("background_yaw_deg", 0.0))
+    bg_scale_raw = data.get("background_scale", 1.0)
+    if isinstance(bg_scale_raw, (int, float)):
+        s = float(bg_scale_raw)
+        background_scale = (s, s, s)
+    elif isinstance(bg_scale_raw, (list, tuple)) and len(bg_scale_raw) == 3:
+        background_scale = (float(bg_scale_raw[0]), float(bg_scale_raw[1]), float(bg_scale_raw[2]))
+    else:
+        raise ValueError(f"background_scale must be float or [sx, sy, sz], got {bg_scale_raw!r}")
+    hide_desk = bool(data.get("hide_desk", False))
+
     return WorktableScenarioCfg(
         name=str(data.get("name", path.stem)),
         description=str(data.get("description", "")),
@@ -222,6 +241,11 @@ def load_scenario(path_or_name: str | Path) -> WorktableScenarioCfg:
         boxes=boxes,
         objects=objects,
         source_path=path,
+        background_usd=background_usd,
+        background_pos=background_pos,
+        background_yaw_deg=background_yaw_deg,
+        background_scale=background_scale,
+        hide_desk=hide_desk,
     )
 
 
@@ -231,6 +255,11 @@ def apply_cli_overrides(
     box_height: float | None = None,
     object_shape: str | None = None,
     object_diameter: float | None = None,
+    background_usd: str | None = None,
+    background_pos: tuple[float, float, float] | None = None,
+    background_yaw_deg: float | None = None,
+    background_scale: tuple[float, float, float] | None = None,
+    hide_desk: bool | None = None,
 ) -> WorktableScenarioCfg:
     """シナリオのディープコピーに対し CLI 引数による一時上書きを適用する。"""
     out = copy.deepcopy(scenario)
@@ -251,4 +280,14 @@ def apply_cli_overrides(
             raise ValueError(f"object_diameter must be > 0.005m, got {object_diameter}")
         out.objects[0].diameter = float(object_diameter)
         out.objects[0].scale = None
+    if background_usd is not None:
+        out.background_usd = background_usd.strip() or None
+    if background_pos is not None:
+        out.background_pos = (float(background_pos[0]), float(background_pos[1]), float(background_pos[2]))
+    if background_yaw_deg is not None:
+        out.background_yaw_deg = float(background_yaw_deg)
+    if background_scale is not None:
+        out.background_scale = (float(background_scale[0]), float(background_scale[1]), float(background_scale[2]))
+    if hide_desk is not None:
+        out.hide_desk = bool(hide_desk)
     return out

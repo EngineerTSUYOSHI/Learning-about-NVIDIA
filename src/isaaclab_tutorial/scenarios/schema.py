@@ -115,6 +115,12 @@ class WorktableScenarioCfg:
     boxes: list[BoxScenarioCfg] = field(default_factory=list)
     objects: list[ObjectScenarioCfg] = field(default_factory=list)
     source_path: Path | None = None
+    # 工場・倉庫などの見た目専用背景 USD 設定（物理コライダは自動除去され、RL/物理には影響しない）
+    background_usd: str | None = None
+    background_pos: tuple[float, float, float] = (0.0, 0.0, -0.78)
+    background_yaw_deg: float = 0.0
+    background_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    hide_desk: bool = False
 
     @property
     def is_multi_box(self) -> bool:

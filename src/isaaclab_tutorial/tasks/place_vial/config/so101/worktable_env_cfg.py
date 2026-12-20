@@ -6,24 +6,144 @@
 
 from __future__ import annotations
 
+import math
 import os
+from pathlib import Path
 from typing import Any
 
-from isaaclab.assets import RigidObjectCfg
+import isaaclab.sim as sim_utils
+from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import CameraCfg
 from isaaclab.sim import PinholeCameraCfg
+from isaaclab.sim.utils import clone
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 from isaaclab.utils.configclass import configclass
 
-from isaaclab_tutorial.assets import BALL_USD
+from isaaclab_tutorial.assets import BALL_USD, DESK_USD
 from isaaclab_tutorial.scenarios import WorktableScenarioCfg, load_scenario
 from isaaclab_tutorial.tasks.place_vial.mdp.events import reset_extra_worktable_objects
 from isaaclab_tutorial.tasks.place_vial.mdp.observations import active_object_state_b
 
-from .env_cfg import BallSpawnCfg, OpenBoxSpawnCfg, SO101SceneCfg, SO101VialEnvCfg
+from .env_cfg import (
+    BallSpawnCfg,
+    OpenBoxSpawnCfg,
+    SO101SceneCfg,
+    SO101VialEnvCfg,
+    _spawn_usd_with_contact_material,
+)
 from .vlm_env_cfg import VLMActionsCfg, _overhead_renderer_cfg
+
+# NVIDIA 公式倉庫 USD プリセット（単腕ワークテーブルの工場デモ用）
+WAREHOUSE_USD_URL: str = f"{ISAAC_NUCLEUS_DIR}/Environments/Simple_Warehouse/warehouse.usd"
+WAREHOUSE_FORKLIFTS_USD_URL: str = f"{ISAAC_NUCLEUS_DIR}/Environments/Simple_Warehouse/warehouse_with_forklifts.usd"
+_REPO_ROOT = Path(__file__).resolve().parents[5]
+
+
+def _parse_vec3_env(raw: str, name: str) -> tuple[float, float, float]:
+    parts = [float(tok.strip()) for tok in raw.split(",")]
+    if len(parts) == 1:
+        return (parts[0], parts[0], parts[0])
+    if len(parts) != 3:
+        raise ValueError(f"{name} は 'x,y,z'（または単一数値）で指定してください: {raw!r}")
+    return (parts[0], parts[1], parts[2])
+
+
+def resolve_worktable_background_settings(
+    scenario: WorktableScenarioCfg,
+) -> tuple[str | None, tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float], bool]:
+    """背景 USD 設定を解決する（環境変数 ``SO101_BACKGROUND_*`` がシナリオ YAML より優先）。
+
+    Returns:
+        ``(usd_path, pos, rot_xyzw, scale, hide_desk)``
+    """
+    raw_usd = os.environ.get("SO101_BACKGROUND_USD")
+    if raw_usd is None:
+        raw_usd = scenario.background_usd or ""
+    raw_usd = raw_usd.strip()
+    lower = raw_usd.lower()
+
+    if lower in ("", "none", "off", "0", "false"):
+        usd_path: str | None = None
+    elif lower in ("default", "warehouse"):
+        usd_path = WAREHOUSE_USD_URL
+    elif lower in ("forklifts", "warehouse_with_forklifts"):
+        usd_path = WAREHOUSE_FORKLIFTS_USD_URL
+    elif "://" in raw_usd:
+        usd_path = raw_usd
+    else:
+        p = Path(raw_usd).expanduser()
+        if p.exists():
+            usd_path = str(p.resolve())
+        elif (_REPO_ROOT / p).exists():
+            usd_path = str((_REPO_ROOT / p).resolve())
+        else:
+            usd_path = str(p)
+
+    raw_pos = os.environ.get("SO101_BACKGROUND_POS", "").strip()
+    pos = _parse_vec3_env(raw_pos, "SO101_BACKGROUND_POS") if raw_pos else scenario.background_pos
+
+    raw_yaw = os.environ.get("SO101_BACKGROUND_YAW_DEG", "").strip()
+    yaw_deg = float(raw_yaw) if raw_yaw else float(scenario.background_yaw_deg)
+    half_rad = 0.5 * math.radians(yaw_deg)
+    rot_xyzw = (0.0, 0.0, math.sin(half_rad), math.cos(half_rad))
+
+    raw_scale = os.environ.get("SO101_BACKGROUND_SCALE", "").strip()
+    scale = _parse_vec3_env(raw_scale, "SO101_BACKGROUND_SCALE") if raw_scale else scenario.background_scale
+
+    raw_hide = os.environ.get("SO101_HIDE_DESK", "").strip().lower()
+    if raw_hide in ("1", "true", "yes", "on"):
+        hide_desk = True
+    elif raw_hide in ("0", "false", "no", "off"):
+        hide_desk = False
+    else:
+        hide_desk = bool(scenario.hide_desk)
+
+    return usd_path, pos, rot_xyzw, scale, hide_desk
+
+
+def _spawn_visual_only_usd(
+    prim_path: str,
+    cfg: sim_utils.UsdFileCfg,
+    translation: tuple[float, float, float] | None = None,
+    orientation: tuple[float, float, float, float] | None = None,
+    **kwargs,
+):
+    """物理コライダ・剛体属性を除去し、見た目専用背景として USD をスポーンする（Newton 物理負荷ゼロ）。"""
+    from pxr import Usd, UsdPhysics
+
+    from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
+
+    prim = spawn_from_usd(prim_path, cfg, translation=translation, orientation=orientation, **kwargs)
+    for child in Usd.PrimRange(prim):
+        if child.HasAPI(UsdPhysics.CollisionAPI):
+            child.RemoveAPI(UsdPhysics.CollisionAPI)
+            child.RemoveAPI(UsdPhysics.MeshCollisionAPI)
+            child.RemoveProperty("physics:collisionEnabled")
+            child.RemoveProperty("physics:approximation")
+        if child.HasAPI(UsdPhysics.RigidBodyAPI):
+            child.RemoveAPI(UsdPhysics.RigidBodyAPI)
+    return prim
+
+
+@clone
+def _spawn_invisible_desk_with_contact_material(
+    prim_path: str,
+    cfg: Any,
+    translation: tuple[float, float, float] | None = None,
+    orientation: tuple[float, float, float, float] | None = None,
+    **kwargs,
+):
+    """物理コライダ・接触マテリアルを維持しつつ、机の見た目だけを非表示にしてスポーンする。"""
+    from pxr import UsdGeom
+
+    prim = _spawn_usd_with_contact_material(
+        prim_path, cfg, translation=translation, orientation=orientation, **kwargs
+    )
+    UsdGeom.Imageable(prim).MakeInvisible()
+    return prim
 
 
 def _make_overhead_camera_cfg() -> CameraCfg:
@@ -146,6 +266,29 @@ def build_worktable_env_cfg(scenario: WorktableScenarioCfg, *, closed_loop: bool
 
     # 4. 全体俯瞰カメラ
     scene_attrs["overhead_camera"] = _make_overhead_camera_cfg()
+
+    # 5. 工場・倉庫などの見た目専用背景 USD（物理コライダ除去済み・未指定時は従来通り背景なし）
+    bg_usd_path, bg_pos, bg_rot_xyzw, bg_scale, hide_desk = resolve_worktable_background_settings(scenario)
+    if bg_usd_path is not None:
+        scene_attrs["background"] = AssetBaseCfg(
+            prim_path="/World/Background",
+            spawn=sim_utils.UsdFileCfg(
+                usd_path=bg_usd_path,
+                scale=bg_scale,
+                func=_spawn_visual_only_usd,
+            ),
+            init_state=AssetBaseCfg.InitialStateCfg(pos=bg_pos, rot=bg_rot_xyzw),
+        )
+    if hide_desk:
+        # 工場 USD 側の机と見た目が重ならないよう、物理天板の接触判定だけ残して既存机を非表示化
+        scene_attrs["desk"] = AssetBaseCfg(
+            prim_path="{ENV_REGEX_NS}/Desk",
+            spawn=sim_utils.UsdFileCfg(
+                usd_path=str(DESK_USD),
+                func=_spawn_invisible_desk_with_contact_material,
+            ),
+            init_state=AssetBaseCfg.InitialStateCfg(pos=(0.22, 0.0, 0.032), rot=(0.0, 0.0, 0.7071068, 0.7071068)),
+        )
 
     # 動的に @configclass シーンクラスを生成（Isaac Lab の InteractiveSceneCfg はクラス属性からエンティティを収集する）
     scene_cls = configclass(type("DynamicWorktableSceneCfg", (SO101SceneCfg,), scene_attrs))

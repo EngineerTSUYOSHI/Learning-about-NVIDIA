@@ -39,6 +39,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--box_height", type=float, default=None, help="シナリオ内の箱の高さを一時上書き [m]（例: 0.10）")
     parser.add_argument("--object_shape", type=str, default=None, help="シナリオ内の主対象形状を一時上書き（ball/cube/cylinder/cone/triangular_pyramid/nut/screw）")
     parser.add_argument("--object_diameter", type=float, default=None, help="シナリオ内の主対象サイズ（直径）を一時上書き [m]")
+    parser.add_argument(
+        "--background_usd",
+        type=str,
+        default=None,
+        help="工場・倉庫などの見た目専用背景 USD パスまたはプリセット（warehouse / forklifts / none / ローカルUSDパス）",
+    )
+    parser.add_argument(
+        "--background_pos",
+        type=str,
+        default=None,
+        help="背景 USD の配置オフセット 'x,y,z' [m]（例: '0,0,-0.78'）",
+    )
+    parser.add_argument("--background_yaw_deg", type=float, default=None, help="背景 USD の Z 軸回転角度 [deg]")
+    parser.add_argument(
+        "--background_scale",
+        type=str,
+        default=None,
+        help="背景 USD のスケール（単一数値または 'sx,sy,sz'、例: '1.0'）",
+    )
+    parser.add_argument(
+        "--hide_desk",
+        action="store_true",
+        default=False,
+        help="背景 USD 側に机がある場合、既存の机の見た目だけを非表示にして物理天板のみ残す",
+    )
     parser.add_argument("--list_scenarios", action="store_true", help="利用可能なシナリオ一覧を表示して終了する")
     parser.add_argument("--vlm_url", type=str, default="http://localhost:11434/api/chat", help="ローカルVLM（Ollama）のAPI URL")
     parser.add_argument("--vlm_model", type=str, default="gemma4:12b", help="使用するローカルVLMモデル名")
@@ -159,9 +184,38 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["SO101_VLM_URL"] = args.vlm_url
     os.environ["SO101_VLM_MODEL"] = args.vlm_model
 
+    if args.background_usd is not None:
+        os.environ["SO101_BACKGROUND_USD"] = args.background_usd
+    if args.background_pos is not None:
+        os.environ["SO101_BACKGROUND_POS"] = args.background_pos
+    if args.background_yaw_deg is not None:
+        os.environ["SO101_BACKGROUND_YAW_DEG"] = str(args.background_yaw_deg)
+    if args.background_scale is not None:
+        os.environ["SO101_BACKGROUND_SCALE"] = args.background_scale
+    if args.hide_desk:
+        os.environ["SO101_HIDE_DESK"] = "1"
+
     scenario = None
     if args.scenario:
         from isaaclab_tutorial.scenarios import apply_cli_overrides, load_scenario
+
+        bg_pos_tuple = None
+        if args.background_pos is not None:
+            parts = [float(tok.strip()) for tok in args.background_pos.split(",")]
+            if len(parts) != 3:
+                raise ValueError(f"--background_pos は 'x,y,z' の 3 数値で指定してください: {args.background_pos!r}")
+            bg_pos_tuple = (parts[0], parts[1], parts[2])
+        bg_scale_tuple = None
+        if args.background_scale is not None:
+            parts = [float(tok.strip()) for tok in args.background_scale.split(",")]
+            if len(parts) == 1:
+                bg_scale_tuple = (parts[0], parts[0], parts[0])
+            elif len(parts) == 3:
+                bg_scale_tuple = (parts[0], parts[1], parts[2])
+            else:
+                raise ValueError(
+                    f"--background_scale は単一数値または 'sx,sy,sz' で指定してください: {args.background_scale!r}"
+                )
 
         scenario = load_scenario(args.scenario)
         scenario = apply_cli_overrides(
@@ -169,6 +223,11 @@ def main(argv: list[str] | None = None) -> int:
             box_height=args.box_height,
             object_shape=args.object_shape,
             object_diameter=args.object_diameter,
+            background_usd=args.background_usd,
+            background_pos=bg_pos_tuple,
+            background_yaw_deg=args.background_yaw_deg,
+            background_scale=bg_scale_tuple,
+            hide_desk=True if args.hide_desk else None,
         )
         print(f"[Scenario] {scenario.name}: {scenario.description}")
         is_multi_box_task = scenario.is_multi_box
