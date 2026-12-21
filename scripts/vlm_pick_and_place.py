@@ -65,8 +65,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="背景 USD 側に机がある場合、既存の机の見た目だけを非表示にして物理天板のみ残す",
     )
     parser.add_argument("--list_scenarios", action="store_true", help="利用可能なシナリオ一覧を表示して終了する")
-    parser.add_argument("--vlm_url", type=str, default="http://localhost:11434/api/chat", help="ローカルVLM（Ollama）のAPI URL")
-    parser.add_argument("--vlm_model", type=str, default="gemma4:12b", help="使用するローカルVLMモデル名")
+    parser.add_argument(
+        "--vlm_provider",
+        type=str,
+        default="auto",
+        choices=("auto", "ollama", "gemini", "openai"),
+        help="VLMプロバイダ（auto / ollama / gemini / openai。auto は URL・モデル名から自動判定）",
+    )
+    parser.add_argument("--vlm_url", type=str, default="http://localhost:11434/api/chat", help="VLM API の URL（gemini / openai 時は未指定で公式エンドポイントを使用）")
+    parser.add_argument("--vlm_model", type=str, default=None, help="使用する VLM モデル名（未指定時: ollama=gemma4:12b, gemini=gemini-robotics-er-2-preview, openai=gpt-4o）")
     parser.add_argument(
         "--target_box",
         type=str,
@@ -180,7 +187,16 @@ def main(argv: list[str] | None = None) -> int:
         print("エラー: --checkpoint を指定してください（例: --checkpoint models/model_latest.pt）", file=sys.stderr)
         return 2
 
+    if args.vlm_model is None:
+        if args.vlm_provider == "gemini":
+            args.vlm_model = "gemini-robotics-er-2-preview"
+        elif args.vlm_provider == "openai":
+            args.vlm_model = "gpt-4o"
+        else:
+            args.vlm_model = "gemma4:12b"
+
     os.environ["SO101_VLM_MODE"] = "mock" if args.mock_vlm else "auto"
+    os.environ["SO101_VLM_PROVIDER"] = args.vlm_provider
     os.environ["SO101_VLM_URL"] = args.vlm_url
     os.environ["SO101_VLM_MODEL"] = args.vlm_model
 

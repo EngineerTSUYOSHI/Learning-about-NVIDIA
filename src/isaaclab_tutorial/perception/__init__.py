@@ -12,7 +12,9 @@ from .vlm_client import (
     ask_local_vlm_target_box,
     parse_empty_slot_response,
     parse_plan_step_response,
+    post_vlm_chat,
     resolve_target_box_color,
+    resolve_vlm_provider,
 )
 
 __all__ = [
@@ -28,5 +30,7 @@ __all__ = [
     "get_overhead_camera_params",
     "parse_empty_slot_response",
     "parse_plan_step_response",
+    "post_vlm_chat",
     "resolve_target_box_color",
+    "resolve_vlm_provider",
 ]
