@@ -50,8 +50,8 @@ def calibrate_fk_table(env: ManagerBasedRLEnv) -> tuple[torch.Tensor, torch.Tens
     all_joint_ids = env._so101_vlm_all_joint_ids
 
     pans = torch.linspace(-1.75, 1.75, 29, device=device)
-    lifts = torch.linspace(-0.75, 1.15, 15, device=device)
-    elbows = torch.linspace(-1.15, 0.55, 13, device=device)
+    lifts = torch.linspace(-0.95, 1.15, 19, device=device)
+    elbows = torch.linspace(-1.15, 1.45, 21, device=device)
     grid_pan, grid_lift, grid_elbow = torch.meshgrid(pans, lifts, elbows, indexing="ij")
     num_pts = grid_pan.numel()
 

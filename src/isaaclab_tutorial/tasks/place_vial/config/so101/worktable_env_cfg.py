@@ -164,11 +164,32 @@ def _make_overhead_camera_cfg() -> CameraCfg:
     )
 
 
+def _make_wrist_camera_cfg() -> CameraCfg:
+    """Pure LLM マルチビュー用の手首カメラ（320x240 RGB）設定を返す。"""
+    return CameraCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/gripper/wowrobo_2MP_camera/pinhole",
+        spawn=PinholeCameraCfg(focal_length=13.6, horizontal_aperture=20.955 * 80 / 64),
+        offset=CameraCfg.OffsetCfg(convention="opengl"),
+        data_types=["rgb"],
+        width=320,
+        height=240,
+        update_period=0.0,
+        update_latest_camera_pose=True,
+        renderer_cfg=_overhead_renderer_cfg(),
+        background_color=(0.3, 0.3, 0.3),
+    )
+
+
 def _camel(name: str) -> str:
     return "".join(part.capitalize() for part in name.replace("-", "_").split("_") if part)
 
 
-def build_worktable_env_cfg(scenario: WorktableScenarioCfg, *, closed_loop: bool = False) -> SO101VialEnvCfg:
+def build_worktable_env_cfg(
+    scenario: WorktableScenarioCfg,
+    *,
+    closed_loop: bool = False,
+    enable_wrist_camera: bool = False,
+) -> SO101VialEnvCfg:
     """``WorktableScenarioCfg`` から汎用ワークテーブル環境設定（``SO101WorktableEnvCfg``）を生成する。
 
     Args:
@@ -264,8 +285,10 @@ def build_worktable_env_cfg(scenario: WorktableScenarioCfg, *, closed_loop: bool
                 ),
             )
 
-    # 4. 全体俯瞰カメラ
+    # 4. 全体俯瞰カメラ（および Pure LLM 用の手首カメラ）
     scene_attrs["overhead_camera"] = _make_overhead_camera_cfg()
+    if enable_wrist_camera:
+        scene_attrs["wrist_camera"] = _make_wrist_camera_cfg()
 
     # 5. 工場・倉庫などの見た目専用背景 USD（物理コライダ除去済み・未指定時は従来通り背景なし）
     bg_usd_path, bg_pos, bg_rot_xyzw, bg_scale, hide_desk = resolve_worktable_background_settings(scenario)

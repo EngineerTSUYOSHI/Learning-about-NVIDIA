@@ -22,6 +22,9 @@ def test_parse_tool_call_single_and_multi():
     assert multi["calls"][0]["tool"] == "move_to_pixel"
     assert multi["calls"][1]["tool"] == "set_gripper"
 
+    delta = parse_tool_call_response('{"thought": "微調整", "tool": "move_eef_delta", "args": {"dx": 0.02, "dy": -0.01, "dz": 0.0}}')
+    assert delta["calls"] == [{"tool": "move_eef_delta", "args": {"dx": 0.02, "dy": -0.01, "dz": 0.0}}]
+
 
 def test_parse_tool_call_rejects_unknown_tool():
     with pytest.raises(ValueError):

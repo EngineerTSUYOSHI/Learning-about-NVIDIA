@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+from pathlib import Path
 import urllib.request
 
 import pytest
@@ -54,6 +56,7 @@ def test_post_vlm_chat_gemini(monkeypatch: pytest.MonkeyPatch):
     parts = captured["body"]["contents"][0]["parts"]
     assert parts[0]["text"] == "hello"
     assert parts[1]["inline_data"]["data"] == "QUJD"
+    assert captured["body"]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 512}
 
 
 def test_post_vlm_chat_openai(monkeypatch: pytest.MonkeyPatch):
@@ -90,3 +93,44 @@ def test_post_vlm_chat_ollama(monkeypatch: pytest.MonkeyPatch):
     assert out == "ok-ollama"
     assert captured["url"] == "http://localhost:11434/api/chat"
     assert captured["body"]["messages"][0]["images"] == ["QUJD"]
+
+
+def test_post_vlm_messages_multiturn_gemini(monkeypatch: pytest.MonkeyPatch):
+    from isaaclab_tutorial.perception.vlm_client import post_vlm_messages
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    captured: dict = {}
+
+    def fake_urlopen(req, timeout=120):
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResponse({"candidates": [{"content": {"parts": [{"text": '{"thought": "ok", "calls": []}'}]}}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    msgs = [
+        {"role": "user", "text": "turn1", "images": ["AAA", "BBB"]},
+        {"role": "assistant", "text": '{"calls": []}'},
+        {"role": "user", "text": "turn2", "images": ["CCC"]},
+    ]
+    out = post_vlm_messages(msgs, vlm_model="gemini-3.1-pro-preview", vlm_provider="gemini")
+    assert "ok" in out
+    assert len(captured["body"]["contents"]) == 3
+    assert captured["body"]["contents"][0]["role"] == "user"
+    assert captured["body"]["contents"][1]["role"] == "model"
+    assert captured["body"]["contents"][2]["role"] == "user"
+
+
+def test_load_dotenv_if_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from isaaclab_tutorial.perception.vlm_client import load_dotenv_if_present
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "already-set")
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        '# comment\nGEMINI_API_KEY="from-dotenv-gemini"\nexport OPENAI_API_KEY=ignored-override\n',
+        encoding="utf-8",
+    )
+    loaded = load_dotenv_if_present(env_file)
+    assert loaded == env_file
+    assert os.environ.get("GEMINI_API_KEY") == "from-dotenv-gemini"
+    # 既存の環境変数は上書きしないこと
+    assert os.environ.get("OPENAI_API_KEY") == "already-set"

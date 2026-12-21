@@ -13,6 +13,7 @@ from .vlm_client import (
     parse_empty_slot_response,
     parse_plan_step_response,
     post_vlm_chat,
+    post_vlm_messages,
     resolve_target_box_color,
     resolve_vlm_provider,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "parse_empty_slot_response",
     "parse_plan_step_response",
     "post_vlm_chat",
+    "post_vlm_messages",
     "resolve_target_box_color",
     "resolve_vlm_provider",
 ]

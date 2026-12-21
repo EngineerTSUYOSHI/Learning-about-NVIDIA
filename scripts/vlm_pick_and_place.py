@@ -175,6 +175,9 @@ def _prompt_while_rendering(raw_env, prompt: str) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from isaaclab_tutorial.perception.vlm_client import load_dotenv_if_present
+
+    load_dotenv_if_present()
     args = _parse_args(argv)
     if args.list_scenarios:
         from isaaclab_tutorial.scenarios import list_scenarios, load_scenario
@@ -275,7 +278,12 @@ def main(argv: list[str] | None = None) -> int:
         from isaaclab_tutorial.tasks.place_vial.config.so101.worktable_env_cfg import build_worktable_env_cfg
 
         env_cfg = resolve_presets(
-            build_worktable_env_cfg(scenario, closed_loop=(args.closed_loop or args.pure_llm)), presets
+            build_worktable_env_cfg(
+                scenario,
+                closed_loop=(args.closed_loop or args.pure_llm),
+                enable_wrist_camera=bool(args.pure_llm),
+            ),
+            presets,
         )
         agent_cfg = load_cfg_from_registry("IsaacTutorial-Worktable-SO101", "rsl_rl_cfg_entry_point")
     else:
