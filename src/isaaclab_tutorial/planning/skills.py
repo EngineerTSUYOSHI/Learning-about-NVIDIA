@@ -363,3 +363,92 @@ class RobotSkills:
                     return SkillStatus(ok=True, reason="placed", steps=steps)
 
         return SkillStatus(ok=False, reason="place_timeout", steps=steps)
+
+    # ------------------------------------------------------------------
+    # Pure LLM ツール呼び出し用プリミティブ（RL モデル非依存）
+    # ------------------------------------------------------------------
+    def get_eef_pos(self) -> tuple[float, float, float]:
+        """現在の両爪中心（TCP）のロボット基準ローカル座標 ``(x, y, z)`` [m] を返す。"""
+        from isaaclab_tutorial.tasks.place_vial.mdp.task import grasp_center_w
+
+        origins = self.raw_env.scene.env_origins[0]
+        tcp = grasp_center_w(self.raw_env)[0] - origins
+        return (float(tcp[0].item()), float(tcp[1].item()), float(tcp[2].item()))
+
+    def move_eef(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        max_steps: int = 85,
+        tol_m: float = 0.015,
+    ) -> SkillStatus:
+        """FK テーブルと等速軌道追従を使って、手先（TCP）を任意のローカル 3D 座標 ``(x, y, z)`` へ移動する。"""
+        from isaaclab_tutorial.control.fk_trajectory import solve_arm_joints_from_table
+
+        ensure_vlm_state(self.raw_env)
+        # 安全ワークスペース内へクランプ（机突き抜け・可動域外を防止）
+        cx = max(0.14, min(0.44, float(x)))
+        cy = max(-0.26, min(0.26, float(y)))
+        cz = max(0.050, min(0.28, float(z)))
+
+        device = self.raw_env.device
+        arm_ids = self.raw_env._so101_vlm_arm_joint_ids
+        current_q = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
+        target_xyz = torch.tensor([[cx, cy, cz]], dtype=torch.float32, device=device)
+        target_q = solve_arm_joints_from_table(self.raw_env, target_xyz)
+
+        if not hasattr(self.raw_env, "_so101_vlm_gripper_open"):
+            self.raw_env._so101_vlm_gripper_open = torch.ones(self.raw_env.num_envs, dtype=torch.bool, device=device)
+        self.raw_env._so101_vlm_phase[:] = -3
+        self.raw_env._so101_vlm_phase_timer[:] = 0
+        self.raw_env._so101_vlm_cmd_q[:] = current_q
+        self.raw_env._so101_vlm_target_q[:] = target_q
+
+        steps = 0
+        for _ in range(max_steps):
+            if not self._step_once():
+                return SkillStatus(ok=False, reason="sim_stopped", steps=steps)
+            steps += 1
+            q_now = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
+            ex, ey, ez = self.get_eef_pos()
+            err_m = math.sqrt((ex - cx) ** 2 + (ey - cy) ** 2 + (ez - cz) ** 2)
+            if err_m < tol_m and float((q_now - target_q).abs().amax().item()) < 0.05:
+                break
+
+        ex, ey, ez = self.get_eef_pos()
+        return SkillStatus(
+            ok=True,
+            reason="moved_eef",
+            steps=steps,
+            details={"target_xyz": (round(cx, 3), round(cy, 3), round(cz, 3)), "actual_xyz": (round(ex, 3), round(ey, 3), round(ez, 3))},
+        )
+
+    def set_gripper(self, open_gripper: bool, *, hold_steps: int = 25) -> SkillStatus:
+        """現在のアーム姿勢を維持したままグリッパーを開閉する（``True=開く``, ``False=閉じる``）。"""
+        ensure_vlm_state(self.raw_env)
+        device = self.raw_env.device
+        arm_ids = self.raw_env._so101_vlm_arm_joint_ids
+        current_q = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
+
+        if not hasattr(self.raw_env, "_so101_vlm_gripper_open"):
+            self.raw_env._so101_vlm_gripper_open = torch.ones(self.raw_env.num_envs, dtype=torch.bool, device=device)
+        self.raw_env._so101_vlm_gripper_open[:] = bool(open_gripper)
+        self.raw_env._so101_vlm_phase[:] = -3
+        self.raw_env._so101_vlm_phase_timer[:] = 0
+        self.raw_env._so101_vlm_cmd_q[:] = current_q
+        self.raw_env._so101_vlm_target_q[:] = current_q
+
+        steps = 0
+        for _ in range(hold_steps):
+            if not self._step_once():
+                return SkillStatus(ok=False, reason="sim_stopped", steps=steps)
+            steps += 1
+        holding = bool(ball_is_holding(self.raw_env)[0].item())
+        return SkillStatus(
+            ok=True,
+            reason="gripper_opened" if open_gripper else "gripper_closed",
+            steps=steps,
+            details={"open": bool(open_gripper), "holding": holding},
+        )

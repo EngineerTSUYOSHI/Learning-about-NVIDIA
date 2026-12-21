@@ -91,6 +91,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Phase 5 クローズドループモード（VLM状況判断→原子スキル実行→失敗時自動リカバリ→完了確認）を有効化する",
     )
     parser.add_argument(
+        "--pure_llm",
+        action="store_true",
+        help="Pure LLM ツール呼び出しモード（RL モデルを使わず、LLM が move_eef/set_gripper 等を直接呼んで制御する）",
+    )
+    parser.add_argument("--max_llm_turns", type=int, default=12, help="Pure LLM モード時の最大対話ターン数")
+    parser.add_argument(
         "--instruction",
         type=str,
         default=None,
@@ -183,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {sc.name:<28s} ({p.relative_to(p.parents[1])}): {sc.description}")
         return 0
 
-    if not args.checkpoint:
+    if not args.checkpoint and not args.pure_llm:
         print("エラー: --checkpoint を指定してください（例: --checkpoint models/model_latest.pt）", file=sys.stderr)
         return 2
 
@@ -268,12 +274,14 @@ def main(argv: list[str] | None = None) -> int:
     if scenario is not None:
         from isaaclab_tutorial.tasks.place_vial.config.so101.worktable_env_cfg import build_worktable_env_cfg
 
-        env_cfg = resolve_presets(build_worktable_env_cfg(scenario, closed_loop=args.closed_loop), presets)
+        env_cfg = resolve_presets(
+            build_worktable_env_cfg(scenario, closed_loop=(args.closed_loop or args.pure_llm)), presets
+        )
         agent_cfg = load_cfg_from_registry("IsaacTutorial-Worktable-SO101", "rsl_rl_cfg_entry_point")
     else:
         env_cfg = resolve_presets(load_cfg_from_registry(args.task, "env_cfg_entry_point"), presets)
         agent_cfg = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
-        if args.closed_loop:
+        if args.closed_loop or args.pure_llm:
             env_cfg.terminations.ball_dropped = None
             env_cfg.terminations.ball_out_of_bounds = None
             env_cfg.terminations.time_out = None
@@ -310,10 +318,15 @@ def main(argv: list[str] | None = None) -> int:
         raw_env = ManagerBasedRLEnv(env_cfg)
         vec_env = RslRlVecEnvWrapper(raw_env, clip_actions=agent_cfg.clip_actions)
         try:
-            agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, check_rsl_rl_version())
-            runner = create_rsl_rl_runner(vec_env, agent_cfg)
-            runner.load(args.checkpoint)
-            policy = runner.get_inference_policy(device=raw_env.device)
+            if args.pure_llm and not args.checkpoint:
+                # Pure LLM モードでは RL モデル不要（ゼロアクションのダミーポリシーでツール軌道制御のみ実行）
+                action_dim = vec_env.num_actions
+                policy = lambda _obs: torch.zeros((raw_env.num_envs, action_dim), device=raw_env.device)
+            else:
+                agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, check_rsl_rl_version())
+                runner = create_rsl_rl_runner(vec_env, agent_cfg)
+                runner.load(args.checkpoint)
+                policy = runner.get_inference_policy(device=raw_env.device)
 
             from isaaclab_tutorial.perception import (
                 ask_local_vlm_target_box,
@@ -341,6 +354,54 @@ def main(argv: list[str] | None = None) -> int:
                         return resolve_target_box_color(instruction), "フォールバック判定"
                     except ValueError:
                         return None, f"VLM接続に失敗し、指示から箱を特定できませんでした: {err}"
+
+            if args.pure_llm:
+                from isaaclab_tutorial.planning import PureLLMToolAgent, RobotSkills
+
+                skills = RobotSkills(vec_env, raw_env, policy)
+                agent = PureLLMToolAgent(
+                    skills,
+                    vlm_url=args.vlm_url,
+                    vlm_model=args.vlm_model,
+                    vlm_provider=args.vlm_provider,
+                    mock_vlm=args.mock_vlm,
+                    max_turns=args.max_llm_turns,
+                )
+                for ep in range(args.episodes):
+                    skills.reset_episode()
+                    _render_initial_frames(raw_env, num_frames=5)
+                    if not raw_env.sim.is_running():
+                        break
+                    while True:
+                        if args.instruction:
+                            instruction = args.instruction
+                        else:
+                            user_in = _prompt_while_rendering(
+                                raw_env,
+                                f"\n[PureLLM {ep + 1}/{args.episodes}] 指示を入力してください（例: 青いボールを箱に入れて、qで終了）> ",
+                            )
+                            if user_in is None:
+                                return 0
+                            if not user_in:
+                                continue
+                            if user_in.lower() in ("q", "quit", "exit"):
+                                print("終了します。")
+                                return 0
+                            instruction = user_in
+
+                        print(f"\n=== エピソード {ep + 1}/{args.episodes} PureLLM 開始 (provider={args.vlm_provider}, model={args.vlm_model}) ===")
+                        result = agent.run_instruction(instruction)
+                        print(
+                            f"=== エピソード {ep + 1} 結果: status={result.status} "
+                            f"(turns={result.turns}, tool_calls={result.tool_calls}, 理由={result.reason}) ==="
+                        )
+                        if result.status == "rejected" and not args.instruction:
+                            print(f"[再指示のお願い] {result.reason}")
+                            continue
+                        if result.status == "stopped":
+                            return 0
+                        break
+                return 0
 
             if args.closed_loop:
                 from isaaclab_tutorial.planning import ClosedLoopVLMPlanner, RobotSkills

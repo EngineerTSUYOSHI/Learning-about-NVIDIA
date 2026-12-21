@@ -134,8 +134,18 @@ class VLMGuidedGripperAction(RelativeJointPositionAction):
             ).unsqueeze(-1)
             pregrasp_cmd = ((target_pregrasp_grip - current_grip) / self._scale).clamp(-1.0, 1.0)
 
+            # Phase -3 (PURE_LLM 自由制御): _so101_vlm_gripper_open に従って開閉
             # Phase -2 (LOOK_AROUND) / Phase -1 (GO_HOME) / Phase 5 (RELEASE) / Phase 6 (RETRACT) は指を開く (+1.0)
-            should_open = (phase < 0) | (phase == 5) | (phase == 6)
+            free_open = getattr(
+                self._env,
+                "_so101_vlm_gripper_open",
+                torch.ones_like(phase, dtype=torch.bool),
+            )
+            should_open = torch.where(
+                phase == -3,
+                free_open,
+                (phase < 0) | (phase == 5) | (phase == 6),
+            )
             transport_cmd = torch.where(should_open, 1.0, -1.0).unsqueeze(-1)
 
             grip_cmd = torch.where((phase == 0).unsqueeze(-1), pregrasp_cmd, transport_cmd)

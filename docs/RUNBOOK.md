@@ -128,6 +128,50 @@ uv run python scripts/vlm_pick_and_place.py \
 
 > **補足**: シナリオ YAML に `background_usd` / `background_pos` / `background_yaw_deg` / `background_scale` / `hide_desk` を直接記述するか、環境変数 `SO101_BACKGROUND_USD` 等でも指定できます。`--hide_desk` を付けると、物理天板の接触判定だけを残して既存机の見た目のみ非表示になります。
 
+### 2-7. マルチプロバイダ VLM（Ollama / Gemini API / OpenAI 互換）＆ Pure LLM モード（`--pure_llm`）
+`--vlm_provider` でローカル Ollama / Gemini API（`gemini-robotics-er-2-preview` 等） / OpenAI 互換 API（Astra 6.3 等）を切り替えられます。さらに `--pure_llm` を指定すると、**RL モデル（`--checkpoint`）なしで LLM のツール呼び出し（`move_to_pixel` / `move_eef` / `set_gripper` / `go_home`）のみ**で操作検証できます。
+
+```bash
+# 1. ローカル LLM (Ollama) で Pure LLM ツール呼び出しを試す（RL モデル不要）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario single_box_square \
+  --pure_llm \
+  --vlm_provider ollama --vlm_model gemma4:12b \
+  --instruction "青いボールを箱に入れて" \
+  --episodes 1 --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
+# 2. Gemini Robotics ER 2（または gemini-2.5-flash）でハイブリッド（--closed_loop）を試す
+export GEMINI_API_KEY="YOUR_API_KEY"
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario three_color_boxes \
+  --checkpoint models/model_latest.pt \
+  --closed_loop \
+  --vlm_provider gemini --vlm_model gemini-robotics-er-2-preview \
+  --instruction "青い箱に入れて" \
+  --episodes 1 --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
+# 3. Gemini Robotics ER 2 で Pure LLM モード（RL なし）を試す
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario single_box_square \
+  --pure_llm \
+  --vlm_provider gemini --vlm_model gemini-robotics-er-2-preview \
+  --instruction "青いボールを箱に入れて" \
+  --episodes 1 --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
+# 4. OpenAI 互換 API（Astra 6.3 等）で試す
+export OPENAI_API_KEY="YOUR_API_KEY"
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario single_box_square \
+  --pure_llm \
+  --vlm_provider openai --vlm_model gpt-6.3-astra \
+  --instruction "青いボールを箱に入れて" \
+  --episodes 1 --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+```
+
 ---
 
 ## 3. 単腕 RL 把持モデルの評価・再生・学習（状態タスク・`presets=newton_mjwarp` のみ）
