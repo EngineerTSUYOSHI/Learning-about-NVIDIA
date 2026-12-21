@@ -129,20 +129,29 @@ uv run python scripts/vlm_pick_and_place.py \
 > **補足**: シナリオ YAML に `background_usd` / `background_pos` / `background_yaw_deg` / `background_scale` / `hide_desk` を直接記述するか、環境変数 `SO101_BACKGROUND_USD` 等でも指定できます。`--hide_desk` を付けると、物理天板の接触判定だけを残して既存机の見た目のみ非表示になります。
 
 ### 2-7. マルチプロバイダ VLM（Ollama / Gemini API / OpenAI 互換）＆ Pure LLM モード（`--pure_llm`）
-`--vlm_provider` でローカル Ollama / Gemini API（`gemini-robotics-er-2-preview` 等） / OpenAI 互換 API（Astra 6.3 等）を切り替えられます。さらに `--pure_llm` を指定すると、**RL モデル（`--checkpoint`）なしで LLM のツール呼び出し（`move_to_pixel` / `move_eef` / `set_gripper` / `go_home`）のみ**で操作検証できます。
+`--vlm_provider` でローカル Ollama / Gemini API / OpenAI 互換 API（Astra 6.3 等）を切り替えられます。  
+さらに `--pure_llm` を指定すると、**RL モデル（`--checkpoint`）なしで、マルチビュー（座標グリッド付き俯瞰カメラ＋赤十字クロスヘア付き手首カメラ）とマルチターン会話によるツール呼び出し（`move_to_pixel` / `move_eef` / `move_eef_delta` / `set_gripper` / `go_home`）のみ**で操作検証できます。
+
+#### 事前準備（外部 API キーを `.env` に設定）
+リポジトリルートに `.env` を作成してキーを記入しておけば、起動時に自動で読み込まれます（`.env` は `.gitignore` 対象）。
 
 ```bash
-# 1. ローカル LLM (Ollama) で Pure LLM ツール呼び出しを試す（RL モデル不要）
+cp .env.example .env
+# .env に GEMINI_API_KEY=... または OPENAI_API_KEY=... を記入
+```
+
+#### 実行例
+```bash
+# 1. ローカル LLM (Ollama) で Pure LLM ツール呼び出しを試す（RL モデル不要・無料）
 uv run python scripts/vlm_pick_and_place.py \
   --scenario single_box_square \
   --pure_llm \
   --vlm_provider ollama --vlm_model gemma4:12b \
-  --instruction "青いボールを箱に入れて" \
-  --episodes 1 --visualizer newton \
+  --instruction "箱の外にある青いボールを箱の空きスペースに入れて" \
+  --max_llm_turns 10 --episodes 1 --visualizer newton \
   presets=newton_mjwarp,newton_renderer
 
-# 2. Gemini Robotics ER 2（または gemini-2.5-flash）でハイブリッド（--closed_loop）を試す
-export GEMINI_API_KEY="YOUR_API_KEY"
+# 2. Gemini Robotics ER 2（または gemini-3.8-flash）でハイブリッド（--closed_loop）を試す
 uv run python scripts/vlm_pick_and_place.py \
   --scenario three_color_boxes \
   --checkpoint models/model_latest.pt \
@@ -152,25 +161,27 @@ uv run python scripts/vlm_pick_and_place.py \
   --episodes 1 --visualizer newton \
   presets=newton_mjwarp,newton_renderer
 
-# 3. Gemini Robotics ER 2 で Pure LLM モード（RL なし）を試す
+# 3. Gemini 最上位（gemini-3.1-pro-preview-customtools / gemini-3.8-flash / gemini-robotics-er-2-preview）で Pure LLM（RL なし）を試す
+SO101_GEMINI_THINKING_BUDGET=2048 \
 uv run python scripts/vlm_pick_and_place.py \
   --scenario single_box_square \
   --pure_llm \
-  --vlm_provider gemini --vlm_model gemini-robotics-er-2-preview \
-  --instruction "青いボールを箱に入れて" \
-  --episodes 1 --visualizer newton \
+  --vlm_provider gemini --vlm_model gemini-3.1-pro-preview-customtools \
+  --instruction "箱の外にある青いボールを箱の空きスペースに入れて" \
+  --max_llm_turns 15 --episodes 1 --visualizer newton \
   presets=newton_mjwarp,newton_renderer
 
-# 4. OpenAI 互換 API（Astra 6.3 等）で試す
-export OPENAI_API_KEY="YOUR_API_KEY"
+# 4. OpenAI 互換 API（gpt-6.3-astra 等）で Pure LLM（RL なし）を試す
 uv run python scripts/vlm_pick_and_place.py \
   --scenario single_box_square \
   --pure_llm \
   --vlm_provider openai --vlm_model gpt-6.3-astra \
-  --instruction "青いボールを箱に入れて" \
-  --episodes 1 --visualizer newton \
+  --instruction "箱の外にある青いボールを箱の空きスペースに入れて" \
+  --max_llm_turns 10 --episodes 1 --visualizer newton \
   presets=newton_mjwarp,newton_renderer
 ```
+
+> **補足**: Gemini 3.x の思考トークン上限は `SO101_GEMINI_THINKING_BUDGET`（既定 `512`、高速化は `0`、Pro の深い推論は `2048`）で調整できます。OpenAI 推論系（`gpt-6.3-astra` 等）では非対応の `temperature=0.0` を自動省略して送信します。
 
 ---
 
