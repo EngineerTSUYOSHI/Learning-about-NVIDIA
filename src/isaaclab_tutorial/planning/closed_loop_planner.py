@@ -46,6 +46,7 @@ class ClosedLoopVLMPlanner:
         *,
         vlm_url: str = "http://localhost:11434/api/chat",
         vlm_model: str = "gemma4:12b",
+        vlm_provider: str | None = None,
         mock_vlm: bool = False,
         max_retries: int = 3,
         max_placements: int = 4,
@@ -54,6 +55,7 @@ class ClosedLoopVLMPlanner:
         self.skills = skills
         self.vlm_url = vlm_url
         self.vlm_model = vlm_model
+        self.vlm_provider = vlm_provider
         self.mock_vlm = mock_vlm
         self.max_retries = max_retries
         self.max_placements = max_placements
@@ -166,6 +168,7 @@ class ClosedLoopVLMPlanner:
                 horizontal_aperture=horizontal_aperture,
                 vlm_url=self.vlm_url,
                 vlm_model=self.vlm_model,
+                vlm_provider=self.vlm_provider,
                 box_shape=box_shape,
                 box_size_x=box_size_x,
                 box_size_y=box_size_y,
@@ -187,6 +190,8 @@ class ClosedLoopVLMPlanner:
         looked_around = False
         skip_next_go_home = False
         history: list[dict[str, Any]] = []
+        conversation: list[dict[str, object]] = []
+        last_feedback: str | None = None
         max_cycles = self.max_placements + self.max_retries + 3
 
         for cycle in range(max_cycles):
@@ -203,6 +208,8 @@ class ClosedLoopVLMPlanner:
             skip_next_go_home = False
 
             rgb = self.skills.observe()
+            observe_wrist = getattr(self.skills, "observe_wrist", None)
+            wrist_rgb = observe_wrist() if callable(observe_wrist) else None
 
             if self.mock_vlm:
                 decision = self._mock_plan_step(instruction, completed)
@@ -221,8 +228,12 @@ class ClosedLoopVLMPlanner:
                         horizontal_aperture=horizontal_aperture,
                         vlm_url=self.vlm_url,
                         vlm_model=self.vlm_model,
+                        vlm_provider=self.vlm_provider,
                         exclude_boxes=footprints,
                         completed_count=completed,
+                        wrist_rgb_tensor=wrist_rgb,
+                        conversation=conversation,
+                        turn_feedback=last_feedback,
                     )
                 except Exception as err:
                     print(f"[ClosedLoop] VLM計画失敗のためモックフォールバック判定を使用: {err}")
@@ -240,6 +251,7 @@ class ClosedLoopVLMPlanner:
                     look_res = self.skills.look_around()
                     if not look_res.ok:
                         return PlannerResult("stopped", look_res.reason, completed, retries, history)
+                    last_feedback = "Moved the arm aside (look_around) to reveal the blind spot. Inspect the updated image(s)."
                     skip_next_go_home = True
                     continue
                 if completed > 0:
@@ -266,6 +278,7 @@ class ClosedLoopVLMPlanner:
                     look_res = self.skills.look_around()
                     if not look_res.ok:
                         return PlannerResult("stopped", look_res.reason, completed, retries, history)
+                    last_feedback = "Moved the arm aside (look_around) to check under the arm. Inspect the updated image(s)."
                     skip_next_go_home = True
                     continue
                 return PlannerResult(
@@ -307,6 +320,10 @@ class ClosedLoopVLMPlanner:
                 if pick_res.reason == "sim_stopped":
                     return PlannerResult("stopped", "sim_stopped", completed, retries, history)
                 retries += 1
+                last_feedback = (
+                    f"Pick failed at ({target_xy[0]:.3f}, {target_xy[1]:.3f}) with reason='{pick_res.reason}'. "
+                    "Re-observe the table and choose an accurate target bbox."
+                )
                 print(
                     f"[リカバリ {retries}/{self.max_retries}] 把持/持ち上げ失敗 ({pick_res.reason}) "
                     "-> ホーム復帰して再認識・リトライします"
@@ -328,6 +345,10 @@ class ClosedLoopVLMPlanner:
                 if place_res.reason == "sim_stopped":
                     return PlannerResult("stopped", "sim_stopped", completed, retries, history)
                 retries += 1
+                last_feedback = (
+                    f"Transport/place into {target_box} failed with reason='{place_res.reason}'. "
+                    "Re-observe the table and retry."
+                )
                 print(
                     f"[リカバリ {retries}/{self.max_retries}] 運搬/投入失敗 ({place_res.reason}) "
                     "-> ホーム復帰して再認識・リトライします"
@@ -347,9 +368,17 @@ class ClosedLoopVLMPlanner:
             history.append({"cycle": cycle, "verified_in_box": in_box, "object": picked_obj, "box": target_box})
             if in_box:
                 completed += 1
+                last_feedback = (
+                    f"Successfully picked and placed 1 object ({picked_obj}) into {target_box} "
+                    f"(previous plan reason: {reason}). Total completed placements: {completed}."
+                )
                 print(f"[ClosedLoop] 投入確認 OK: {picked_obj} -> {target_box} (累計完了={completed})")
             else:
                 retries += 1
+                last_feedback = (
+                    f"Placement verification failed: {picked_obj} was found outside {target_box}. "
+                    "Re-observe the table and retry."
+                )
                 print(
                     f"[リカバリ {retries}/{self.max_retries}] 投入確認で {picked_obj} が {target_box} 外に検出されました "
                     "-> 再認識してリトライします"

@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             build_worktable_env_cfg(
                 scenario,
                 closed_loop=(args.closed_loop or args.pure_llm),
-                enable_wrist_camera=bool(args.pure_llm),
+                enable_wrist_camera=bool(args.pure_llm or args.closed_loop),
             ),
             presets,
         )
@@ -419,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
                     skills,
                     vlm_url=args.vlm_url,
                     vlm_model=args.vlm_model,
+                    vlm_provider=args.vlm_provider,
                     mock_vlm=args.mock_vlm,
                     max_retries=args.max_retries,
                     simulate_drop_once=args.simulate_drop,

@@ -539,6 +539,7 @@ def ask_local_vlm_empty_slot(
     horizontal_aperture: float = 20.955,
     vlm_url: str = "http://localhost:11434/api/chat",
     vlm_model: str = "qwen2.5vl:7b",
+    vlm_provider: str | None = None,
     box_shape: str = "square",
     box_size_x: float = BOX_SIZE,
     box_size_y: float = BOX_SIZE,
@@ -583,7 +584,7 @@ def ask_local_vlm_empty_slot(
             "ボールが入っていない空いている区画を1つだけ選び、JSONのみで答えてください:\n"
             '{"empty_slot": "top_left" | "top_right" | "bottom_left" | "bottom_right"}'
         )
-    content = _post_ollama_chat(vlm_url, vlm_model, prompt, img_b64, timeout=90)
+    content = post_vlm_chat(prompt, img_b64, vlm_url=vlm_url, vlm_model=vlm_model, vlm_provider=vlm_provider, timeout=90)
     print(f"[VLM応答] {content}")
     return parse_empty_slot_response(content, box_shape=box_shape)
 
@@ -663,21 +664,8 @@ def parse_plan_step_response(
     }
 
 
-def ask_local_vlm_plan_step(
-    rgb_tensor: torch.Tensor,
-    *,
-    instruction: str,
-    available_boxes: list[tuple[str, str]],
-    cam_pos: tuple[float, float, float],
-    focal_length: float,
-    horizontal_aperture: float,
-    vlm_url: str = "http://localhost:11434/api/chat",
-    vlm_model: str = "gemma4:12b",
-    object_z: float = 0.06,
-    exclude_boxes: list[tuple[str, float, float, float, float]] | None = None,
-    completed_count: int = 0,
-) -> dict[str, object]:
-    """俯瞰画像とユーザー指示から「次に掴む物体の bbox・投入先の箱・完了/拒否」を VLM に判断させる。"""
+def _encode_rgb_tensor_png_b64(rgb_tensor: torch.Tensor) -> tuple[str, int, int]:
+    """RGB テンソル ``(1, H, W, 3)`` を PNG base64 文字列と ``(width, height)`` へ変換する。"""
     import numpy as np
     from PIL import Image
 
@@ -688,31 +676,110 @@ def ask_local_vlm_plan_step(
 
     buf = io.BytesIO()
     Image.fromarray(img_np).save(buf, format="PNG")
-    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return base64.b64encode(buf.getvalue()).decode("ascii"), img_w, img_h
+
+
+def ask_local_vlm_plan_step(
+    rgb_tensor: torch.Tensor,
+    *,
+    instruction: str,
+    available_boxes: list[tuple[str, str]],
+    cam_pos: tuple[float, float, float],
+    focal_length: float,
+    horizontal_aperture: float,
+    vlm_url: str = "http://localhost:11434/api/chat",
+    vlm_model: str = "gemma4:12b",
+    vlm_provider: str | None = None,
+    object_z: float = 0.06,
+    exclude_boxes: list[tuple[str, float, float, float, float]] | None = None,
+    completed_count: int = 0,
+    wrist_rgb_tensor: torch.Tensor | None = None,
+    conversation: list[dict[str, object]] | None = None,
+    turn_feedback: str | None = None,
+    max_image_turns: int = 2,
+) -> dict[str, object]:
+    """俯瞰（＋任意で指先）画像・会話履歴・ユーザー指示から次の 1 ステップを VLM に判断させる。
+
+    ``wrist_rgb_tensor`` が与えられた場合は俯瞰画像（Image 1）と指先カメラ画像（Image 2）の 2 枚を送信し、
+    ``conversation`` リストが与えられた場合は過去ターンのやり取りを保持したマルチターン送信を行う
+    （画像は直近 ``max_image_turns`` ターン分のみ残してコンテキスト肥大化を防ぐ）。
+    """
+    img_b64, img_w, img_h = _encode_rgb_tensor_png_b64(rgb_tensor)
+    images_b64: list[str] = [img_b64]
+    has_wrist = wrist_rgb_tensor is not None
+    if wrist_rgb_tensor is not None:
+        wrist_b64, _, _ = _encode_rgb_tensor_png_b64(wrist_rgb_tensor)
+        images_b64.append(wrist_b64)
 
     box_desc = ", ".join(f"{bid}({color})" for bid, color in available_boxes)
     available_ids = [bid for bid, _ in available_boxes]
 
-    prompt = (
-        "This is a top-down view of a robot worktable.\n"
-        f"Available box IDs on the table: {box_desc}.\n"
-        f'User instruction: "{instruction}"\n'
-        f"Already completed placements in this instruction: {completed_count}.\n"
-        "Decide the next single action:\n"
-        "1. If the user mentions an object under/behind the robot arm, OR if the requested object might be hidden "
-        "under the robot arm, return action='look_around' with a short Japanese reason so the arm moves aside to check.\n"
-        "2. If the user requests a box or object that clearly does NOT exist on the table "
-        "(and completed_count == 0), return action='reject' with a polite Japanese reason.\n"
-        "3. If the user's goal is already satisfied (e.g. no matching target object remains OUTSIDE the boxes), "
-        "return action='done' with a short Japanese reason.\n"
-        "4. Otherwise, return action='pick_and_place', set target_box to one of "
-        f"{available_ids}, and set bbox_2d to [ymin, xmin, ymax, xmax] (0-1000 normalized) of the ONE target object "
-        "lying OUTSIDE all boxes that should be picked next (do NOT select objects already inside boxes or the robot arm).\n"
-        "Respond ONLY with JSON: "
-        '{"action": "pick_and_place" | "look_around" | "done" | "reject", "target_box": "<id or null>", '
-        '"bbox_2d": [ymin, xmin, ymax, xmax] or null, "reason": "<short Japanese explanation>"}'
+    camera_note = (
+        "Two camera images are attached: Image 1 is the top-down overhead camera of the worktable, "
+        "and Image 2 is the wrist/gripper close-up camera. "
+        "Always output bbox_2d in Image 1 (top-down overhead camera) coordinates (0-1000 normalized).\n"
+        if has_wrist
+        else "This is a top-down view of a robot worktable.\n"
     )
-    content = post_vlm_chat(prompt, img_b64, vlm_url=vlm_url, vlm_model=vlm_model, timeout=90)
+
+    if conversation is None or len(conversation) == 0:
+        prompt = (
+            f"{camera_note}"
+            f"Available box IDs on the table: {box_desc}.\n"
+            f'User instruction: "{instruction}"\n'
+            f"Already completed placements in this instruction: {completed_count}.\n"
+            "Decide the next single action (remember previous turns and already-placed colors/counts if multi-step):\n"
+            "1. If the user mentions an object under/behind the robot arm, OR if the requested object might be hidden "
+            "under the robot arm, return action='look_around' with a short Japanese reason so the arm moves aside to check.\n"
+            "2. If the user requests a box or object that clearly does NOT exist on the table "
+            "(and completed_count == 0), return action='reject' with a polite Japanese reason.\n"
+            "3. If the user's goal is already satisfied (e.g. requested count/colors are already inside the box, "
+            "or no matching target object remains OUTSIDE the boxes), return action='done' with a short Japanese reason.\n"
+            "4. Otherwise, return action='pick_and_place', set target_box to one of "
+            f"{available_ids}, and set bbox_2d to [ymin, xmin, ymax, xmax] (0-1000 normalized in Image 1) "
+            "of the ONE target object lying OUTSIDE all boxes that should be picked next "
+            "(do NOT select objects already inside boxes or the robot arm).\n"
+            "Respond ONLY with JSON: "
+            '{"action": "pick_and_place" | "look_around" | "done" | "reject", "target_box": "<id or null>", '
+            '"bbox_2d": [ymin, xmin, ymax, xmax] or null, "reason": "<short Japanese explanation>"}'
+        )
+    else:
+        fb_line = f"Previous step outcome: {turn_feedback}\n" if turn_feedback else ""
+        prompt = (
+            f"{fb_line}"
+            f"Already completed placements in this instruction: {completed_count}.\n"
+            f"{camera_note}"
+            "Based on the conversation history and the latest camera image(s), decide the next single action "
+            "and respond ONLY with JSON: "
+            '{"action": "pick_and_place" | "look_around" | "done" | "reject", "target_box": "<id or null>", '
+            '"bbox_2d": [ymin, xmin, ymax, xmax] or null, "reason": "<short Japanese explanation>"}'
+        )
+
+    if conversation is not None:
+        conversation.append({"role": "user", "text": prompt, "images": images_b64})
+        user_indices = [i for i, m in enumerate(conversation) if m.get("role") == "user"]
+        for old_idx in user_indices[:-max_image_turns]:
+            conversation[old_idx] = {"role": "user", "text": conversation[old_idx]["text"], "images": []}
+        try:
+            content = post_vlm_messages(
+                conversation,
+                vlm_url=vlm_url,
+                vlm_model=vlm_model,
+                vlm_provider=vlm_provider,
+                timeout=90,
+            )
+        except Exception:
+            conversation.pop()
+            raise
+        conversation.append({"role": "assistant", "text": content})
+    else:
+        content = post_vlm_messages(
+            [{"role": "user", "text": prompt, "images": images_b64}],
+            vlm_url=vlm_url,
+            vlm_model=vlm_model,
+            vlm_provider=vlm_provider,
+            timeout=90,
+        )
     print(f"[VLM計画応答] {content}")
     return parse_plan_step_response(
         content,

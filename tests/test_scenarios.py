@@ -21,6 +21,7 @@ EXPECTED_SCENARIOS = {
     "single_box_circle",
     "three_color_boxes",
     "multi_color_balls",
+    "nine_color_balls",
     "shapes_cube",
     "shapes_cylinder",
     "shapes_cone",
@@ -269,3 +270,33 @@ def test_build_worktable_env_cfg_with_background_and_hide_desk(tmp_path: Path, m
     assert cfg.scene.background.spawn.func is _spawn_visual_only_usd
     assert cfg.scene.background.init_state.pos == pytest.approx((0.0, 0.0, -0.78))
     assert cfg.scene.desk.spawn.func is _spawn_invisible_desk_with_contact_material
+
+
+def test_nine_color_balls_scenario_structure_and_env_build():
+    import math
+    from collections import Counter
+
+    from isaaclab_tutorial.tasks.place_vial.config.so101.worktable_env_cfg import build_worktable_env_cfg
+
+    sc = load_scenario("nine_color_balls")
+    assert len(sc.boxes) == 1
+    assert sc.boxes[0].shape == "square"
+    assert sc.boxes[0].initial_balls == 0
+    assert len(sc.objects) == 9
+    assert Counter(o.color for o in sc.objects) == {"red": 3, "blue": 3, "yellow": 3}
+
+    # 全ボール同士が非干渉（中心間距離 >= 0.065m）かつ箱からも十分離れていること
+    bx, by, _ = sc.boxes[0].pos
+    for i, o1 in enumerate(sc.objects):
+        x1, y1 = o1.pos_center
+        assert max(abs(x1 - bx), abs(y1 - by)) > 0.085
+        for o2 in sc.objects[i + 1 :]:
+            x2, y2 = o2.pos_center
+            assert math.hypot(x1 - x2, y1 - y2) >= 0.065
+
+    cfg = build_worktable_env_cfg(sc, closed_loop=True, enable_wrist_camera=True)
+    assert hasattr(cfg.scene, "ball")
+    for idx in range(1, 9):
+        assert hasattr(cfg.scene, f"extra_obj_{idx}")
+    assert hasattr(cfg.scene, "overhead_camera")
+    assert hasattr(cfg.scene, "wrist_camera")

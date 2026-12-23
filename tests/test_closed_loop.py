@@ -303,3 +303,148 @@ def test_pick_rejects_far_target_without_snapping():
     assert res.ok is False
     assert res.reason == "no_object_near_target"
     assert res.details["nearest_object"] == "extra_obj_1"
+
+
+def test_ask_local_vlm_plan_step_multiview_and_multiturn_history():
+    captured_payloads: list[dict] = []
+    responses = [
+        '{"action": "pick_and_place", "target_box": "box", "bbox_2d": [400, 400, 450, 450], "reason": "赤1個目"}',
+        '{"action": "pick_and_place", "target_box": "box", "bbox_2d": [500, 400, 550, 450], "reason": "青1個目"}',
+        '{"action": "done", "target_box": null, "bbox_2d": null, "reason": "完了"}',
+    ]
+
+    def fake_urlopen(req, timeout=0):
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _mock_urlopen_json(responses.pop(0))
+
+    overhead = torch.zeros((1, 480, 640, 3), dtype=torch.uint8)
+    wrist = torch.zeros((1, 240, 320, 3), dtype=torch.uint8)
+    conv: list[dict[str, object]] = []
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        r1 = ask_local_vlm_plan_step(
+            overhead,
+            instruction="赤と青を1個ずつ入れて",
+            available_boxes=[("box", "tabletop box")],
+            cam_pos=(0.28, 0.0, 0.65),
+            focal_length=18.0,
+            horizontal_aperture=20.955,
+            vlm_model="gemma4:12b",
+            wrist_rgb_tensor=wrist,
+            conversation=conv,
+            completed_count=0,
+        )
+        r2 = ask_local_vlm_plan_step(
+            overhead,
+            instruction="赤と青を1個ずつ入れて",
+            available_boxes=[("box", "tabletop box")],
+            cam_pos=(0.28, 0.0, 0.65),
+            focal_length=18.0,
+            horizontal_aperture=20.955,
+            vlm_model="gemma4:12b",
+            wrist_rgb_tensor=wrist,
+            conversation=conv,
+            turn_feedback="Successfully picked and placed 1 object (ball) into box.",
+            completed_count=1,
+        )
+        r3 = ask_local_vlm_plan_step(
+            overhead,
+            instruction="赤と青を1個ずつ入れて",
+            available_boxes=[("box", "tabletop box")],
+            cam_pos=(0.28, 0.0, 0.65),
+            focal_length=18.0,
+            horizontal_aperture=20.955,
+            vlm_model="gemma4:12b",
+            wrist_rgb_tensor=wrist,
+            conversation=conv,
+            turn_feedback="Successfully picked and placed 1 object (extra_obj_1) into box.",
+            completed_count=2,
+        )
+
+    assert r1["action"] == "pick_and_place"
+    assert r2["action"] == "pick_and_place"
+    assert r3["action"] == "done"
+    # 1ターン目: 俯瞰 + 指先の2画像が送られること
+    assert len(captured_payloads[0]["messages"]) == 1
+    assert len(captured_payloads[0]["messages"][0]["images"]) == 2
+    assert "Image 2 is the wrist/gripper close-up camera" in captured_payloads[0]["messages"][0]["content"]
+    # 2ターン目: 前ターンの assistant 応答＋turn_feedback が含まれること
+    assert len(captured_payloads[1]["messages"]) == 3
+    assert captured_payloads[1]["messages"][1]["role"] == "assistant"
+    assert "Successfully picked and placed 1 object" in captured_payloads[1]["messages"][2]["content"]
+    # 3ターン目: 1ターン目の画像はトリミングされ、直近2ターン分のみ画像が保持されること
+    assert len(captured_payloads[2]["messages"]) == 5
+    assert "images" not in captured_payloads[2]["messages"][0]
+    assert len(captured_payloads[2]["messages"][2]["images"]) == 2
+    assert len(captured_payloads[2]["messages"][4]["images"]) == 2
+
+
+def test_closed_loop_planner_uses_wrist_camera_and_multiturn_context_for_four_balls():
+    skills = _FakeSkills(
+        box_names=("box",),
+        objects=[
+            ("ball", (0.21, 0.15)),
+            ("extra_obj_1", (0.21, 0.07)),
+            ("extra_obj_2", (0.28, 0.15)),
+            ("extra_obj_3", (0.28, -0.01)),
+            ("extra_obj_4", (0.35, 0.15)),
+        ],
+    )
+    wrist_calls = 0
+
+    def _observe_wrist() -> torch.Tensor:
+        nonlocal wrist_calls
+        wrist_calls += 1
+        return torch.zeros((1, 240, 320, 3), dtype=torch.uint8)
+
+    skills.observe_wrist = _observe_wrist  # type: ignore[attr-defined]
+
+    captured_calls: list[dict] = []
+
+    def fake_plan_step(rgb, **kwargs):
+        idx = len(captured_calls)
+        captured_calls.append(
+            {
+                "has_wrist": kwargs.get("wrist_rgb_tensor") is not None,
+                "conv_id": id(kwargs.get("conversation")),
+                "turn_feedback": kwargs.get("turn_feedback"),
+                "vlm_provider": kwargs.get("vlm_provider"),
+                "completed_count": kwargs.get("completed_count"),
+            }
+        )
+        kwargs["conversation"].append({"role": "user", "text": f"turn-{idx}"})
+        kwargs["conversation"].append({"role": "assistant", "text": f"reply-{idx}"})
+        targets = [(0.21, 0.15), (0.21, 0.07), (0.28, 0.15), (0.28, -0.01)]
+        return {
+            "action": "pick_and_place",
+            "target_box": "box",
+            "target_xy": targets[idx],
+            "reason": f"{idx + 1}個目の指定色ボール",
+        }
+
+    planner = ClosedLoopVLMPlanner(skills, vlm_provider="gemini", mock_vlm=False, max_placements=4)  # type: ignore[arg-type]
+    with (
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.get_overhead_camera_params",
+            return_value=((0.28, 0.0, 0.65), 18.0, 20.955),
+        ),
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.resolve_active_box",
+            return_value=("box", None, torch.zeros((1, 3)), ("square", 0.12, 0.12, 0.05), []),
+        ),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_local_vlm_plan_step", side_effect=fake_plan_step),
+        patch.object(planner, "_resolve_slot_offset", return_value=(0.027, 0.027)),
+    ):
+        res = planner.run_instruction("赤いボールを2個、青いボールを2個、計4個箱に入れて")
+
+    assert res.status == "done"
+    assert res.completed_placements == 4
+    assert wrist_calls == 4
+    assert len(captured_calls) == 4
+    assert all(c["has_wrist"] for c in captured_calls)
+    assert all(c["vlm_provider"] == "gemini" for c in captured_calls)
+    # 同一 conversation オブジェクトが全ターンで引き継がれていること
+    assert len({c["conv_id"] for c in captured_calls}) == 1
+    assert captured_calls[0]["turn_feedback"] is None
+    assert "Total completed placements: 1" in str(captured_calls[1]["turn_feedback"])
+    assert "Total completed placements: 3" in str(captured_calls[3]["turn_feedback"])

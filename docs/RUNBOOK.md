@@ -55,7 +55,7 @@ uv run python scripts/vlm_pick_and_place.py \
 ```
 保存先: `outputs/vlm_videos/videos/play/clip_0000.mp4`
 
-### 2-3. YAML シナリオ指定実行（全 12 シナリオ: 3 形状箱・異形状・ナット・ねじ等）
+### 2-3. YAML シナリオ指定実行（全 13 シナリオ: 3 形状箱・9 ボールデモ・異形状・ナット・ねじ等）
 ```bash
 # 利用可能なシナリオ一覧を表示
 make scenarios
@@ -66,9 +66,10 @@ make vlm-scenario SCENARIO=shapes_cube
 make vlm-scenario SCENARIO=nut
 make vlm-scenario SCENARIO=screw
 
-# 任意シナリオでクローズドループ（失敗時自動リカバリ・複数対象対応）実行
+# 任意シナリオでクローズドループ（俯瞰＋指先2カメラ・マルチターン履歴・失敗時自動リカバリ付）実行
 make vlm-agent SCENARIO=three_color_boxes
 make vlm-agent SCENARIO=multi_color_balls
+make vlm-agent SCENARIO=nine_color_balls
 make vlm-agent SCENARIO=mixed_shapes
 
 # 箱の高さだけ一時的に 10cm にして試す例（YAML を編集せずに上書き可能）
