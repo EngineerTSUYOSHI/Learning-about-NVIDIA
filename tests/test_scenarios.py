@@ -300,3 +300,31 @@ def test_nine_color_balls_scenario_structure_and_env_build():
         assert hasattr(cfg.scene, f"extra_obj_{idx}")
     assert hasattr(cfg.scene, "overhead_camera")
     assert hasattr(cfg.scene, "wrist_camera")
+
+
+def test_parts_kitting_scenario_structure_and_env_build():
+    from isaaclab_tutorial.tasks.place_vial.config.so101.worktable_env_cfg import build_worktable_env_cfg
+
+    sc = load_scenario("parts_kitting")
+    assert len(sc.boxes) == 1
+    assert sc.boxes[0].initial_balls == 0
+    assert len(sc.trays) == 3
+    assert [t.id for t in sc.trays] == ["tray_bolt", "tray_nut", "tray_peg"]
+    assert all(0.01 <= t.height <= 0.030 and t.size_x == pytest.approx(0.18) for t in sc.trays)
+    assert len(sc.part_piles) == 3
+    assert [p.count for p in sc.part_piles] == [15, 15, 15]
+    assert sc.total_object_count == 45
+
+    cfg = build_worktable_env_cfg(sc, closed_loop=True)
+    assert hasattr(cfg.scene, "box")
+    assert hasattr(cfg.scene, "tray_bolt")
+    assert hasattr(cfg.scene, "tray_nut")
+    assert hasattr(cfg.scene, "tray_peg")
+    assert hasattr(cfg.scene, "ball")
+    assert hasattr(cfg.scene, "part_bolt_14")
+    assert hasattr(cfg.scene, "part_nut_00")
+    assert hasattr(cfg.scene, "part_nut_14")
+    assert hasattr(cfg.scene, "part_peg_00")
+    assert hasattr(cfg.scene, "part_peg_14")
+    assert len(cfg._so101_part_type_by_entity) == 45
+    assert "{ENV_REGEX_NS}/Part_.*" in cfg.scene.moving_jaw_contact.filter_prim_paths_expr

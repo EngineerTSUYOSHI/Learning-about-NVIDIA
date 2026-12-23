@@ -47,7 +47,7 @@ def jaw_contact_flags(env: ManagerBasedRLEnv) -> torch.Tensor:
 
 
 class active_object_state_b(ManagerTermBase):
-    """現在の把持対象（``env._so101_active_object_name``、既定 ``"ball"``）のロボット基準13次元状態を返す。"""
+    """現在の把持対象（``env._so101_active_object_name`` または per-env ``_so101_multi_part_names``）のロボット基準13次元状態を返す。"""
 
     def __init__(self, cfg, env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
@@ -56,15 +56,33 @@ class active_object_state_b(ManagerTermBase):
         self._body_state_b = body_state_b(cfg, env)
         self._cfg_cache: dict[str, SceneEntityCfg] = {}
 
-    def __call__(self, env: ManagerBasedRLEnv, base_asset_cfg: SceneEntityCfg, include_vel: bool = True) -> torch.Tensor:
-        active_name = getattr(env, "_so101_active_object_name", "ball")
-        if active_name not in self._cfg_cache:
-            cfg = SceneEntityCfg(active_name)
+    def _get_cfg(self, env: ManagerBasedRLEnv, name: str) -> SceneEntityCfg:
+        if name not in self._cfg_cache:
+            cfg = SceneEntityCfg(name)
             cfg.resolve(env.scene)
-            self._cfg_cache[active_name] = cfg
+            self._cfg_cache[name] = cfg
+        return self._cfg_cache[name]
+
+    def __call__(self, env: ManagerBasedRLEnv, base_asset_cfg: SceneEntityCfg, include_vel: bool = True) -> torch.Tensor:
+        part_names = getattr(env, "_so101_multi_part_names", None)
+        part_idx = getattr(env, "_so101_active_part_idx", None)
+        if part_names is not None and part_idx is not None:
+            states = [
+                self._body_state_b(
+                    env,
+                    body_asset_cfg=self._get_cfg(env, name),
+                    base_asset_cfg=base_asset_cfg,
+                    include_vel=include_vel,
+                )
+                for name in part_names
+            ]
+            stacked = torch.stack(states, dim=1)
+            env_arange = torch.arange(env.num_envs, device=env.device)
+            return stacked[env_arange, part_idx]
+        active_name = getattr(env, "_so101_active_object_name", "ball")
         return self._body_state_b(
             env,
-            body_asset_cfg=self._cfg_cache[active_name],
+            body_asset_cfg=self._get_cfg(env, active_name),
             base_asset_cfg=base_asset_cfg,
             include_vel=include_vel,
         )

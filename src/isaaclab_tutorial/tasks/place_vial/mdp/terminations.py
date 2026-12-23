@@ -86,3 +86,19 @@ def ball_dropped(env: ManagerBasedRLEnv) -> torch.Tensor:
     progress = ball_place_progress(env)
     in_box = ball_in_box(env)
     return progress.lifted & fallen & ~in_box
+
+
+def active_object_out_of_bound(
+    env: ManagerBasedRLEnv,
+    in_bound_range: dict[str, tuple[float, float]],
+) -> torch.Tensor:
+    """現在のアクティブ対象オブジェクト（マルチ部品ランダム学習含む）が範囲外へ出た場合に True を返す。"""
+    from .task import ball_grasp_point_w
+
+    pos_local = ball_grasp_point_w(env) - env.scene.env_origins
+    out = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    axis_map = {"x": 0, "y": 1, "z": 2}
+    for axis_name, (low, high) in in_bound_range.items():
+        idx = axis_map[axis_name]
+        out |= (pos_local[:, idx] < float(low)) | (pos_local[:, idx] > float(high))
+    return out

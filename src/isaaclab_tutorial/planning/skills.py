@@ -50,7 +50,7 @@ class RobotSkills:
         ensure_vlm_state(self.raw_env)
 
     def reset_episode(self) -> None:
-        """環境をリセットして初期観測を取得する。"""
+        """環境をリセットして初期観測を取得する（部品山積みシナリオ時は重力で落ち着くまで数ステップ進める）。"""
         self.raw_env._so101_active_object_name = "ball"
         self.vec_env.reset()
         self.obs = self.vec_env.get_observations()
@@ -58,6 +58,12 @@ class RobotSkills:
         self.raw_env._so101_vlm_queried[:] = True
         self.raw_env._so101_vlm_phase[:] = -1  # 開始時はホーム姿勢維持
         self.total_steps = 0
+        scenario = getattr(getattr(self.raw_env, "cfg", None), "_scenario", None)
+        if scenario is not None and getattr(scenario, "part_piles", None):
+            # 3トレー×25個の部品を重力でトレー内へ自然に落ち着かせる
+            for _ in range(25):
+                if not self._step_once():
+                    break
 
     def _step_once(self) -> bool:
         """1 制御ステップ（30 Hz）進める。シミュレータ終了時は False を返す。"""
@@ -76,23 +82,34 @@ class RobotSkills:
         return True
 
     def list_tabletop_objects(self) -> list[str]:
-        """シーン内の把持対象オブジェクト名（``ball`` と ``extra_obj_*``）を返す。"""
+        """シーン内の把持対象オブジェクト名（``ball`` / ``extra_obj_*`` / ``part_*``）を返す。"""
         keys = set(self.raw_env.scene.keys())  # noqa: SIM118
         names = ["ball"] if "ball" in keys else []
         extras = sorted(k for k in keys if k.startswith("extra_obj_"))
-        return names + extras
+        parts = sorted(k for k in keys if k.startswith("part_"))
+        return names + extras + parts
 
     def find_nearest_tabletop_object(self, target_xy: tuple[float, float]) -> tuple[str, float]:
-        """指定したローカル XY に最も近い机上オブジェクト名と距離 [m] を返す。"""
+        """指定したローカル XY に最も近い机上オブジェクト名と距離 [m] を返す。
+
+        山積み（多段に重なった部品群）では、最近傍から 2.5cm 以内の候補のうち
+        **最も高い位置（山の上層）にある部品** を優先して選ぶ。
+        """
         origins = self.raw_env.scene.env_origins[0]
-        best_name = "ball"
-        best_dist = float("inf")
+        candidates: list[tuple[str, float, float]] = []
         for name in self.list_tabletop_objects():
             pos = self.raw_env.scene[name].data.root_pos_w.torch[0] - origins
-            d = math.hypot(float(pos[0]) - target_xy[0], float(pos[1]) - target_xy[1])
-            if d < best_dist:
-                best_dist = d
-                best_name = name
+            px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+            if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+                continue
+            d = math.hypot(px - target_xy[0], py - target_xy[1])
+            candidates.append((name, d, pz))
+        if not candidates:
+            return "ball", float("inf")
+        min_dist = min(c[1] for c in candidates)
+        near_top = [c for c in candidates if c[1] <= min_dist + 0.025]
+        # 最も上にある（Z が最大の）部品を優先
+        best_name, best_dist, _ = max(near_top, key=lambda c: c[2])
         return best_name, best_dist
 
     def is_object_in_box(self, object_name: str, box_name: str) -> bool:
@@ -129,7 +146,10 @@ class RobotSkills:
         return initial_in_box + placed_count
 
     def get_box_capacity(self, box_name: str) -> int:
-        """指定箱のスロット定義に基づく最大収容個数を返す。"""
+        """指定箱の最大収容個数を返す（小型部品山積みシナリオでは 25 個まで許容）。"""
+        scenario = getattr(getattr(self.raw_env, "cfg", None), "_scenario", None)
+        if scenario is not None and getattr(scenario, "part_piles", None):
+            return 25
         if box_name in self.raw_env.scene.keys():  # noqa: SIM118
             shape = str(getattr(self.raw_env.scene[box_name].cfg.spawn, "shape", "square"))
             spec = BOX_SHAPES.get(shape)
@@ -242,6 +262,10 @@ class RobotSkills:
                 },
             )
         self.raw_env._so101_active_object_name = obj_name
+        # 対象部品ごとの把持半径を反映（ボルト・ナット・ペグのサイズ差に追従）
+        radius_map = getattr(getattr(self.raw_env, "cfg", None), "_so101_part_radius_by_entity", None)
+        if isinstance(radius_map, dict) and obj_name in radius_map and hasattr(self.raw_env, "_so101_ball_radius"):
+            self.raw_env._so101_ball_radius[:] = float(radius_map[obj_name])
         # 2個目以降の把持開始時に、前回把持で張り付いた進捗フラグ (grasped/lifted) と手首角度を確実にリセットする
         ball_place_progress(self.raw_env).reset()
         self.raw_env._so101_vlm_saved_wrist_roll[:] = -0.8044

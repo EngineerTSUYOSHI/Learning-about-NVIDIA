@@ -14,6 +14,7 @@ from .schema import (
     VALID_BOX_SHAPES,
     BoxScenarioCfg,
     ObjectScenarioCfg,
+    PartPileCfg,
     WorktableScenarioCfg,
     resolve_color_rgb,
 )
@@ -192,6 +193,50 @@ def _parse_object(raw: dict[str, Any], idx: int) -> ObjectScenarioCfg:
     )
 
 
+def _parse_part_pile(raw: dict[str, Any], idx: int, tray_by_id: dict[str, BoxScenarioCfg]) -> PartPileCfg:
+    pid = str(raw.get("id", f"pile_{idx}")).strip()
+    usd_path = _resolve_usd_path("custom_usd", raw.get("usd_path"))
+    count = int(raw.get("count", 25))
+    if count < 1:
+        raise ValueError(f"part_piles[{idx}].count must be >= 1, got {count}")
+    tray_id = str(raw["tray_id"]).strip() if raw.get("tray_id") else None
+    if "center_xy" in raw and raw["center_xy"] is not None:
+        cxy = raw["center_xy"]
+        center_xy = (float(cxy[0]), float(cxy[1]))
+    elif tray_id and tray_id in tray_by_id:
+        tpos = tray_by_id[tray_id].pos
+        center_xy = (float(tpos[0]), float(tpos[1]))
+    else:
+        center_xy = (0.30, 0.00)
+
+    sc_raw = raw.get("scale", 1.0)
+    if isinstance(sc_raw, (int, float)):
+        s = float(sc_raw)
+        scale = (s, s, s)
+    elif isinstance(sc_raw, (list, tuple)) and len(sc_raw) == 3:
+        scale = (float(sc_raw[0]), float(sc_raw[1]), float(sc_raw[2]))
+    else:
+        raise ValueError(f"part_piles[{idx}].scale must be float or [sx, sy, sz], got {sc_raw!r}")
+
+    color = raw.get("color")
+    if color is not None:
+        resolve_color_rgb(color)
+
+    return PartPileCfg(
+        id=pid,
+        usd_path=usd_path,
+        count=count,
+        label_ja=str(raw.get("label_ja", pid)),
+        tray_id=tray_id,
+        center_xy=center_xy,
+        pile_radius=float(raw.get("pile_radius", 0.055)),
+        layer_height=float(raw.get("layer_height", 0.022)),
+        grasp_radius=float(raw.get("grasp_radius", 0.015)),
+        scale=scale,
+        color=color,
+    )
+
+
 def load_scenario(path_or_name: str | Path) -> WorktableScenarioCfg:
     """YAML/JSON シナリオファイルを読み込み、バリデーション済み ``WorktableScenarioCfg`` を返す。"""
     path = resolve_scenario_path(path_or_name)
@@ -200,19 +245,27 @@ def load_scenario(path_or_name: str | Path) -> WorktableScenarioCfg:
         raise ValueError(f"Scenario file must contain a YAML mapping: {path}")
 
     boxes_raw = data.get("boxes") or []
+    trays_raw = data.get("trays") or []
     objects_raw = data.get("objects") or []
+    piles_raw = data.get("part_piles") or []
     if not boxes_raw:
         raise ValueError(f"Scenario must define at least one box in 'boxes': {path}")
-    if not objects_raw:
-        raise ValueError(f"Scenario must define at least one object in 'objects': {path}")
+    if not objects_raw and not piles_raw:
+        raise ValueError(f"Scenario must define at least one entry in 'objects' or 'part_piles': {path}")
 
     boxes = [_parse_box(b, i) for i, b in enumerate(boxes_raw)]
+    trays = [_parse_box(t, i) for i, t in enumerate(trays_raw)]
+    tray_by_id = {t.id: t for t in trays}
     objects = [_parse_object(o, i) for i, o in enumerate(objects_raw)]
+    part_piles = [_parse_part_pile(p, i, tray_by_id) for i, p in enumerate(piles_raw)]
 
     # 箱 ID の重複チェック
     box_ids = [b.id for b in boxes]
     if len(set(box_ids)) != len(box_ids):
         raise ValueError(f"Duplicate box ids in {path}: {box_ids}")
+
+    cam_pos_raw = data.get("overhead_camera_pos")
+    overhead_camera_pos = _parse_pos_3d(cam_pos_raw, default_z=0.65) if cam_pos_raw is not None else None
 
     bg_usd_raw = data.get("background_usd")
     background_usd: str | None = None
@@ -239,7 +292,10 @@ def load_scenario(path_or_name: str | Path) -> WorktableScenarioCfg:
         episode_length_s=float(data.get("episode_length_s", 30.0)),
         interactive=data.get("interactive"),
         boxes=boxes,
+        trays=trays,
         objects=objects,
+        part_piles=part_piles,
+        overhead_camera_pos=overhead_camera_pos,
         source_path=path,
         background_usd=background_usd,
         background_pos=background_pos,

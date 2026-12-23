@@ -351,6 +351,27 @@ uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 
   --run_name stage5_pregrasp_ball --visualizer none presets=newton_mjwarp
 ```
 
+### 3-3c. キッティング部品 3 種（ボルト・ナット・ペグ）ランダム出現の追加学習
+`SO101_OBJECT_SHAPE=kitting_parts` を指定すると、各エピソード開始時に **ボルト（直立/横倒しランダム）・ナット（平置き）・ペグ（直径 2 倍・横倒し）** の 3 種類がランダムに出現します（`models/model_latest.pt` と観測・行動次元が完全互換のためそのままファインチューニング可能）。
+
+```bash
+# 2048〜4096 環境で models/model_latest.pt から追加学習（VLM Phase 0 連携用プレグラスプ 85%）
+SO101_OBJECT_SHAPE=kitting_parts \
+SO101_BALL_POS_CENTER=0.32,0.00 SO101_BALL_POS_NOISE=0.10,0.22 \
+SO101_GRASP_PROB=0.0 SO101_PREGRASP_PROB=0.85 SO101_PREGRASP_XY_NOISE=0.07 \
+uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs 2048 --max_iterations 500 \
+  --checkpoint models/model_latest.pt --no-resume_optimizer_state \
+  --run_name finetune_kitting_parts --visualizer none presets=newton_mjwarp
+
+# 個別の部品で GUI 再生確認したい場合（bolt / nut_real / peg / kitting_parts）
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority \
+SO101_OBJECT_SHAPE=peg \
+uv run isaaclab play --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs 4 --checkpoint logs/rsl_rl/so101_vial_state/<run_dir>/model_XXXX.pt \
+  --visualizer newton presets=newton_mjwarp
+```
+
 ### 3-4. 手首カメラ蒸留（状態教師 `models/model_latest.pt` → 実機展開用カメラ生徒モデル）
 状態ベースの教師モデル（`models/model_latest.pt`）をラベル生成器として、**手首カメラ RGB（64×48・2フレーム履歴）＋関節状態のみ** で把持する生徒モデルを DAgger 蒸留します。
 

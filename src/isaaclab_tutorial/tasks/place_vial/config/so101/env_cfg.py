@@ -38,18 +38,46 @@ from isaaclab_tasks.utils import PresetCfg, preset
 
 from isaaclab_assets.robots import so101
 
-from isaaclab_tutorial.assets import DESK_USD, OBJECT_SHAPES
+from isaaclab_tutorial.assets import (
+    BOLT_USD,
+    DESK_USD,
+    NUT_REAL_USD,
+    OBJECT_SHAPES,
+    PEG_USD,
+    ensure_clean_rigid_usd,
+)
 from isaaclab_tutorial.tasks.place_vial import mdp
 
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
 ARM_JOINTS = JOINTS[:-1]
 
-# 把持対象オブジェクトの形状（Lv5対応）: "ball" | "cube" | "cylinder" | "cone" | "triangular_pyramid"
-# 環境変数 SO101_OBJECT_SHAPE でも切り替え可能（例: SO101_OBJECT_SHAPE=cube uv run isaaclab ...）
+# 実 CAD キッティング部品（ボルト・ナット・ペグ）のランダム出現仕様:
+# (entity_name, grasp_radius, upright_rest_z_offset, flat_rest_z_offset, lay_flat_prob)
+KITTING_MULTI_PART_SPECS: tuple[tuple[str, float, float, float, float], ...] = (
+    ("ball", 0.015, 0.018, 0.0145, 0.5),      # bolt: 50%横倒し / 50%直立
+    ("part_nut", 0.014, 0.007, 0.007, 0.0),   # nut:  平置き
+    ("part_peg", 0.014, 0.025, 0.0085, 1.0),  # peg:  横倒し（直径2倍 16mm × 長さ50mm）
+)
+_SINGLE_KITTING_PART_SPECS: dict[str, tuple[str, float, float, float, float]] = {
+    "bolt": ("ball", 0.015, 0.018, 0.0145, 0.5),
+    "nut_real": ("ball", 0.014, 0.007, 0.007, 0.0),
+    "peg": ("ball", 0.014, 0.025, 0.0085, 1.0),
+}
+
+# 把持対象オブジェクトの形状（Lv5＋実CADキッティング部品対応）:
+# "ball" | "cube" | "cylinder" | "cone" | "triangular_pyramid" | "nut" | "screw"
+# | "bolt" | "nut_real" | "peg" | "kitting_parts"（ボルト・ナット・ペグ3種ランダム出現）
 TARGET_OBJECT_SHAPE: str = os.environ.get("SO101_OBJECT_SHAPE", "ball")
-if TARGET_OBJECT_SHAPE not in OBJECT_SHAPES:
-    raise ValueError(f"Unknown SO101_OBJECT_SHAPE={TARGET_OBJECT_SHAPE!r}. Choose from {tuple(OBJECT_SHAPES)}.")
-TARGET_OBJECT_USD = OBJECT_SHAPES[TARGET_OBJECT_SHAPE]
+_VALID_OBJECT_SHAPES = (*OBJECT_SHAPES.keys(), "kitting_parts")
+if TARGET_OBJECT_SHAPE not in _VALID_OBJECT_SHAPES:
+    raise ValueError(f"Unknown SO101_OBJECT_SHAPE={TARGET_OBJECT_SHAPE!r}. Choose from {_VALID_OBJECT_SHAPES}.")
+if TARGET_OBJECT_SHAPE == "kitting_parts":
+    TARGET_OBJECT_USD = ensure_clean_rigid_usd(BOLT_USD)
+elif TARGET_OBJECT_SHAPE in _SINGLE_KITTING_PART_SPECS:
+    TARGET_OBJECT_USD = ensure_clean_rigid_usd(OBJECT_SHAPES[TARGET_OBJECT_SHAPE])
+else:
+    TARGET_OBJECT_USD = OBJECT_SHAPES[TARGET_OBJECT_SHAPE]
+_TARGET_OBJECT_SCALE: tuple[float, float, float] | None = (2.0, 2.0, 1.0) if TARGET_OBJECT_SHAPE == "peg" else None
 
 def _parse_float_pair(env_var: str, default: tuple[float, float]) -> tuple[float, float]:
     raw = os.environ.get(env_var)
@@ -641,11 +669,12 @@ class SO101SceneCfg(InteractiveSceneCfg):
         soft_joint_pos_limit_factor=0.98,
     )
 
-    # 把持対象オブジェクト（既定は直径5cmボール、SO101_OBJECT_SHAPE で cube/cylinder/cone/triangular_pyramid へ切替可能）
+    # 把持対象オブジェクト（既定は直径5cmボール、SO101_OBJECT_SHAPE で各種形状・kitting_parts へ切替可能）
     ball = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Ball",
         spawn=BallSpawnCfg(
             usd_path=str(TARGET_OBJECT_USD),
+            scale=_TARGET_OBJECT_SCALE,
             rigid_props=preset(
                 default=None,
                 physx=PhysxRigidBodyCfg(solver_position_iteration_count=PHYSX_SOLVER_POSITION_ITERATIONS),
@@ -657,6 +686,41 @@ class SO101SceneCfg(InteractiveSceneCfg):
             pos=(0.33, 0.08, mdp.BALL_REST_HEIGHT),
             rot=(0.0, 0.0, 0.0, 1.0),
         ),
+    )
+
+    # SO101_OBJECT_SHAPE=kitting_parts 時のみ追加スポーンされるナット・ペグ（毎エピソードで3種ランダム切替）
+    part_nut: RigidObjectCfg | None = (
+        RigidObjectCfg(
+            prim_path="{ENV_REGEX_NS}/PartNut",
+            spawn=BallSpawnCfg(
+                usd_path=str(ensure_clean_rigid_usd(NUT_REAL_USD)),
+                rigid_props=preset(
+                    default=None,
+                    physx=PhysxRigidBodyCfg(solver_position_iteration_count=PHYSX_SOLVER_POSITION_ITERATIONS),
+                ),
+                activate_contact_sensors=True,
+            ),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(-0.30, 0.00, 0.03), rot=(0.0, 0.0, 0.0, 1.0)),
+        )
+        if TARGET_OBJECT_SHAPE == "kitting_parts"
+        else None
+    )
+    part_peg: RigidObjectCfg | None = (
+        RigidObjectCfg(
+            prim_path="{ENV_REGEX_NS}/PartPeg",
+            spawn=BallSpawnCfg(
+                usd_path=str(ensure_clean_rigid_usd(PEG_USD)),
+                scale=(2.0, 2.0, 1.0),
+                rigid_props=preset(
+                    default=None,
+                    physx=PhysxRigidBodyCfg(solver_position_iteration_count=PHYSX_SOLVER_POSITION_ITERATIONS),
+                ),
+                activate_contact_sensors=True,
+            ),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(-0.30, 0.20, 0.03), rot=(0.0, 0.0, 0.0, 1.0)),
+        )
+        if TARGET_OBJECT_SHAPE == "kitting_parts"
+        else None
     )
 
     desk = AssetBaseCfg(
@@ -685,7 +749,11 @@ class SO101SceneCfg(InteractiveSceneCfg):
     fixed_jaw_contact = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/gripper", history_length=4)
     moving_jaw_contact = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/moving_jaw_so101_v1",
-        filter_prim_paths_expr=["{ENV_REGEX_NS}/Ball"],
+        filter_prim_paths_expr=(
+            ["{ENV_REGEX_NS}/Ball", "{ENV_REGEX_NS}/PartNut", "{ENV_REGEX_NS}/PartPeg"]
+            if TARGET_OBJECT_SHAPE == "kitting_parts"
+            else ["{ENV_REGEX_NS}/Ball"]
+        ),
         history_length=4,
     )
     fixed_jaw_support = preset(
@@ -794,14 +862,19 @@ class EventsCfg:
         },
     )
     # 直径5cmで100g（0.100kg）を基準とし、サイズ変更時は同一密度（体積比 (r/r0)^3）で質量を自動スケーリング
-    ball_mass = EventTerm(
-        func=mdp.randomize_ball_mass_by_size,
-        mode="startup",
-        params={
-            "asset_cfg": SceneEntityCfg("ball"),
-            "base_mass": 0.100,
-            "mass_scale_range": (1.0, 1.0),
-        },
+    # （実 CAD キッティング部品時は USD 自身の安定した質量・慣性をそのまま使用）
+    ball_mass: EventTerm | None = (
+        None
+        if (TARGET_OBJECT_SHAPE == "kitting_parts" or TARGET_OBJECT_SHAPE in _SINGLE_KITTING_PART_SPECS)
+        else EventTerm(
+            func=mdp.randomize_ball_mass_by_size,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("ball"),
+                "base_mass": 0.100,
+                "mass_scale_range": (1.0, 1.0),
+            },
+        )
     )
     # 机の上にボール（左下）と箱（右下）をランダム配置してロボットを初期姿勢にするリセット
     # ※下の "grasp_prob": 0.3 をコメントアウト（または 0.0）にすれば、把持スタートをOFF（100%机スタート）にできます
@@ -816,6 +889,15 @@ class EventsCfg:
             "grasp_prob": BALL_GRASP_PROB,
             "pregrasp_prob": BALL_PREGRASP_PROB,
             "pregrasp_xy_noise": BALL_PREGRASP_XY_NOISE,
+            "multi_part_specs": (
+                KITTING_MULTI_PART_SPECS
+                if TARGET_OBJECT_SHAPE == "kitting_parts"
+                else (
+                    (_SINGLE_KITTING_PART_SPECS[TARGET_OBJECT_SHAPE],)
+                    if TARGET_OBJECT_SHAPE in _SINGLE_KITTING_PART_SPECS
+                    else None
+                )
+            ),
         },
     )
 
@@ -883,8 +965,9 @@ class Sim2RealEventsCfg(EventsCfg):
     encoder_bias = EventTerm(func=mdp.randomize_encoder_bias, mode="reset", params={"bound": 0.01})
 
     def __post_init__(self):
-        self.ball_mass.mode = "reset"
-        self.ball_mass.params["mass_scale_range"] = (0.85, 1.15)
+        if self.ball_mass is not None:
+            self.ball_mass.mode = "reset"
+            self.ball_mass.params["mass_scale_range"] = (0.85, 1.15)
 
 
 @configclass
@@ -983,6 +1066,22 @@ class SO101VialEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.physics = PhysicsCfg()
         self.sim.default_visualizer_cfg = VisualizerCfg(eye=(0.64, 0.0, 0.36), lookat=(0.19, 0.02, 0.075))
 
+        # 実 CAD キッティング部品（kitting_parts / bolt / nut_real / peg）の学習設定
+        if TARGET_OBJECT_SHAPE == "kitting_parts":
+            dyn_ball_obs = ObsTerm(
+                func=mdp.active_object_state_b,
+                params={"base_asset_cfg": SceneEntityCfg("robot")},
+            )
+            self.observations.policy.ball = dyn_ball_obs
+            self.observations.critic.ball = dyn_ball_obs
+            self.terminations.ball_out_of_bounds = DoneTerm(
+                func=mdp.active_object_out_of_bound,
+                params={"in_bound_range": {"x": (-0.55, 0.45), "y": (-0.62, 0.62), "z": (-0.01, 1.0)}},
+            )
+            self.sim.physics.newton_mjwarp.solver_cfg.impratio = 1.0
+        elif TARGET_OBJECT_SHAPE in _SINGLE_KITTING_PART_SPECS:
+            self.sim.physics.newton_mjwarp.solver_cfg.impratio = 1.0
+
     def play_mode(self):
         """Play and evaluate complete episodes from the home pose, in dataset order.
 
@@ -1002,4 +1101,5 @@ class SO101VialEnvCfg(ManagerBasedRLEnvCfg):
             self.events.ball_material.params.update(
                 static_friction_range=(0.7, 0.7), dynamic_friction_range=(0.7, 0.7), restitution_range=(0.0, 0.0)
             )
-            self.events.ball_mass.params["mass_scale_range"] = (1.0, 1.0)
+            if self.events.ball_mass is not None:
+                self.events.ball_mass.params["mass_scale_range"] = (1.0, 1.0)

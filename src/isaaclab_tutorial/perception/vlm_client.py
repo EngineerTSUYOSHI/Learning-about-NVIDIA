@@ -697,6 +697,7 @@ def ask_local_vlm_plan_step(
     conversation: list[dict[str, object]] | None = None,
     turn_feedback: str | None = None,
     max_image_turns: int = 2,
+    scene_context: str | None = None,
 ) -> dict[str, object]:
     """俯瞰（＋任意で指先）画像・会話履歴・ユーザー指示から次の 1 ステップを VLM に判断させる。
 
@@ -722,10 +723,13 @@ def ask_local_vlm_plan_step(
         else "This is a top-down view of a robot worktable.\n"
     )
 
+    scene_ctx_line = f"{scene_context}\n" if scene_context else ""
+
     if conversation is None or len(conversation) == 0:
         prompt = (
             f"{camera_note}"
             f"Available box IDs on the table: {box_desc}.\n"
+            f"{scene_ctx_line}"
             f'User instruction: "{instruction}"\n'
             f"Already completed placements in this instruction: {completed_count}.\n"
             "Decide the next single action (remember previous turns and already-placed colors/counts if multi-step):\n"

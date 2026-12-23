@@ -194,13 +194,23 @@ def active_target_object(env: ManagerBasedRLEnv):
 
 
 def ball_grasp_point_w(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """ボール（または現在の対象オブジェクト）の把持目標点（中心座標）をワールド座標系 [m] で返す。"""
+    """ボール（または現在の対象オブジェクト）の把持目標点（中心座標）をワールド座標系 [m] で返す。
+
+    ``env._so101_multi_part_names`` と ``env._so101_active_part_idx`` がある場合は、
+    各環境ごとに選択されたアクティブ部品の座標を GPU ベクトル化で一括取得する。
+    """
+    part_names = getattr(env, "_so101_multi_part_names", None)
+    part_idx = getattr(env, "_so101_active_part_idx", None)
+    if part_names is not None and part_idx is not None:
+        stacked = torch.stack([env.scene[n].data.root_pos_w.torch for n in part_names], dim=1)
+        env_arange = torch.arange(env.num_envs, device=env.device)
+        return stacked[env_arange, part_idx]
     return active_target_object(env).data.root_pos_w.torch
 
 
 def ball_height(env: ManagerBasedRLEnv) -> torch.Tensor:
     """環境原点に対するボール（または現在の対象オブジェクト）中心の高さ [m] を返す。"""
-    return active_target_object(env).data.root_pos_w.torch[:, 2] - env.scene.env_origins[:, 2]
+    return ball_grasp_point_w(env)[:, 2] - env.scene.env_origins[:, 2]
 
 
 def ball_in_jaws(env: ManagerBasedRLEnv, margin: float = 0.015) -> torch.Tensor:
@@ -225,7 +235,7 @@ def ball_lift_height_progress(env: ManagerBasedRLEnv) -> torch.Tensor:
 
 def _ball_in_single_box(env: ManagerBasedRLEnv, box_name: str) -> torch.Tensor:
     """指定された名前の箱1つについて、ボール（または現在の対象オブジェクト）がその内側に入っているかを返す。"""
-    ball_pos = active_target_object(env).data.root_pos_w.torch
+    ball_pos = ball_grasp_point_w(env)
     box_entity = env.scene[box_name]
     box_pos = box_entity.data.root_pos_w.torch
     rel = ball_pos - box_pos

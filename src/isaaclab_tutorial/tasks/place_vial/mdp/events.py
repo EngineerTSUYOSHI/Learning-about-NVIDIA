@@ -298,6 +298,8 @@ class reset_ball_step1(ManagerTermBase):
         pregrasp_xy_noise: float = 0.07,
         pregrasp_z_noise: float = 0.025,
         rest_z_offset: float | None = None,
+        skip_primary_ball_reset: bool = False,
+        multi_part_specs: tuple[tuple[str, float, float, float, float], ...] | None = None,
     ) -> None:
         from .task import (
             ball_lift_min_height,
@@ -314,9 +316,50 @@ class reset_ball_step1(ManagerTermBase):
         origins = env.scene.env_origins[ids]
         support_h = getattr(env, "_so101_support_height", 0.0)
         h = support_h[ids] if isinstance(support_h, torch.Tensor) else support_h
-        radii = ball_radius(env)[ids]
-        rest_h = (0.035 + h + float(rest_z_offset)) if rest_z_offset is not None else ball_rest_height(env)[ids]
-        min_lift_h = ball_lift_min_height(env)[ids]
+
+        # マルチ部品ランダム出現（例: kitting_parts の bolt/nut/peg）または単体実CAD部品の姿勢・半径設定
+        chosen_part_idx: torch.Tensor | None = None
+        chosen_part_quat: torch.Tensor | None = None
+        if multi_part_specs:
+            num_parts = len(multi_part_specs)
+            part_names = tuple(spec[0] for spec in multi_part_specs)
+            if num_parts > 1:
+                env._so101_multi_part_names = part_names
+                if not hasattr(env, "_so101_active_part_idx"):
+                    env._so101_active_part_idx = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+                chosen_part_idx = torch.randint(0, num_parts, (n,), device=env.device)
+                env._so101_active_part_idx[ids] = chosen_part_idx
+            else:
+                chosen_part_idx = torch.zeros(n, dtype=torch.long, device=env.device)
+
+            if not hasattr(env, "_so101_ball_radius"):
+                env._so101_ball_radius = torch.full((env.num_envs,), 0.015, device=env.device)
+
+            radii_table = torch.tensor([spec[1] for spec in multi_part_specs], dtype=torch.float32, device=env.device)
+            upright_z_table = torch.tensor([spec[2] for spec in multi_part_specs], dtype=torch.float32, device=env.device)
+            flat_z_table = torch.tensor([spec[3] for spec in multi_part_specs], dtype=torch.float32, device=env.device)
+            flat_prob_table = torch.tensor([spec[4] for spec in multi_part_specs], dtype=torch.float32, device=env.device)
+
+            env._so101_ball_radius[ids] = radii_table[chosen_part_idx]
+            lay_flat = torch.rand(n, device=env.device) < flat_prob_table[chosen_part_idx]
+            part_z_offset = torch.where(lay_flat, flat_z_table[chosen_part_idx], upright_z_table[chosen_part_idx])
+
+            # ランダム水平回転 (yaw) + 横倒し時 X 軸 90 度回転 (XYZW 順)
+            half_yaw = torch.empty(n, device=env.device).uniform_(0.0, math.pi)
+            c_y = torch.cos(half_yaw)
+            s_y = torch.sin(half_yaw)
+            inv_sqrt2 = math.sqrt(0.5)
+            q_upright = torch.stack((torch.zeros_like(c_y), torch.zeros_like(c_y), s_y, c_y), dim=-1)
+            q_flat = torch.stack((c_y * inv_sqrt2, s_y * inv_sqrt2, s_y * inv_sqrt2, c_y * inv_sqrt2), dim=-1)
+            chosen_part_quat = torch.where(lay_flat.unsqueeze(-1), q_flat, q_upright)
+
+            radii = env._so101_ball_radius[ids]
+            rest_h = 0.035 + h + part_z_offset
+            min_lift_h = rest_h + 0.004
+        else:
+            radii = ball_radius(env)[ids]
+            rest_h = (0.035 + h + float(rest_z_offset)) if rest_z_offset is not None else ball_rest_height(env)[ids]
+            min_lift_h = ball_lift_min_height(env)[ids]
 
         # 0. 箱（box）を先にランダム配置しておく（把持スタート時の箱干渉チェックに使うため）
         box_xy_local = None
@@ -471,7 +514,10 @@ class reset_ball_step1(ManagerTermBase):
         ball_pos[:, 0] = ball_pos_center[0] + u_x
         ball_pos[:, 1] = ball_pos_center[1] + u_y
         ball_pos[:, 2] = rest_h
-        ball_pos[:, 6] = 1.0  # 単位クォータニオン (XYZW: 0, 0, 0, 1)
+        if chosen_part_quat is not None:
+            ball_pos[:, 3:7] = chosen_part_quat
+        else:
+            ball_pos[:, 6] = 1.0  # 単位クォータニオン (XYZW: 0, 0, 0, 1)
         if jaw_center_w is not None:
             ball_pos[is_grasped, :3] = jaw_center_w[is_grasped] - origins[is_grasped]
 
@@ -507,13 +553,31 @@ class reset_ball_step1(ManagerTermBase):
         robot.set_joint_position_target_index(target=joint_target, env_ids=ids)
         robot.set_joint_velocity_target_index(target=zeros, env_ids=ids)
 
-        # 4. ボールの配置（環境原点のオフセットを適用）
-        ball_world_pos = ball_pos.clone()
-        ball_world_pos[:, :3] += origins
+        # 4. ボール（またはマルチ部品）の配置（環境原点のオフセットを適用。part_piles が ball を管理する場合はスキップ）
+        if not skip_primary_ball_reset:
+            ball_world_pos = ball_pos.clone()
+            ball_world_pos[:, :3] += origins
+            zero_vel = torch.zeros((n, 6), device=env.device)
 
-        ball = env.scene["ball"]
-        ball.write_root_pose_to_sim_index(root_pose=ball_world_pos, env_ids=ids)
-        ball.write_root_velocity_to_sim_index(root_velocity=torch.zeros((n, 6), device=env.device), env_ids=ids)
+            if multi_part_specs and len(multi_part_specs) > 1 and chosen_part_idx is not None:
+                # 各環境で選ばれた 1 部品を机上へ配置し、残り 2 部品はロボット背面側の床へ静かに退避する
+                for p_i, spec in enumerate(multi_part_specs):
+                    ent_name = spec[0]
+                    is_active = (chosen_part_idx == p_i).unsqueeze(-1)
+                    park_pose = torch.zeros((n, 7), device=env.device)
+                    park_pose[:, 0] = -0.30
+                    park_pose[:, 1] = -0.20 + 0.20 * p_i
+                    park_pose[:, 2] = 0.03
+                    park_pose[:, 6] = 1.0
+                    park_pose[:, :3] += origins
+                    write_pose = torch.where(is_active, ball_world_pos, park_pose)
+                    ent = env.scene[ent_name]
+                    ent.write_root_pose_to_sim_index(root_pose=write_pose, env_ids=ids)
+                    ent.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
+            else:
+                ball = env.scene["ball"]
+                ball.write_root_pose_to_sim_index(root_pose=ball_world_pos, env_ids=ids)
+                ball.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
 
         # 4. 追跡フラグの初期化
         # 把持スタートでも grasped は最初から立てない。実際に保持できているかは進捗判定（両爪接触＋浮上が
@@ -559,6 +623,67 @@ def reset_extra_worktable_objects(
         entity = env.scene[entity_name]
         entity.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids)
         entity.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
+
+
+def reset_part_piles(
+    env: ManagerBasedRLEnv,
+    env_ids: torch.Tensor | None,
+    pile_specs: tuple[
+        tuple[tuple[str, ...], tuple[float, float], float, float, float],
+        ...,
+    ] = (),
+) -> None:
+    """トレー上に部品群（25個等）を多段スパイラル配置して山積み状態へリセットする。
+
+    各 ``pile_specs`` 要素は ``(entity_names, center_xy, pile_radius, layer_height, base_z)``。
+    """
+    if not pile_specs:
+        return
+    ids = _ids(env, env_ids)
+    n = len(ids)
+    if n == 0:
+        return
+    origins = env.scene.env_origins[ids]
+    support_h = getattr(env, "_so101_support_height", 0.0)
+    h = support_h[ids] if isinstance(support_h, torch.Tensor) else support_h
+    zero_vel = torch.zeros((n, 6), device=env.device)
+
+    # 3x3 グリッド（9個/層 × 3層 = 27枠）で初期めり込みゼロの3層山積み配置を生成する
+    grid_3x3 = (
+        (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0),
+        (-1.0,  0.0), (0.0,  0.0), (1.0,  0.0),
+        (-1.0,  1.0), (0.0,  1.0), (1.0,  1.0),
+    )
+
+    for entity_names, center_xy, pile_radius, layer_height, base_z in pile_specs:
+        for idx, entity_name in enumerate(entity_names):
+            if entity_name not in env.scene.keys():  # noqa: SIM118
+                continue
+            layer = idx // 9
+            slot = idx % 9
+            gx, gy = grid_3x3[slot]
+            # 上層ほど中央寄りにして自然な山型にする（各層の間隔を十分確保し初期めり込みを防止）
+            layer_scale = max(0.50, 1.0 - 0.22 * layer)
+            step_xy = pile_radius * layer_scale
+            # 層ごとに少しオフセットして交互に積む
+            layer_shift_x = 0.008 * (layer % 2)
+            layer_shift_y = -0.008 * (layer % 2)
+
+            pose = torch.zeros((n, 7), device=env.device)
+            jx = torch.empty(n, device=env.device).uniform_(-0.003, 0.003)
+            jy = torch.empty(n, device=env.device).uniform_(-0.003, 0.003)
+            pose[:, 0] = center_xy[0] + gx * step_xy + layer_shift_x + jx
+            pose[:, 1] = center_xy[1] + gy * step_xy + layer_shift_y + jy
+            pose[:, 2] = base_z + h + layer * layer_height
+            # ランダムなヨー回転（XYZW 順: 0, 0, sin(yaw/2), cos(yaw/2)）
+            half_yaw = torch.empty(n, device=env.device).uniform_(0.0, math.pi)
+            pose[:, 5] = torch.sin(half_yaw)
+            pose[:, 6] = torch.cos(half_yaw)
+            pose[:, :3] += origins
+
+            entity = env.scene[entity_name]
+            entity.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids)
+            entity.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
 
 
 class randomize_wrist_camera_mount(ManagerTermBase):

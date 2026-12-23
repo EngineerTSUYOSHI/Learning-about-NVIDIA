@@ -1,0 +1,79 @@
+name: parts_kitting
+description: "空箱1つ＋3トレー（18×18cm・高さ2.5cm）にボルト・ナット・ペグ各15個を山積み配置し、指示した部品を指定個数箱へ投入する工場キッティングデモ"
+episode_length_s: 120.0
+interactive: true
+overhead_camera_pos: [0.31, 0.0, 0.78]
+
+# 投入先の空箱（正面手前・グレー・11x11cm・高さ4.5cm・アーム台座と干渉しない位置）
+boxes:
+  - id: box
+    color: gray
+    shape: square
+    size_x: 0.11
+    size_y: 0.11
+    height: 0.045
+    wall_thickness: 0.006
+    pos: [0.25, 0.00, 0.035]
+    initial_balls: 0
+
+# 部品供給トレー 3 つ（1辺18cm・高さ2.5cm・青/赤/黄の3色・部品飛び出し防止＆アーム接近両立）
+trays:
+  - id: tray_bolt
+    color: blue
+    shape: square
+    size_x: 0.18
+    size_y: 0.18
+    height: 0.025
+    wall_thickness: 0.005
+    pos: [0.31, 0.20, 0.035]
+    initial_balls: 0
+
+  - id: tray_nut
+    color: red
+    shape: square
+    size_x: 0.18
+    size_y: 0.18
+    height: 0.025
+    wall_thickness: 0.005
+    pos: [0.40, 0.00, 0.035]
+    initial_balls: 0
+
+  - id: tray_peg
+    color: yellow
+    shape: square
+    size_x: 0.18
+    size_y: 0.18
+    height: 0.025
+    wall_thickness: 0.005
+    pos: [0.31, -0.20, 0.035]
+    initial_balls: 0
+
+# 各トレーへ 15 個ずつ山積み配置（計 45 部品）
+part_piles:
+  - id: bolt
+    label_ja: ボルト
+    usd_path: src/isaaclab_tutorial/assets/workshop/bolt.usd
+    count: 15
+    tray_id: tray_bolt
+    pile_radius: 0.046
+    layer_height: 0.038
+    grasp_radius: 0.015
+
+  - id: nut
+    label_ja: ナット
+    usd_path: src/isaaclab_tutorial/assets/workshop/nut.usd
+    count: 15
+    tray_id: tray_nut
+    pile_radius: 0.046
+    layer_height: 0.018
+    grasp_radius: 0.014
+
+  - id: peg
+    label_ja: ペグ
+    usd_path: src/isaaclab_tutorial/assets/workshop/peg.usd
+    count: 15
+    tray_id: tray_peg
+    pile_radius: 0.042
+    layer_height: 0.052
+    grasp_radius: 0.014
+    scale: [2.0, 2.0, 1.0]

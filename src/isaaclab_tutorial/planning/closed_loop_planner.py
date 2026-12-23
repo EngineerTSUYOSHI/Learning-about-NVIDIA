@@ -73,6 +73,34 @@ class ClosedLoopVLMPlanner:
                 boxes.append((name, name.removeprefix("box_")))
         return boxes
 
+    def _build_scene_context(self) -> str | None:
+        """供給トレーと山積み部品の対応説明（VLM プロンプト補足用）をシナリオから自動生成する。"""
+        scenario = getattr(getattr(self.skills.raw_env, "cfg", None), "_scenario", None)
+        if scenario is None:
+            return None
+        part_piles = getattr(scenario, "part_piles", None) or []
+        trays = getattr(scenario, "trays", None) or []
+        if not part_piles:
+            return None
+        tray_by_id = {t.id: t for t in trays}
+        items: list[str] = []
+        for pile in part_piles:
+            label = f"{pile.label_ja} ({pile.id})" if pile.label_ja else pile.id
+            tray = tray_by_id.get(pile.tray_id) if pile.tray_id else None
+            if tray is not None:
+                tray_color = str(tray.color) if isinstance(tray.color, str) else tray.id
+                items.append(f"{tray_color} tray ({tray.id}) = {label}")
+            else:
+                items.append(label)
+        if not items:
+            return None
+        return (
+            "Parts supply trays on the table (pick from these trays and place into the destination box; "
+            "do NOT treat supply trays as destination boxes): "
+            + ", ".join(items)
+            + ". When the user requests a specific part type, select an object inside the matching tray."
+        )
+
     def _mock_plan_step(self, instruction: str, completed_count: int) -> dict[str, Any]:
         """``--mock_vlm`` 時の決定論的プランナー（CPU テスト・オフライン検証用）。"""
         available_boxes = self._collect_available_boxes()
@@ -113,6 +141,43 @@ class ClosedLoopVLMPlanner:
         remaining = self.skills.list_remaining_objects_outside_boxes()
         if not remaining:
             return {"action": "done", "target_box": None, "target_xy": None, "reason": "すべての対象オブジェクトが箱に入りました。"}
+
+        # 部品山積みシナリオ（ボルト・ナット・ペグ）のモック計画: 部品種別と個数を簡易抽出
+        part_type_map = getattr(getattr(self.skills.raw_env, "cfg", None), "_so101_part_type_by_entity", None)
+        if isinstance(part_type_map, dict) and any(n.startswith("part_") for n, _ in remaining):
+            import re
+
+            m_cnt = re.search(r"(\d+)\s*(個|本|つ)?", instruction)
+            want_count = int(m_cnt.group(1)) if m_cnt else 1
+            if completed_count >= want_count:
+                return {
+                    "action": "done",
+                    "target_box": None,
+                    "target_xy": None,
+                    "reason": f"指定された {want_count} 個の投入が完了しました。",
+                }
+            wanted_type: str | None = None
+            for key, aliases in (
+                ("bolt", ("ボルト", "ねじ", "ネジ", "bolt", "screw")),
+                ("nut", ("ナット", "nut")),
+                ("peg", ("ペグ", "ピン", "棒", "peg", "pin")),
+            ):
+                if any(a in instruction.lower() for a in aliases):
+                    wanted_type = key
+                    break
+            filtered = [
+                (n, xy) for n, xy in remaining if wanted_type is None or part_type_map.get(n) == wanted_type
+            ]
+            if not filtered:
+                return {"action": "reject", "target_box": None, "target_xy": None, "reason": "指定された部品が見つかりません。"}
+            obj_name, xy = filtered[0]
+            return {
+                "action": "pick_and_place",
+                "target_box": target_box,
+                "target_xy": xy,
+                "reason": f"モック計画: {obj_name} を {target_box} へ投入します（{completed_count + 1}/{want_count}）。",
+            }
+
         # 「全部 / all」指示でなければ 1 個配置完了時点で終了
         wants_all = any(tok in instruction.lower() for tok in ("全部", "すべて", "全て", "all", "両方"))
         if completed_count >= 1 and not wants_all:
@@ -187,12 +252,16 @@ class ClosedLoopVLMPlanner:
         """ユーザー指示をクローズドループで計画・実行・リカバリ・完了確認する。"""
         retries = 0
         completed = 0
+        completed_by_type: dict[str, int] = {}
         looked_around = False
         skip_next_go_home = False
         history: list[dict[str, Any]] = []
         conversation: list[dict[str, object]] = []
         last_feedback: str | None = None
-        max_cycles = self.max_placements + self.max_retries + 3
+        scenario = getattr(getattr(self.skills.raw_env, "cfg", None), "_scenario", None)
+        part_type_map = getattr(getattr(self.skills.raw_env, "cfg", None), "_so101_part_type_by_entity", {}) or {}
+        effective_max_placements = max(self.max_placements, 15) if (scenario and getattr(scenario, "part_piles", None)) else self.max_placements
+        max_cycles = effective_max_placements + self.max_retries + 3
 
         for cycle in range(max_cycles):
             if not skip_next_go_home:
@@ -218,6 +287,7 @@ class ClosedLoopVLMPlanner:
                 env = self.skills.raw_env
                 cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
                 _, _, _, _, footprints = resolve_active_box(env, env.scene.env_origins)
+                scene_context = self._build_scene_context()
                 try:
                     decision = ask_local_vlm_plan_step(
                         rgb,
@@ -234,6 +304,7 @@ class ClosedLoopVLMPlanner:
                         wrist_rgb_tensor=wrist_rgb,
                         conversation=conversation,
                         turn_feedback=last_feedback,
+                        scene_context=scene_context,
                     )
                 except Exception as err:
                     print(f"[ClosedLoop] VLM計画失敗のためモックフォールバック判定を使用: {err}")
@@ -368,11 +439,15 @@ class ClosedLoopVLMPlanner:
             history.append({"cycle": cycle, "verified_in_box": in_box, "object": picked_obj, "box": target_box})
             if in_box:
                 completed += 1
+                ptype = str(part_type_map.get(picked_obj, picked_obj))
+                completed_by_type[ptype] = completed_by_type.get(ptype, 0) + 1
+                counts_str = ", ".join(f"{k}={v}" for k, v in sorted(completed_by_type.items()))
                 last_feedback = (
-                    f"Successfully picked and placed 1 object ({picked_obj}) into {target_box} "
-                    f"(previous plan reason: {reason}). Total completed placements: {completed}."
+                    f"Successfully picked and placed 1 '{ptype}' ({picked_obj}) into {target_box} "
+                    f"(previous plan reason: {reason}). Total completed placements: {completed} "
+                    f"(counts by type: {counts_str}). Decide if more parts are needed or return action='done'."
                 )
-                print(f"[ClosedLoop] 投入確認 OK: {picked_obj} -> {target_box} (累計完了={completed})")
+                print(f"[ClosedLoop] 投入確認 OK: {picked_obj}({ptype}) -> {target_box} (累計完了={completed}: {counts_str})")
             else:
                 retries += 1
                 last_feedback = (
@@ -395,7 +470,7 @@ class ClosedLoopVLMPlanner:
 
             # 単体指示かつ机上残りがなければ即完了（不要な追加 VLM 問い合わせを省く）
             remaining = self.skills.list_remaining_objects_outside_boxes()
-            if not remaining or completed >= self.max_placements:
+            if not remaining or completed >= effective_max_placements:
                 self.skills.go_home()
                 return PlannerResult(
                     status="done",

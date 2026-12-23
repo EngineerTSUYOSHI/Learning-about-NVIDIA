@@ -10,6 +10,8 @@ __all__ = [
     "SLOT_OFFSETS",
     "VLMGuidedArmActionCfg",
     "VLMGuidedGripperActionCfg",
+    "active_object_out_of_bound",
+    "active_object_state_b",
     "approach_progress",
     "ask_local_vlm_empty_slot",
     "ball_dropped",
@@ -48,6 +50,7 @@ from .events import (
     reset_ball_step1,
 )
 from .observations import (
+    active_object_state_b,
     camera_sampling_grid,
     encoder_joint_pos,
     encoder_joint_target,
@@ -67,7 +70,7 @@ from .task import (
     BOX_SIZE,
     BOX_WALL_THICKNESS,
 )
-from .terminations import ball_dropped, ball_lift_success
+from .terminations import active_object_out_of_bound, ball_dropped, ball_lift_success
 from .vlm_control import (
     SLOT_OFFSETS,
     VLMGuidedArmActionCfg,

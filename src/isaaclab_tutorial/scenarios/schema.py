@@ -105,6 +105,27 @@ class ObjectScenarioCfg:
 
 
 @dataclass
+class PartPileCfg:
+    """トレー上に同一部品を山積み（バラ積み）配置する仕様。"""
+
+    id: str
+    usd_path: str
+    count: int = 25
+    label_ja: str = ""
+    tray_id: str | None = None
+    center_xy: tuple[float, float] = (0.30, 0.00)
+    pile_radius: float = 0.055
+    layer_height: float = 0.022
+    grasp_radius: float = 0.015
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    color: str | tuple[float, float, float] | None = None
+
+    @property
+    def rgb(self) -> tuple[float, float, float] | None:
+        return resolve_color_rgb(self.color)
+
+
+@dataclass
 class WorktableScenarioCfg:
     """汎用ワークテーブル環境（``SO101WorktableEnvCfg``）を定義するトップレベルシナリオ。"""
 
@@ -113,7 +134,10 @@ class WorktableScenarioCfg:
     episode_length_s: float = 30.0
     interactive: bool | None = None
     boxes: list[BoxScenarioCfg] = field(default_factory=list)
+    trays: list[BoxScenarioCfg] = field(default_factory=list)
     objects: list[ObjectScenarioCfg] = field(default_factory=list)
+    part_piles: list[PartPileCfg] = field(default_factory=list)
+    overhead_camera_pos: tuple[float, float, float] | None = None
     source_path: Path | None = None
     # 工場・倉庫などの見た目専用背景 USD 設定（物理コライダは自動除去され、RL/物理には影響しない）
     background_usd: str | None = None
@@ -127,7 +151,11 @@ class WorktableScenarioCfg:
         return len(self.boxes) > 1
 
     @property
+    def total_object_count(self) -> int:
+        return len(self.objects) + sum(p.count for p in self.part_piles)
+
+    @property
     def default_interactive(self) -> bool:
         if self.interactive is not None:
             return self.interactive
-        return len(self.boxes) > 1 or len(self.objects) > 1
+        return len(self.boxes) > 1 or self.total_object_count > 1

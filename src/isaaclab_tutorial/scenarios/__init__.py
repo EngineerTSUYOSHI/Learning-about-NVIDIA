@@ -12,6 +12,7 @@ from .schema import (
     VALID_BOX_SHAPES,
     BoxScenarioCfg,
     ObjectScenarioCfg,
+    PartPileCfg,
     WorktableScenarioCfg,
     resolve_color_rgb,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "COLOR_PALETTE",
     "DEFAULT_SCENARIOS_DIR",
     "ObjectScenarioCfg",
+    "PartPileCfg",
     "VALID_BOX_SHAPES",
     "WorktableScenarioCfg",
     "apply_cli_overrides",
