@@ -271,6 +271,86 @@ uv run isaaclab train \
   presets=newton_mjwarp
 ```
 
+### 3-3b. `models/model_latest.pt` の 5 段階カリキュラム学習手順（ゼロから再現する場合）
+最初から「サイズ 2〜7cm × 広範囲 × プレグラスプ」を一括でゼロ学習すると 9,000 Iter 回しても局所解にハマりやすいため、以下の **5 段階カリキュラム** で 1 要素ずつ難易度を上げます。
+
+- **2048 環境（T4）**: 合計約 **3,500〜4,000 Iter**
+- **4096 環境（L4 / A10G 等の現場機）**: 1 Iter あたりのサンプル数が 2 倍になるため、各ステージの目安 Iter は **約 60〜70%（合計約 2,200〜2,800 Iter）** で十分到達します（9,000 Iter は不要）。
+- 各ステージ終了時に `3-2` の厳密評価で **成功率 80〜85% 以上** を確認してから次ステージへ進みます。
+
+```bash
+# 現場の 4096 環境なら NUM_ENVS=4096（T4 は 2048）
+NUM_ENVS=4096
+
+# --- Stage 1: 5cm ボール固定・狭範囲で「掴んで 2 秒保持する型」を作る ---
+# 目安: 2048環境 600 Iter / 4096環境 400 Iter
+SO101_OBJECT_SHAPE=ball \
+SO101_BALL_DIAMETER_RANGE=0.050,0.050 \
+SO101_BALL_POS_CENTER=0.33,0.08 \
+SO101_BALL_POS_NOISE=0.03,0.04 \
+SO101_GRASP_PROB=0.0 SO101_PREGRASP_PROB=0.0 \
+uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs $NUM_ENVS --max_iterations 400 --run_name stage1_5cm \
+  --visualizer none presets=newton_mjwarp
+
+# --- Stage 2a: サイズ拡大（3.5〜6.0cm） ---
+# 目安: 2048環境 400 Iter / 4096環境 300 Iter
+CKPT=logs/rsl_rl/so101_vial_state/<stage1_dir>/model_XXXX.pt
+SO101_OBJECT_SHAPE=ball \
+SO101_BALL_DIAMETER_RANGE=0.035,0.060 SO101_BALL_DIAMETER_STEP=0.005 \
+SO101_BALL_POS_CENTER=0.33,0.08 SO101_BALL_POS_NOISE=0.03,0.04 \
+SO101_GRASP_PROB=0.0 SO101_PREGRASP_PROB=0.0 \
+uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs $NUM_ENVS --max_iterations 300 --checkpoint "$CKPT" --no-resume_optimizer_state \
+  --run_name stage2a_35to60mm --visualizer none presets=newton_mjwarp
+
+# --- Stage 2b: サイズ全範囲（2.0〜7.0cm） ---
+# 目安: 2048環境 600 Iter / 4096環境 400 Iter（大径6〜7cmが弱ければ一時的に 0.060,0.070 で 200 Iter 挟む）
+CKPT=logs/rsl_rl/so101_vial_state/<stage2a_dir>/model_XXXX.pt
+SO101_OBJECT_SHAPE=ball \
+SO101_BALL_DIAMETER_RANGE=0.020,0.070 SO101_BALL_DIAMETER_STEP=0.005 \
+SO101_BALL_POS_CENTER=0.33,0.08 SO101_BALL_POS_NOISE=0.03,0.04 \
+SO101_GRASP_PROB=0.0 SO101_PREGRASP_PROB=0.0 \
+uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs $NUM_ENVS --max_iterations 400 --checkpoint "$CKPT" --no-resume_optimizer_state \
+  --run_name stage2b_20to70mm --visualizer none presets=newton_mjwarp
+
+# --- Stage 3a → 3b: 出現範囲を段階的に拡大（中範囲 → 広範囲） ---
+# Stage 3a: NOISE=0.05,0.10（300 Iter） → Stage 3b: NOISE=0.08,0.18（400 Iter）
+CKPT=logs/rsl_rl/so101_vial_state/<stage2b_dir>/model_XXXX.pt
+SO101_OBJECT_SHAPE=ball \
+SO101_BALL_DIAMETER_RANGE=0.020,0.070 SO101_BALL_DIAMETER_STEP=0.005 \
+SO101_BALL_POS_CENTER=0.30,0.00 SO101_BALL_POS_NOISE=0.05,0.10 \
+SO101_GRASP_PROB=0.0 SO101_PREGRASP_PROB=0.0 \
+uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs $NUM_ENVS --max_iterations 300 --checkpoint "$CKPT" --no-resume_optimizer_state \
+  --run_name stage3a_mid_range --visualizer none presets=newton_mjwarp
+
+CKPT=logs/rsl_rl/so101_vial_state/<stage3a_dir>/model_XXXX.pt
+SO101_OBJECT_SHAPE=ball \
+SO101_BALL_DIAMETER_RANGE=0.020,0.070 SO101_BALL_DIAMETER_STEP=0.005 \
+SO101_BALL_POS_CENTER=0.30,0.00 SO101_BALL_POS_NOISE=0.08,0.18 \
+SO101_GRASP_PROB=0.0 SO101_PREGRASP_PROB=0.0 \
+uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs $NUM_ENVS --max_iterations 400 --checkpoint "$CKPT" --no-resume_optimizer_state \
+  --run_name stage3b_wide_range --visualizer none presets=newton_mjwarp
+
+# --- Stage 4: 3 形状（cube → cylinder → ball）を短く交互サイクル（2 周・忘却防止） ---
+# 各 120〜180 Iter ずつ、直前のチェックポイントを引き継ぎながら 6 回回す
+# （SO101_OBJECT_SHAPE を cube → cylinder → ball → cube → cylinder → ball と切替）
+
+# --- Stage 5: VLM Phase 0 連携用プレグラスプ仕上げ（85% ボール真上±7cm 開始、15% ホーム開始） ---
+# ball → cube → cylinder → ball を各 100〜150 Iter ずつ回して完了
+CKPT=logs/rsl_rl/so101_vial_state/<stage4_last_dir>/model_XXXX.pt
+SO101_OBJECT_SHAPE=ball \
+SO101_BALL_DIAMETER_RANGE=0.020,0.070 SO101_BALL_DIAMETER_STEP=0.005 \
+SO101_BALL_POS_CENTER=0.30,0.00 SO101_BALL_POS_NOISE=0.08,0.18 \
+SO101_GRASP_PROB=0.0 SO101_PREGRASP_PROB=0.85 SO101_PREGRASP_XY_NOISE=0.07 \
+uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs $NUM_ENVS --max_iterations 120 --checkpoint "$CKPT" --no-resume_optimizer_state \
+  --run_name stage5_pregrasp_ball --visualizer none presets=newton_mjwarp
+```
+
 ### 3-4. 手首カメラ蒸留（状態教師 `models/model_latest.pt` → 実機展開用カメラ生徒モデル）
 状態ベースの教師モデル（`models/model_latest.pt`）をラベル生成器として、**手首カメラ RGB（64×48・2フレーム履歴）＋関節状態のみ** で把持する生徒モデルを DAgger 蒸留します。
 

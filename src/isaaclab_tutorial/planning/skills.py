@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 
+from isaaclab_tutorial.tasks.place_vial.mdp.progress import ball_place_progress
 from isaaclab_tutorial.tasks.place_vial.mdp.task import (
     BOX_SHAPES,
     _ball_in_single_box,
@@ -241,6 +242,9 @@ class RobotSkills:
                 },
             )
         self.raw_env._so101_active_object_name = obj_name
+        # 2個目以降の把持開始時に、前回把持で張り付いた進捗フラグ (grasped/lifted) と手首角度を確実にリセットする
+        ball_place_progress(self.raw_env).reset()
+        self.raw_env._so101_vlm_saved_wrist_roll[:] = -0.8044
 
         arm_ids = self.raw_env._so101_vlm_arm_joint_ids
         current_q = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]

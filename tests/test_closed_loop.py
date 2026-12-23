@@ -305,6 +305,49 @@ def test_pick_rejects_far_target_without_snapping():
     assert res.details["nearest_object"] == "extra_obj_1"
 
 
+def test_pick_resets_sticky_progress_flags_for_second_object():
+    """2個目以降の pick() 開始時に前回の grasped/lifted フラグと saved_wrist_roll がリセットされることを検証。"""
+    from isaaclab_tutorial.planning import RobotSkills
+    from isaaclab_tutorial.tasks.place_vial.mdp.progress import ball_place_progress
+
+    class _FakeRobotData:
+        joint_pos = SimpleNamespace(torch=torch.zeros((1, 6)))
+
+    class _FakeScene(dict):
+        pass
+
+    raw_env = SimpleNamespace(
+        num_envs=1,
+        device="cpu",
+        scene=_FakeScene({"robot": SimpleNamespace(data=_FakeRobotData())}),
+        _so101_vlm_initialized=True,
+        _so101_vlm_arm_joint_ids=[0, 1, 2, 3, 4],
+        _so101_vlm_ball_xy=torch.zeros((1, 2)),
+        _so101_vlm_queried=torch.zeros(1, dtype=torch.bool),
+        _so101_vlm_phase=torch.zeros(1, dtype=torch.long),
+        _so101_vlm_phase_timer=torch.zeros(1, dtype=torch.long),
+        _so101_vlm_cmd_q=torch.zeros((1, 5)),
+        _so101_vlm_target_q=torch.zeros((1, 5)),
+        _so101_vlm_saved_wrist_roll=torch.tensor([1.23]),
+    )
+    prog = ball_place_progress(raw_env)
+    prog.grasped[:] = True
+    prog.lifted[:] = True
+    prog.success[:] = True
+
+    skills = object.__new__(RobotSkills)
+    skills.raw_env = raw_env
+    skills.find_nearest_tabletop_object = lambda xy: ("extra_obj_1", 0.02)  # type: ignore[method-assign]
+    skills._step_once = lambda: False  # type: ignore[method-assign]  # 初回ステップで即終了させて初期化だけ検証
+
+    res = RobotSkills.pick(skills, (0.28, 0.05))
+    assert res.reason == "sim_stopped"
+    assert bool(prog.grasped[0].item()) is False
+    assert bool(prog.lifted[0].item()) is False
+    assert bool(prog.success[0].item()) is False
+    assert float(raw_env._so101_vlm_saved_wrist_roll[0].item()) == pytest.approx(-0.8044)
+
+
 def test_ask_local_vlm_plan_step_multiview_and_multiturn_history():
     captured_payloads: list[dict] = []
     responses = [
