@@ -72,6 +72,19 @@ make vlm-agent SCENARIO=multi_color_balls
 make vlm-agent SCENARIO=nine_color_balls
 make vlm-agent SCENARIO=mixed_shapes
 
+# 9ボール1空箱デモ（赤3・青3・黄3から指定色を4個投入）を gemma4:26b で実行する例
+make vlm-agent SCENARIO=nine_color_balls VLM_MODEL=gemma4:26b
+
+# 同デモを Gemini プロバイダで実行する例（指示例:「赤いボールを2個、青いボールを2個、計4個箱に入れて」）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario nine_color_balls \
+  --checkpoint models/model_latest.pt \
+  --closed_loop \
+  --vlm_provider gemini \
+  --vlm_model gemini-3.1-pro-preview \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
 # 箱の高さだけ一時的に 10cm にして試す例（YAML を編集せずに上書き可能）
 uv run python scripts/vlm_pick_and_place.py \
   --scenario single_box_square --box_height 0.10 \
