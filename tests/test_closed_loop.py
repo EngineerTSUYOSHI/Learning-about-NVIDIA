@@ -407,19 +407,27 @@ def test_ask_local_vlm_plan_step_multiview_and_multiturn_history():
     assert r1["action"] == "pick_and_place"
     assert r2["action"] == "pick_and_place"
     assert r3["action"] == "done"
-    # 1ターン目: 俯瞰 + 指先の2画像が送られること
-    assert len(captured_payloads[0]["messages"]) == 1
-    assert len(captured_payloads[0]["messages"][0]["images"]) == 2
-    assert "Image 2 is the wrist/gripper close-up camera" in captured_payloads[0]["messages"][0]["content"]
-    # 2ターン目: 前ターンの assistant 応答＋turn_feedback が含まれること
-    assert len(captured_payloads[1]["messages"]) == 3
-    assert captured_payloads[1]["messages"][1]["role"] == "assistant"
-    assert "Successfully picked and placed 1 object" in captured_payloads[1]["messages"][2]["content"]
-    # 3ターン目: 1ターン目の画像はトリミングされ、直近2ターン分のみ画像が保持されること
-    assert len(captured_payloads[2]["messages"]) == 5
-    assert "images" not in captured_payloads[2]["messages"][0]
-    assert len(captured_payloads[2]["messages"][2]["images"]) == 2
-    assert len(captured_payloads[2]["messages"][4]["images"]) == 2
+    # Ollama 既定の num_ctx が 24576 (24k) であること
+    assert captured_payloads[0]["options"]["num_ctx"] == 24576
+    # 1ターン目: system + user(俯瞰 + 指先の2画像) が送られること
+    assert len(captured_payloads[0]["messages"]) == 2
+    assert captured_payloads[0]["messages"][0]["role"] == "system"
+    assert "赤と青を1個ずつ入れて" in captured_payloads[0]["messages"][0]["content"]
+    assert captured_payloads[0]["messages"][1]["role"] == "user"
+    assert len(captured_payloads[0]["messages"][1]["images"]) == 2
+    assert "Image 2 is the wrist/gripper close-up camera" in captured_payloads[0]["messages"][1]["content"]
+    # 2ターン目: system 固定 + 前ターンの assistant 応答 + turn_feedback + 元の指示再掲が含まれること
+    assert len(captured_payloads[1]["messages"]) == 4
+    assert captured_payloads[1]["messages"][0]["role"] == "system"
+    assert captured_payloads[1]["messages"][2]["role"] == "assistant"
+    assert "Successfully picked and placed 1 object" in captured_payloads[1]["messages"][3]["content"]
+    assert "赤と青を1個ずつ入れて" in captured_payloads[1]["messages"][3]["content"]
+    # 3ターン目: 既定 max_image_turns=1 により最新ターンのみ画像が保持され、過去ターン画像は削られること
+    assert len(captured_payloads[2]["messages"]) == 6
+    assert "images" not in captured_payloads[2]["messages"][1]
+    assert "images" not in captured_payloads[2]["messages"][3]
+    assert len(captured_payloads[2]["messages"][5]["images"]) == 2
+    assert "赤と青を1個ずつ入れて" in captured_payloads[2]["messages"][5]["content"]
 
 
 def test_closed_loop_planner_uses_wrist_camera_and_multiturn_context_for_four_balls():

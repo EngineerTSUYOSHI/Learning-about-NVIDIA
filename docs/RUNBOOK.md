@@ -452,6 +452,7 @@ uv run isaaclab play \
 | `SO101_BOX_SHAPE` | `square` | 単箱タスクの箱形状（`square` / `rectangle` / `circle`） |
 | `SO101_TARGET_BOX` | `blue` | MultiBox 時の投入先箱（`red` / `blue` / `yellow` 等） |
 | `SO101_VLM_MODEL` | `gemma4:12b` | Ollama の VLM モデル名 |
+| `SO101_OLLAMA_NUM_CTX` | `24576` | Ollama のコンテキスト長 `num_ctx`（既定 24k） |
 | `SO101_VLM_MODE` | `auto` | `mock` 指定で VLM を使わず正解座標で動作確認 |
 
 ---

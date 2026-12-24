@@ -181,6 +181,22 @@ def resolve_vlm_provider(
     return "ollama"
 
 
+DEFAULT_OLLAMA_NUM_CTX: int = 24576
+
+
+def _resolve_ollama_num_ctx() -> int:
+    """Ollama のコンテキスト長 ``num_ctx`` を返す（既定 24576 = 24k、環境変数 ``SO101_OLLAMA_NUM_CTX`` で上書き可）。"""
+    raw = os.environ.get("SO101_OLLAMA_NUM_CTX", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_OLLAMA_NUM_CTX
+
+
 def post_vlm_messages(
     messages: list[dict[str, object]],
     *,
@@ -191,7 +207,7 @@ def post_vlm_messages(
 ) -> str:
     """マルチターン会話履歴 ``messages`` を Ollama / Gemini API / OpenAI 互換 API へ送信し応答テキストを返す。
 
-    各メッセージは ``{"role": "user" | "assistant", "text": str, "images": list[str] (任意)}`` 形式。
+    各メッセージは ``{"role": "system" | "user" | "assistant", "text": str, "images": list[str] (任意)}`` 形式。
     """
     import urllib.error
 
@@ -208,11 +224,17 @@ def post_vlm_messages(
             endpoint = f"{DEFAULT_GEMINI_BASE_URL}/{vlm_model}:generateContent"
         else:
             endpoint = vlm_url
+        system_texts: list[str] = []
         contents: list[dict[str, object]] = []
         for msg in messages:
-            role = "model" if str(msg.get("role", "user")) == "assistant" else "user"
-            parts: list[dict[str, object]] = []
+            raw_role = str(msg.get("role", "user")).strip().lower()
             text = str(msg.get("text", ""))
+            if raw_role == "system":
+                if text:
+                    system_texts.append(text)
+                continue
+            role = "model" if raw_role == "assistant" else "user"
+            parts: list[dict[str, object]] = []
             if text:
                 parts.append({"text": text})
             for b64 in msg.get("images") or []:
@@ -225,6 +247,8 @@ def post_vlm_messages(
         if raw_budget and raw_budget.lower() != "none":
             gen_cfg["thinkingConfig"] = {"thinkingBudget": int(raw_budget)}
         payload: dict[str, object] = {"contents": contents, "generationConfig": gen_cfg}
+        if system_texts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_texts)}]}
         headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
         try:
             req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
@@ -261,7 +285,8 @@ def post_vlm_messages(
             raise RuntimeError("OpenAI API を使用するには環境変数 OPENAI_API_KEY を設定してください。")
         oa_msgs: list[dict[str, object]] = []
         for msg in messages:
-            role = "assistant" if str(msg.get("role", "user")) == "assistant" else "user"
+            raw_role = str(msg.get("role", "user")).strip().lower()
+            role = raw_role if raw_role in ("system", "assistant", "user") else "user"
             text = str(msg.get("text", ""))
             imgs = [str(b) for b in (msg.get("images") or []) if b]
             if imgs and role == "user":
@@ -303,7 +328,8 @@ def post_vlm_messages(
     # デフォルト: Ollama (/api/chat)
     ol_msgs: list[dict[str, object]] = []
     for msg in messages:
-        role = "assistant" if str(msg.get("role", "user")) == "assistant" else "user"
+        raw_role = str(msg.get("role", "user")).strip().lower()
+        role = raw_role if raw_role in ("system", "assistant", "user") else "user"
         item: dict[str, object] = {"role": role, "content": str(msg.get("text", ""))}
         imgs = [str(b) for b in (msg.get("images") or []) if b]
         if imgs and role == "user":
@@ -314,7 +340,7 @@ def post_vlm_messages(
         "messages": ol_msgs,
         "stream": False,
         "think": False,
-        "options": {"temperature": 0.0},
+        "options": {"temperature": 0.0, "num_ctx": _resolve_ollama_num_ctx()},
     }
     req = urllib.request.Request(
         vlm_url,
@@ -696,14 +722,14 @@ def ask_local_vlm_plan_step(
     wrist_rgb_tensor: torch.Tensor | None = None,
     conversation: list[dict[str, object]] | None = None,
     turn_feedback: str | None = None,
-    max_image_turns: int = 2,
+    max_image_turns: int = 1,
     scene_context: str | None = None,
 ) -> dict[str, object]:
     """俯瞰（＋任意で指先）画像・会話履歴・ユーザー指示から次の 1 ステップを VLM に判断させる。
 
     ``wrist_rgb_tensor`` が与えられた場合は俯瞰画像（Image 1）と指先カメラ画像（Image 2）の 2 枚を送信し、
-    ``conversation`` リストが与えられた場合は過去ターンのやり取りを保持したマルチターン送信を行う
-    （画像は直近 ``max_image_turns`` ターン分のみ残してコンテキスト肥大化を防ぐ）。
+    ``conversation`` リストが与えられた場合は先頭に ``system`` メッセージを固定したうえで過去ターンの
+    やり取りを保持する（画像は直近 ``max_image_turns`` ターン分のみ残してコンテキスト肥大化を防ぐ）。
     """
     img_b64, img_w, img_h = _encode_rgb_tensor_png_b64(rgb_tensor)
     images_b64: list[str] = [img_b64]
@@ -725,42 +751,44 @@ def ask_local_vlm_plan_step(
 
     scene_ctx_line = f"{scene_context}\n" if scene_context else ""
 
-    if conversation is None or len(conversation) == 0:
-        prompt = (
-            f"{camera_note}"
-            f"Available box IDs on the table: {box_desc}.\n"
-            f"{scene_ctx_line}"
-            f'User instruction: "{instruction}"\n'
-            f"Already completed placements in this instruction: {completed_count}.\n"
-            "Decide the next single action (remember previous turns and already-placed colors/counts if multi-step):\n"
-            "1. If the user mentions an object under/behind the robot arm, OR if the requested object might be hidden "
-            "under the robot arm, return action='look_around' with a short Japanese reason so the arm moves aside to check.\n"
-            "2. If the user requests a box or object that clearly does NOT exist on the table "
-            "(and completed_count == 0), return action='reject' with a polite Japanese reason.\n"
-            "3. If the user's goal is already satisfied (e.g. requested count/colors are already inside the box, "
-            "or no matching target object remains OUTSIDE the boxes), return action='done' with a short Japanese reason.\n"
-            "4. Otherwise, return action='pick_and_place', set target_box to one of "
-            f"{available_ids}, and set bbox_2d to [ymin, xmin, ymax, xmax] (0-1000 normalized in Image 1) "
-            "of the ONE target object lying OUTSIDE all boxes that should be picked next "
-            "(do NOT select objects already inside boxes or the robot arm).\n"
-            "Respond ONLY with JSON: "
-            '{"action": "pick_and_place" | "look_around" | "done" | "reject", "target_box": "<id or null>", '
-            '"bbox_2d": [ymin, xmin, ymax, xmax] or null, "reason": "<short Japanese explanation>"}'
-        )
-    else:
-        fb_line = f"Previous step outcome: {turn_feedback}\n" if turn_feedback else ""
-        prompt = (
-            f"{fb_line}"
-            f"Already completed placements in this instruction: {completed_count}.\n"
-            f"{camera_note}"
-            "Based on the conversation history and the latest camera image(s), decide the next single action "
-            "and respond ONLY with JSON: "
-            '{"action": "pick_and_place" | "look_around" | "done" | "reject", "target_box": "<id or null>", '
-            '"bbox_2d": [ymin, xmin, ymax, xmax] or null, "reason": "<short Japanese explanation>"}'
-        )
+    system_prompt = (
+        "You are a robot task planner controlling an SO-101 robot arm on a worktable.\n"
+        f"Available box IDs on the table: {box_desc}.\n"
+        f"{scene_ctx_line}"
+        f'Original user instruction (ALWAYS obey this goal): "{instruction}"\n'
+        "Rules for deciding the next single action:\n"
+        "1. Remember previous turns and what colors/parts and how many items have already been placed.\n"
+        "2. If the user mentions an object under/behind the robot arm, OR if the requested object might be hidden "
+        "under the robot arm, return action='look_around' with a short Japanese reason so the arm moves aside to check.\n"
+        "3. If the user requests a box or object that clearly does NOT exist on the table "
+        "(and completed_count == 0), return action='reject' with a polite Japanese reason.\n"
+        "4. If the user's goal is already satisfied (e.g. requested count/colors are already inside the box, "
+        "or no matching target object remains OUTSIDE the boxes), return action='done' with a short Japanese reason.\n"
+        "5. Otherwise, return action='pick_and_place', set target_box to one of "
+        f"{available_ids}, and set bbox_2d to [ymin, xmin, ymax, xmax] (0-1000 normalized in Image 1) "
+        "of the ONE target object lying OUTSIDE all boxes that should be picked next "
+        "(do NOT select objects already inside boxes or the robot arm).\n"
+        "Respond ONLY with JSON: "
+        '{"action": "pick_and_place" | "look_around" | "done" | "reject", "target_box": "<id or null>", '
+        '"bbox_2d": [ymin, xmin, ymax, xmax] or null, "reason": "<short Japanese explanation>"}'
+    )
+
+    fb_line = f"Previous step outcome: {turn_feedback}\n" if turn_feedback else ""
+    user_prompt = (
+        f'User instruction (goal): "{instruction}"\n'
+        f"{fb_line}"
+        f"Already completed placements in this instruction: {completed_count}.\n"
+        f"{camera_note}"
+        "Based on the conversation history and the latest camera image(s), decide the next single action "
+        "and respond ONLY with JSON."
+    )
 
     if conversation is not None:
-        conversation.append({"role": "user", "text": prompt, "images": images_b64})
+        added_system = False
+        if len(conversation) == 0:
+            conversation.append({"role": "system", "text": system_prompt})
+            added_system = True
+        conversation.append({"role": "user", "text": user_prompt, "images": images_b64})
         user_indices = [i for i, m in enumerate(conversation) if m.get("role") == "user"]
         for old_idx in user_indices[:-max_image_turns]:
             conversation[old_idx] = {"role": "user", "text": conversation[old_idx]["text"], "images": []}
@@ -774,11 +802,16 @@ def ask_local_vlm_plan_step(
             )
         except Exception:
             conversation.pop()
+            if added_system and conversation and conversation[-1].get("role") == "system":
+                conversation.pop()
             raise
         conversation.append({"role": "assistant", "text": content})
     else:
         content = post_vlm_messages(
-            [{"role": "user", "text": prompt, "images": images_b64}],
+            [
+                {"role": "system", "text": system_prompt},
+                {"role": "user", "text": user_prompt, "images": images_b64},
+            ],
             vlm_url=vlm_url,
             vlm_model=vlm_model,
             vlm_provider=vlm_provider,

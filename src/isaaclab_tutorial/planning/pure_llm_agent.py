@@ -212,6 +212,7 @@ class PureLLMToolAgent:
     def _build_turn_update(
         self,
         turn: int,
+        instruction: str,
         eef_xyz: tuple[float, float, float],
         gripper_open: bool,
         last_results: list[dict[str, Any]],
@@ -219,6 +220,7 @@ class PureLLMToolAgent:
         res_text = json.dumps(last_results, ensure_ascii=False) if last_results else "[]"
         return (
             f"[Turn {turn}/{self.max_turns} Observation]\n"
+            f'User instruction (goal): "{instruction}"\n'
             f"Current EEF [m]: x={eef_xyz[0]:.3f}, y={eef_xyz[1]:.3f}, z={eef_xyz[2]:.3f}, "
             f"gripper={'open' if gripper_open else 'closed'}\n"
             f"Previous turn tool results: {res_text}\n"
@@ -293,13 +295,10 @@ class PureLLMToolAgent:
                 decision = self._mock_decide(turn)
             else:
                 if turn == 1:
-                    user_text = (
-                        self._build_initial_manual(instruction, box_info, has_wrist)
-                        + "\n\n"
-                        + self._build_turn_update(turn, eef_xyz, gripper_open, last_turn_results)
+                    conversation.append(
+                        {"role": "system", "text": self._build_initial_manual(instruction, box_info, has_wrist)}
                     )
-                else:
-                    user_text = self._build_turn_update(turn, eef_xyz, gripper_open, last_turn_results)
+                user_text = self._build_turn_update(turn, instruction, eef_xyz, gripper_open, last_turn_results)
                 conversation.append({"role": "user", "text": user_text, "images": images_b64})
                 # 直近 2 ターン分の画像のみ保持し、それ以前の画像は削ってコンテキスト肥大化を防ぐ
                 user_indices = [i for i, m in enumerate(conversation) if m.get("role") == "user"]

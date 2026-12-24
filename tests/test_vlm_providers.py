@@ -134,3 +134,41 @@ def test_load_dotenv_if_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert os.environ.get("GEMINI_API_KEY") == "from-dotenv-gemini"
     # 既存の環境変数は上書きしないこと
     assert os.environ.get("OPENAI_API_KEY") == "already-set"
+
+
+def test_post_vlm_messages_system_role_and_ollama_num_ctx(monkeypatch: pytest.MonkeyPatch):
+    from isaaclab_tutorial.perception.vlm_client import post_vlm_messages
+
+    monkeypatch.delenv("SO101_OLLAMA_NUM_CTX", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    captured: list[dict] = []
+
+    def fake_urlopen(req, timeout=120):
+        body = json.loads(req.data.decode("utf-8"))
+        captured.append(body)
+        if "generativelanguage.googleapis.com" in req.full_url:
+            return _FakeResponse({"candidates": [{"content": {"parts": [{"text": "ok-gem"}]}}]})
+        if "api.openai.com" in req.full_url:
+            return _FakeResponse({"choices": [{"message": {"content": "ok-oa"}}]})
+        return _FakeResponse({"message": {"content": "ok-ol"}})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    msgs = [
+        {"role": "system", "text": "SYS_RULE"},
+        {"role": "user", "text": "hello", "images": ["AAA"]},
+    ]
+    assert post_vlm_messages(msgs, vlm_model="gemma4:26b", vlm_provider="ollama") == "ok-ol"
+    assert captured[-1]["options"]["num_ctx"] == 24576
+    assert captured[-1]["messages"][0] == {"role": "system", "content": "SYS_RULE"}
+
+    monkeypatch.setenv("SO101_OLLAMA_NUM_CTX", "32768")
+    assert post_vlm_messages(msgs, vlm_model="gemma4:26b", vlm_provider="ollama") == "ok-ol"
+    assert captured[-1]["options"]["num_ctx"] == 32768
+
+    assert post_vlm_messages(msgs, vlm_model="gemini-3.1-pro-preview", vlm_provider="gemini") == "ok-gem"
+    assert captured[-1]["systemInstruction"] == {"parts": [{"text": "SYS_RULE"}]}
+    assert len(captured[-1]["contents"]) == 1
+
+    assert post_vlm_messages(msgs, vlm_model="gpt-4o", vlm_provider="openai") == "ok-oa"
+    assert captured[-1]["messages"][0] == {"role": "system", "content": "SYS_RULE"}
