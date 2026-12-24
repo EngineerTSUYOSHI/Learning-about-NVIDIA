@@ -55,7 +55,7 @@ uv run python scripts/vlm_pick_and_place.py \
 ```
 保存先: `outputs/vlm_videos/videos/play/clip_0000.mp4`
 
-### 2-3. YAML シナリオ指定実行（全 13 シナリオ: 3 形状箱・9 ボールデモ・異形状・ナット・ねじ等）
+### 2-3. YAML シナリオ指定実行（全 14 シナリオ: 3 形状箱・9 ボールデモ・3 トレー部品山積み・異形状・ナット・ねじ等）
 ```bash
 # 利用可能なシナリオ一覧を表示
 make scenarios
@@ -82,6 +82,31 @@ uv run python scripts/vlm_pick_and_place.py \
   --closed_loop \
   --vlm_provider gemini \
   --vlm_model gemini-3.1-pro-preview \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
+# 3トレー部品キッティングデモ（ボルト・ナット・ペグ各15個山積み＋空箱1つ）
+make vlm-kitting
+make vlm-kitting VLM_MODEL=gemma4:26b CHECKPOINT=models/model_latest.pt
+
+# 同デモを Gemini プロバイダで実行する例（EC2 DCV 表示時は先頭に DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority を付与）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario parts_kitting \
+  --checkpoint models/model_latest.pt \
+  --closed_loop \
+  --vlm_provider gemini \
+  --vlm_model gemini-3.1-pro-preview \
+  --episodes 5 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
+# VLM なしで山積みシーン・把持動作だけを確認する例（--mock_vlm）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario parts_kitting \
+  --checkpoint models/model_latest.pt \
+  --closed_loop \
+  --mock_vlm \
+  --episodes 2 \
   --visualizer newton \
   presets=newton_mjwarp,newton_renderer
 
