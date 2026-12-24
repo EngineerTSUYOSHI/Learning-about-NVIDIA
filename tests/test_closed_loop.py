@@ -499,3 +499,50 @@ def test_closed_loop_planner_uses_wrist_camera_and_multiturn_context_for_four_ba
     assert captured_calls[0]["turn_feedback"] is None
     assert "Total completed placements: 1" in str(captured_calls[1]["turn_feedback"])
     assert "Total completed placements: 3" in str(captured_calls[3]["turn_feedback"])
+
+
+def test_unified_tool_agent_rl_hybrid_and_schema_gating():
+    from isaaclab_tutorial.planning import UnifiedToolAgent, build_tool_schemas
+
+    base_names = {t["name"] for t in build_tool_schemas(enable_rl_tools=False)}
+    rl_names = {t["name"] for t in build_tool_schemas(enable_rl_tools=True)}
+    assert "rl_pick" not in base_names
+    assert "place_in_box" not in base_names
+    assert {"rl_pick", "place_in_box", "pick_and_place_rl", "terminate", "look_around"} <= rl_names
+
+    skills = _FakeSkills(
+        box_names=("box",),
+        objects=[("ball", (0.21, 0.15)), ("extra_obj_1", (0.28, 0.07))],
+    )
+    skills.raw_env.scene["box"] = SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[0.35, -0.15, 0.035]]))))
+    skills.get_eef_pos = lambda: (0.20, 0.0, 0.15)  # type: ignore[attr-defined]
+    skills.observe_wrist = lambda: torch.zeros((1, 240, 320, 3), dtype=torch.uint8)  # type: ignore[attr-defined]
+
+    turns = [
+        {"text": "まずアーム下を確認", "tool_calls": [{"name": "look_around", "args": {}}]},
+        {"text": "1個目をRLで把持", "tool_calls": [{"name": "rl_pick", "args": {"u_norm": 500, "v_norm": 500}}]},
+        {"text": "箱へ投入", "tool_calls": [{"name": "place_in_box", "args": {"box_id": "box"}}]},
+        {
+            "text": "2個目を一気通貫で投入",
+            "tool_calls": [{"name": "pick_and_place_rl", "args": {"u_norm": 500, "v_norm": 500, "box_id": "box"}}],
+        },
+        {"text": "完了したので終了", "tool_calls": [{"name": "terminate", "args": {"status": "done", "reason": "2個投入完了"}}]},
+    ]
+
+    agent = UnifiedToolAgent(skills, vlm_model="gemma4:26b", enable_rl_tools=True, max_turns=8)  # type: ignore[arg-type]
+    with (
+        patch(
+            "isaaclab_tutorial.planning.pure_llm_agent.get_overhead_camera_params",
+            return_value=((0.28, 0.0, 0.65), 18.0, 20.955),
+        ),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.post_vlm_tool_turn", side_effect=turns),
+        patch.object(agent, "_resolve_slot_offset", return_value=(0.027, 0.027)),
+    ):
+        res = agent.run_instruction("赤いボールを2個箱に入れて")
+
+    assert res.status == "done"
+    assert res.completed_placements == 2
+    assert res.turns == 5
+    assert skills.look_around_calls == 1
+    assert len(skills.pick_calls) == 2
+    assert len(skills.place_calls) == 2

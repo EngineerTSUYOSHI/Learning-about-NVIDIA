@@ -172,3 +172,98 @@ def test_post_vlm_messages_system_role_and_ollama_num_ctx(monkeypatch: pytest.Mo
 
     assert post_vlm_messages(msgs, vlm_model="gpt-4o", vlm_provider="openai") == "ok-oa"
     assert captured[-1]["messages"][0] == {"role": "system", "content": "SYS_RULE"}
+
+
+def test_post_vlm_tool_turn_all_providers_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    import urllib.error
+
+    from isaaclab_tutorial.perception.vlm_client import post_vlm_tool_turn
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    tools = [
+        {
+            "name": "terminate",
+            "description": "Finish task",
+            "parameters": {"type": "object", "properties": {"status": {"type": "string"}}},
+        }
+    ]
+    msgs = [{"role": "system", "text": "SYS"}, {"role": "user", "text": "hi", "images": ["AAA"]}]
+    captured: list[dict] = []
+
+    def fake_urlopen(req, timeout=120):
+        body = json.loads(req.data.decode("utf-8"))
+        captured.append(body)
+        if "generativelanguage.googleapis.com" in req.full_url:
+            return _FakeResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "done"},
+                                    {"functionCall": {"name": "terminate", "args": {"status": "done", "reason": "完了"}}},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+        if "api.openai.com" in req.full_url:
+            return _FakeResponse(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "function": {
+                                            "name": "terminate",
+                                            "arguments": '{"status": "done", "reason": "ok"}',
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        return _FakeResponse(
+            {
+                "message": {
+                    "content": "終わります",
+                    "tool_calls": [{"function": {"name": "terminate", "arguments": {"status": "done", "reason": "完了"}}}],
+                }
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    ol = post_vlm_tool_turn(msgs, tools=tools, vlm_model="gemma4:26b", vlm_provider="ollama")
+    assert ol["tool_calls"] == [{"name": "terminate", "args": {"status": "done", "reason": "完了"}}]
+    assert captured[-1]["tools"][0]["function"]["name"] == "terminate"
+    assert captured[-1]["options"]["num_ctx"] == 24576
+
+    gem = post_vlm_tool_turn(msgs, tools=tools, vlm_model="gemini-3.1-pro-preview", vlm_provider="gemini")
+    assert gem["tool_calls"] == [{"name": "terminate", "args": {"status": "done", "reason": "完了"}}]
+    assert captured[-1]["tools"][0]["functionDeclarations"][0]["name"] == "terminate"
+    assert captured[-1]["systemInstruction"] == {"parts": [{"text": "SYS"}]}
+
+    oa = post_vlm_tool_turn(msgs, tools=tools, vlm_model="gpt-4o", vlm_provider="openai")
+    assert oa["tool_calls"] == [{"name": "terminate", "args": {"status": "done", "reason": "ok"}}]
+    assert captured[-1]["tools"][0]["function"]["name"] == "terminate"
+
+    # Ollama が HTTP 400 (tools非対応) を返したら自動で post_vlm_messages へフォールバックすること
+    calls = {"n": 0}
+
+    def fake_urlopen_400(req, timeout=120):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(req.full_url, 400, "tools not supported", {}, None)
+        return _FakeResponse({"message": {"content": '{"tool": "terminate", "args": {"status": "done"}}'}})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen_400)
+    fb = post_vlm_tool_turn(msgs, tools=tools, vlm_model="legacy-vlm", vlm_provider="ollama")
+    assert fb["tool_calls"] == []
+    assert "terminate" in str(fb["text"])

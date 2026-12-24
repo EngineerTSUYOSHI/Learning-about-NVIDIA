@@ -1,15 +1,15 @@
-"""Pure LLM Tool-Calling ロボットエージェント（Step 2: RL モデル非依存・LLM-as-a-Policy）。
+"""統一 Function-Calling ロボットエージェント（外部 LLM / ローカル LLM 共通・RL あり／なし切替対応）。
 
-GPT-6 Astra / Gemini Robotics ER の「VLA・RL を使わず汎用 LLM がツール呼び出しで直接ロボットを操作する」
-アプローチを、本リポジトリの SO-101 ワークテーブル環境上で検証するためのエージェント実装。
+外部 LLM（Gemini / OpenAI 互換）でもローカル LLM（Ollama: gemma4 等）でも同一の
+マルチターン Function Calling（ツール呼び出し）ループでロボットを制御する。
 
-利用可能なツール:
-  - ``move_eef(x, y, z)``: ローカル 3D 座標 [m] へ手先を移動
-  - ``move_to_pixel(u_norm, v_norm, z)``: 俯瞰画像の正規化ピクセル (0..1000) と高さ z [m] へ移動
-  - ``set_gripper(state)``: ``"open"`` または ``"close"`` でグリッパーを開閉
-  - ``go_home()``: ホーム姿勢へ退避（視界クリア）
-  - ``look_around()``: アームを横へ大きく退避して直下を確認
-  - ``done(reason)`` / ``reject(reason)``: タスク完了または実行不可として終了
+``enable_rl_tools`` によりツールセットを切り替える:
+  - ``enable_rl_tools=False``（Pure LLM / RL 非依存モード）:
+      ``move_to_pixel``, ``move_eef``, ``move_eef_delta``, ``set_gripper``,
+      ``go_home``, ``look_around``, ``terminate`` (``done`` / ``reject``)
+  - ``enable_rl_tools=True``（VLM + RL ハイブリッド Function Calling モード）:
+      上記共通ツールに加え、RL 把持・箱投入ツールを開放:
+      ``rl_pick``, ``place_in_box``, ``pick_and_place_rl``
 """
 
 from __future__ import annotations
@@ -21,31 +21,178 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from isaaclab_tutorial.perception import get_overhead_camera_params, post_vlm_messages
+from isaaclab_tutorial.perception import (
+    SLOT_OFFSETS,
+    SLOT_OFFSETS_BY_SHAPE,
+    get_overhead_camera_params,
+    post_vlm_messages,
+    post_vlm_tool_turn,
+)
 from isaaclab_tutorial.tasks.place_vial.mdp.task import discover_scene_boxes
 
 from .skills import RobotSkills
+from .vlm_state_machine import resolve_active_box
 
-VALID_TOOLS: tuple[str, ...] = (
+BASE_TOOLS: tuple[str, ...] = (
     "move_eef",
     "move_eef_delta",
     "move_to_pixel",
     "set_gripper",
     "go_home",
     "look_around",
+    "terminate",
     "done",
     "reject",
 )
 
+RL_TOOLS: tuple[str, ...] = (
+    "rl_pick",
+    "place_in_box",
+    "pick_and_place_rl",
+)
+
+VALID_TOOLS: tuple[str, ...] = BASE_TOOLS + RL_TOOLS
+
+
+def build_tool_schemas(*, enable_rl_tools: bool = False) -> list[dict[str, object]]:
+    """ネイティブ Function Calling（Ollama / Gemini / OpenAI 共通）用のツールスキーマ一覧を返す。"""
+    schemas: list[dict[str, object]] = [
+        {
+            "name": "look_around",
+            "description": "Move the robot arm aside to inspect blind spots under/behind the arm with the overhead camera.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "go_home",
+            "description": "Return the robot arm to the home pose and open the gripper to clear the camera view.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "move_to_pixel",
+            "description": "Move the gripper tip to normalized overhead camera (Image 1) pixel (u_norm, v_norm in 0..1000) at height z [m].",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "u_norm": {"type": "number", "description": "Horizontal pixel coordinate in Image 1 (0..1000, left to right)."},
+                    "v_norm": {"type": "number", "description": "Vertical pixel coordinate in Image 1 (0..1000, top to bottom)."},
+                    "z": {"type": "number", "description": "Target height in meters (0.055..0.24)."},
+                },
+                "required": ["u_norm", "v_norm", "z"],
+            },
+        },
+        {
+            "name": "move_eef",
+            "description": "Move the gripper tip directly to robot-base 3D coordinates (x, y, z) in meters.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "description": "X position in meters (0.14..0.44)."},
+                    "y": {"type": "number", "description": "Y position in meters (-0.26..0.26)."},
+                    "z": {"type": "number", "description": "Z height in meters (0.055..0.24)."},
+                },
+                "required": ["x", "y", "z"],
+            },
+        },
+        {
+            "name": "move_eef_delta",
+            "description": "Fine-adjust the gripper tip by relative offset (dx, dy, dz) in meters.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dx": {"type": "number", "description": "Delta X in meters (-0.08..0.08)."},
+                    "dy": {"type": "number", "description": "Delta Y in meters (-0.08..0.08)."},
+                    "dz": {"type": "number", "description": "Delta Z in meters (-0.08..0.08)."},
+                },
+            },
+        },
+        {
+            "name": "set_gripper",
+            "description": "Open or close the gripper jaws.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "state": {"type": "string", "enum": ["open", "close"], "description": "Desired gripper state."},
+                },
+                "required": ["state"],
+            },
+        },
+        {
+            "name": "terminate",
+            "description": "Finish the task when the user instruction is completely satisfied (status='done') or impossible (status='rejected').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "enum": ["done", "rejected"], "description": "Completion status."},
+                    "reason": {"type": "string", "description": "Short Japanese summary of why the task ended."},
+                },
+                "required": ["status", "reason"],
+            },
+        },
+    ]
+
+    if enable_rl_tools:
+        rl_schemas: list[dict[str, object]] = [
+            {
+                "name": "rl_pick",
+                "description": (
+                    "Approach the target object at Image 1 normalized coordinates (u_norm, v_norm in 0..1000) "
+                    "and switch to the trained RL grasping policy to pick and lift it."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "u_norm": {"type": "number", "description": "Object center X in Image 1 (0..1000, left to right)."},
+                        "v_norm": {"type": "number", "description": "Object center Y in Image 1 (0..1000, top to bottom)."},
+                    },
+                    "required": ["u_norm", "v_norm"],
+                },
+            },
+            {
+                "name": "place_in_box",
+                "description": (
+                    "Transport the currently held object safely above the specified box, lower it into a free slot, "
+                    "release it, retract, and return placement verification."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "box_id": {"type": "string", "description": "Target box entity ID (e.g. 'box', 'box_red')."},
+                    },
+                    "required": ["box_id"],
+                },
+            },
+            {
+                "name": "pick_and_place_rl",
+                "description": (
+                    "One-shot hybrid skill: approach (u_norm, v_norm in Image 1), grasp and lift with the RL policy, "
+                    "then transport and place into box_id with automatic free-slot selection and verification."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "u_norm": {"type": "number", "description": "Target object center X in Image 1 (0..1000)."},
+                        "v_norm": {"type": "number", "description": "Target object center Y in Image 1 (0..1000)."},
+                        "box_id": {"type": "string", "description": "Target box entity ID (e.g. 'box', 'box_red')."},
+                    },
+                    "required": ["u_norm", "v_norm", "box_id"],
+                },
+            },
+        ]
+        # RL ツールを先頭に配置して優先選択しやすくする
+        return rl_schemas + schemas
+
+    return schemas
+
 
 @dataclass
 class PureLLMAgentResult:
-    """Pure LLM ツール呼び出しエージェントの 1 指示あたりの実行結果。"""
+    """Function-Calling エージェントの 1 指示あたりの実行結果。"""
 
     status: str  # "done" | "rejected" | "max_turns" | "stopped"
     reason: str
     turns: int = 0
     tool_calls: int = 0
+    completed_placements: int = 0
     history: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -70,7 +217,22 @@ def pixel_norm_to_local_xy(
     return (cam_pos[0] - dy_cam, cam_pos[1] - dx_cam)
 
 
-def parse_tool_call_response(content: str) -> dict[str, Any]:
+def _extract_uv_from_args(args: dict[str, Any]) -> tuple[float, float]:
+    """ツール引数から正規化ピクセル ``(u_norm, v_norm)`` を取り出す（``bbox_2d`` 形式にも対応）。"""
+    if "u_norm" in args and "v_norm" in args:
+        return float(args["u_norm"]), float(args["v_norm"])
+    bbox = args.get("bbox_2d")
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        ymin, xmin, ymax, xmax = [float(v) for v in bbox]
+        return 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
+    raise ValueError(f"座標引数 (u_norm, v_norm) または bbox_2d が見つかりません: {args!r}")
+
+
+def parse_tool_call_response(
+    content: str,
+    *,
+    allowed_tools: tuple[str, ...] = VALID_TOOLS,
+) -> dict[str, Any]:
     """LLM の JSON 応答からツール呼び出し（単一または複数ステップ配列）をパースする。
 
     許容形式:
@@ -79,7 +241,7 @@ def parse_tool_call_response(content: str) -> dict[str, Any]:
     """
     json_match = re.search(r"\{.*\}", content, re.DOTALL)
     if not json_match:
-        raise ValueError(f"Pure LLM 応答から JSON を抽出できませんでした: {content!r}")
+        raise ValueError(f"LLM 応答から JSON を抽出できませんでした: {content!r}")
     data = json.loads(json_match.group(0))
     thought = str(data.get("thought", data.get("reason", ""))).strip()
 
@@ -89,26 +251,30 @@ def parse_tool_call_response(content: str) -> dict[str, Any]:
         for item in raw_calls:
             if not isinstance(item, dict):
                 continue
-            tname = str(item.get("tool", "")).strip().lower()
-            if tname not in VALID_TOOLS:
-                raise ValueError(f"不明なツール名です: {tname!r} (許可: {VALID_TOOLS})")
+            tname = str(item.get("tool", item.get("name", ""))).strip().lower()
+            if tname not in allowed_tools:
+                raise ValueError(f"不明または未許可のツール名です: {tname!r} (許可: {allowed_tools})")
             targs = item.get("args") if isinstance(item.get("args"), dict) else {}
             calls.append({"tool": tname, "args": targs})
         if not calls:
             raise ValueError(f"有効なツール呼び出しがありません: {data!r}")
         return {"thought": thought, "calls": calls}
 
-    tname = str(data.get("tool", "")).strip().lower()
-    if tname not in VALID_TOOLS:
-        raise ValueError(f"不明なツール名です: {tname!r} (許可: {VALID_TOOLS})")
+    tname = str(data.get("tool", data.get("name", ""))).strip().lower()
+    if tname not in allowed_tools:
+        raise ValueError(f"不明または未許可のツール名です: {tname!r} (許可: {allowed_tools})")
     targs = data.get("args") if isinstance(data.get("args"), dict) else {}
-    if tname in ("done", "reject") and "reason" not in targs and thought:
+    if tname in ("done", "reject", "terminate") and "reason" not in targs and thought:
         targs = {**targs, "reason": thought}
     return {"thought": thought, "calls": [{"tool": tname, "args": targs}]}
 
 
 class PureLLMToolAgent:
-    """RL モデルを使わず、LLM のツール呼び出しループのみでロボットを操作するエージェント。"""
+    """外部 LLM・ローカル LLM 共通の統一 Function-Calling ロボットエージェント。
+
+    ``enable_rl_tools=False`` で Pure LLM（RL なし）、``enable_rl_tools=True`` で
+    VLM + RL ハイブリッド Function Calling モードとして動作する。
+    """
 
     def __init__(
         self,
@@ -119,6 +285,9 @@ class PureLLMToolAgent:
         vlm_provider: str | None = None,
         mock_vlm: bool = False,
         max_turns: int = 12,
+        enable_rl_tools: bool = False,
+        use_native_tools: bool = True,
+        max_image_turns: int = 1,
     ) -> None:
         self.skills = skills
         self.vlm_url = vlm_url
@@ -126,6 +295,62 @@ class PureLLMToolAgent:
         self.vlm_provider = vlm_provider
         self.mock_vlm = mock_vlm
         self.max_turns = max_turns
+        self.enable_rl_tools = enable_rl_tools
+        self.use_native_tools = use_native_tools
+        self.max_image_turns = max_image_turns
+
+    def _allowed_tools(self) -> tuple[str, ...]:
+        return VALID_TOOLS if self.enable_rl_tools else BASE_TOOLS
+
+    def _build_scene_context(self) -> str:
+        """シナリオに供給トレーや部品山積み情報がある場合に VLM 向け説明文を生成する。"""
+        scenario = getattr(getattr(self.skills.raw_env, "cfg", None), "_scenario", None)
+        trays = getattr(scenario, "trays", None) or ()
+        part_piles = getattr(scenario, "part_piles", None) or ()
+        if not trays or not part_piles:
+            return ""
+        tray_by_id = {t.id: t for t in trays}
+        lines = ["Supply trays with piled parts on the table (pick parts from these trays and place into the target box):"]
+        for pile in part_piles:
+            t = tray_by_id.get(pile.tray_id)
+            t_desc = f"{t.color} tray '{t.id}' at (x={t.pos[0]:.2f}, y={t.pos[1]:.2f})" if t else pile.tray_id
+            lines.append(f"  - {pile.label_ja} ({pile.id}, {pile.count} pcs): inside {t_desc}")
+        return "\n".join(lines)
+
+    def _resolve_slot_offset(self, target_box: str) -> tuple[float, float]:
+        """対象箱の空きスロットオフセット ``(dx, dy)`` を解決する。"""
+        env = self.skills.raw_env
+        env._so101_target_box = target_box
+        box_name, box_color_key, _, (box_shape, _, _, _), _ = resolve_active_box(env, env.scene.env_origins)
+        has_initial_balls = f"{box_name}_ball_0" in env.scene.keys()  # noqa: SIM118
+        if not has_initial_balls:
+            if len(self.skills.list_tabletop_objects()) > 1:
+                slot_table = SLOT_OFFSETS_BY_SHAPE.get(box_shape, SLOT_OFFSETS)
+                return self.skills.find_free_slot_offset(box_name, tuple(slot_table.values()))
+            return (0.0, 0.0)
+        if hasattr(env, "_so101_multibox_empty_slots") and (
+            box_name in env._so101_multibox_empty_slots
+            or (box_color_key is not None and box_color_key in env._so101_multibox_empty_slots)
+        ):
+            s_key = box_name if box_name in env._so101_multibox_empty_slots else box_color_key
+            default_t = env._so101_multibox_empty_slots[s_key][0]
+            return (float(default_t[0]), float(default_t[1]))
+        if hasattr(env, "_so101_empty_slot_offset"):
+            default_t = env._so101_empty_slot_offset[0]
+            return (float(default_t[0]), float(default_t[1]))
+        return (0.0, 0.0)
+
+    def _resolve_box_id(self, raw_box: str | None) -> str:
+        available = discover_scene_boxes(self.skills.raw_env)
+        if not available:
+            return raw_box or "box"
+        if not raw_box:
+            return available[0]
+        low = str(raw_box).strip().lower()
+        for bid in available:
+            if low in (bid.lower(), bid.lower().removeprefix("box_")):
+                return bid
+        return available[0]
 
     def _encode_rgb(
         self,
@@ -164,15 +389,40 @@ class PureLLMToolAgent:
         return base64.b64encode(buf.getvalue()).decode("ascii"), w, h
 
     def _build_initial_manual(self, instruction: str, box_info: list[str], has_wrist_view: bool) -> str:
-        """Turn 1 に渡すロボット操作マニュアル（座標軸・寸法・手首カメラ軸対応・ツール仕様）。"""
+        """システムプロンプトとして先頭に固定するロボット操作マニュアル。"""
         wrist_manual = (
             "- Image 2 (Wrist camera): mounted on the gripper looking down at the jaws and tabletop. "
             "A RED CROSSHAIR marks the exact center between the gripper jaws.\n"
-            "  - In Image 2: if the target ball appears ABOVE the crosshair, move forward (+dx); BELOW -> (-dx); "
-            "LEFT -> (+dy); RIGHT -> (-dy). Adjust in small 0.015~0.03m steps via move_eef_delta until the ball sits inside the red circle.\n"
+            "  - In Image 2: ABOVE crosshair -> (+dx); BELOW -> (-dx); LEFT -> (+dy); RIGHT -> (-dy).\n"
             if has_wrist_view
             else ""
         )
+        scene_ctx = self._build_scene_context()
+        scene_ctx_block = f"{scene_ctx}\n" if scene_ctx else ""
+
+        if self.enable_rl_tools:
+            return (
+                "=== ROBOT OPERATION MANUAL (SO-101 HYBRID FUNCTION CALLING + RL) ===\n"
+                "You control an SO-101 robot arm using Function Calling tools.\n"
+                "1. Camera Views:\n"
+                "- Image 1 (Overhead camera): top-down view with yellow 0..1000 coordinate grid "
+                "(u_norm left->right, v_norm top->bottom). Always read object (u_norm, v_norm) from Image 1.\n"
+                f"{wrist_manual}"
+                f"2. Known Target Boxes on Table: {', '.join(box_info)}\n"
+                f"{scene_ctx_block}"
+                "3. Recommended Tool Strategy:\n"
+                "   - For picking and placing an object, prefer calling `pick_and_place_rl(u_norm, v_norm, box_id)` "
+                "(or `rl_pick(u_norm, v_norm)` followed by `place_in_box(box_id)`), which uses the trained RL grasping model.\n"
+                "   - If the target might be hidden under the robot arm, call `look_around()` first.\n"
+                "   - If you need to inspect closely or reposition manually, you may also call `move_to_pixel`, `move_eef`, `move_eef_delta`, `set_gripper`, or `go_home`.\n"
+                "   - Keep track of which colors/parts and how many items have already been placed in previous turns.\n"
+                "   - When the user's goal is completely satisfied, call `terminate(status='done', reason='<Japanese summary>')`.\n"
+                "   - If the requested object or box does NOT exist on the table, call `terminate(status='rejected', reason='<Japanese reason>')`.\n"
+                f'4. Original user instruction (ALWAYS obey this goal): "{instruction}"\n'
+                "Call the appropriate tool(s) via function calling (or if responding in text, output JSON only: "
+                '{"thought": "<short Japanese>", "calls": [{"tool": "<name>", "args": {...}}]}).'
+            )
+
         return (
             "=== ROBOT OPERATION MANUAL (SO-101 6-DOF ARM, NO RL/VLA) ===\n"
             "1. Coordinate System (meters, robot-base frame):\n"
@@ -190,23 +440,16 @@ class PureLLMToolAgent:
             "- Image 1 (Overhead camera): top-down view with yellow 0..1000 coordinate grid (u_norm left->right, v_norm top->bottom).\n"
             f"{wrist_manual}"
             f"4. Known Boxes on Table: {', '.join(box_info)}\n"
-            "5. Available Tools (return 1 tool or a short sequence in 'calls'):\n"
-            '- move_to_pixel: {"u_norm": 0..1000, "v_norm": 0..1000, "z": 0.055..0.24}\n'
-            '- move_eef: {"x": 0.14..0.44, "y": -0.26..0.26, "z": 0.055..0.24}\n'
-            '- move_eef_delta: {"dx": -0.08..0.08, "dy": -0.08..0.08, "dz": -0.08..0.08}\n'
-            '- set_gripper: {"state": "open" | "close"}\n'
-            "- go_home: {}\n"
-            "- look_around: {}\n"
-            '- done: {"reason": "short Japanese summary"}\n'
-            '- reject: {"reason": "short Japanese reason"}\n'
-            "6. Step-by-Step Procedure:\n"
+            f"{scene_ctx_block}"
+            "5. Step-by-Step Procedure:\n"
             "   Step A: Read (u_norm, v_norm) of the target ball OUTSIDE the box from Image 1 yellow grid, open gripper, move_to_pixel(z=0.12).\n"
             "   Step B: Look at Image 2 (red crosshair) & compare with previous turn. Use move_eef_delta(dx, dy, 0) to center the ball in the red circle.\n"
             "   Step C: Once centered, descend to z=0.055 (keeping the same x, y), call set_gripper('close'), then lift to z=0.16.\n"
             "   Step D: Check tool result 'holding': if holding=false, DO NOT repeat the same coordinates—open gripper, lift or go_home, check where the ball shifted, and adjust.\n"
-            "   Step E: If holding=true, move above an empty slot in the target box (z=0.16), lower to z=0.10, set_gripper('open'), go_home, visually verify, then call done.\n\n"
-            f'User instruction: "{instruction}"\n'
-            'Always respond ONLY with JSON: {"thought": "<short Japanese reasoning>", "calls": [{"tool": "<name>", "args": {...}}]}'
+            "   Step E: If holding=true, move above an empty slot in the target box (z=0.16), lower to z=0.10, set_gripper('open'), go_home, visually verify, then call terminate(status='done').\n\n"
+            f'User instruction (ALWAYS obey this goal): "{instruction}"\n'
+            "Call the appropriate tool(s) via function calling (or if responding in text, output JSON only: "
+            '{"thought": "<short Japanese reasoning>", "calls": [{"tool": "<name>", "args": {...}}]}).'
         )
 
     def _build_turn_update(
@@ -216,15 +459,18 @@ class PureLLMToolAgent:
         eef_xyz: tuple[float, float, float],
         gripper_open: bool,
         last_results: list[dict[str, Any]],
+        completed_placements: int = 0,
     ) -> str:
         res_text = json.dumps(last_results, ensure_ascii=False) if last_results else "[]"
+        extra_line = f"Completed placements so far: {completed_placements}\n" if self.enable_rl_tools else ""
         return (
             f"[Turn {turn}/{self.max_turns} Observation]\n"
             f'User instruction (goal): "{instruction}"\n'
+            f"{extra_line}"
             f"Current EEF [m]: x={eef_xyz[0]:.3f}, y={eef_xyz[1]:.3f}, z={eef_xyz[2]:.3f}, "
             f"gripper={'open' if gripper_open else 'closed'}\n"
             f"Previous turn tool results: {res_text}\n"
-            "Compare the new images with your previous turn and decide the next tool call(s) in JSON only."
+            "Compare the latest camera image(s) with previous turns and call the next tool(s)."
         )
 
     def _mock_decide(self, turn: int) -> dict[str, Any]:
@@ -233,7 +479,31 @@ class PureLLMToolAgent:
         origins = env.scene.env_origins[0]
         remaining = self.skills.list_remaining_objects_outside_boxes()
         box_names = discover_scene_boxes(env)
-        b_pos = env.scene[box_names[0]].data.root_pos_w.torch[0] - origins
+        target_box = box_names[0] if box_names else "box"
+
+        if self.enable_rl_tools:
+            if turn == 1 and remaining:
+                cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
+                _, (ox, oy) = remaining[0]
+                dz = max(cam_pos[2] - 0.06, 0.1)
+                fx = (focal_length / horizontal_aperture) * 640
+                u_norm = (0.5 * 640 + (cam_pos[1] - oy) * fx / dz) / 640 * 1000.0
+                v_norm = (0.5 * 480 + (cam_pos[0] - ox) * fx / dz) / 480 * 1000.0
+                return {
+                    "thought": "モック(RL Hybrid): pick_and_place_rl で対象を把持して箱へ投入します。",
+                    "calls": [
+                        {
+                            "tool": "pick_and_place_rl",
+                            "args": {"u_norm": round(u_norm, 1), "v_norm": round(v_norm, 1), "box_id": target_box},
+                        }
+                    ],
+                }
+            return {
+                "thought": "モック(RL Hybrid): 完了",
+                "calls": [{"tool": "terminate", "args": {"status": "done", "reason": "モックRLツール実行完了"}}],
+            }
+
+        b_pos = env.scene[target_box].data.root_pos_w.torch[0] - origins
         bx, by = float(b_pos[0]), float(b_pos[1])
 
         if turn == 1 and remaining:
@@ -257,14 +527,64 @@ class PureLLMToolAgent:
                     {"tool": "go_home", "args": {}},
                 ],
             }
-        return {"thought": "モック完了", "calls": [{"tool": "done", "args": {"reason": "モックツール実行完了"}}]}
+        return {"thought": "モック完了", "calls": [{"tool": "terminate", "args": {"status": "done", "reason": "モックツール実行完了"}}]}
+
+    def _decide_next_calls(
+        self,
+        conversation: list[dict[str, object]],
+        schemas: list[dict[str, object]],
+        turn: int,
+    ) -> dict[str, Any]:
+        """ネイティブ Function Calling を優先実行し、テキスト応答時は JSON パースへフォールバックする。"""
+        mode_tag = "ToolAgent+RL" if self.enable_rl_tools else "PureLLM"
+        allowed = self._allowed_tools()
+        if self.use_native_tools:
+            resp = post_vlm_tool_turn(
+                conversation,
+                tools=schemas,
+                vlm_url=self.vlm_url,
+                vlm_model=self.vlm_model,
+                vlm_provider=self.vlm_provider,
+                timeout=120,
+            )
+            native_calls = resp.get("tool_calls") or []
+            raw_text = str(resp.get("text", "")).strip()
+            if native_calls:
+                calls: list[dict[str, Any]] = []
+                for tc in native_calls:
+                    tname = str(tc.get("name", "")).strip().lower()
+                    if tname not in allowed:
+                        raise ValueError(f"不明または未許可のツール名です: {tname!r} (許可: {allowed})")
+                    calls.append({"tool": tname, "args": dict(tc.get("args") or {})})
+                summary = json.dumps({"thought": raw_text, "calls": calls}, ensure_ascii=False)
+                print(f"[{mode_tag} NativeTool応答 turn={turn}] {summary}")
+                conversation.append({"role": "assistant", "text": summary})
+                return {"thought": raw_text, "calls": calls}
+            print(f"[{mode_tag} 応答 turn={turn}] {raw_text}")
+            conversation.append({"role": "assistant", "text": raw_text})
+            return parse_tool_call_response(raw_text, allowed_tools=allowed)
+
+        raw_text = post_vlm_messages(
+            conversation,
+            vlm_url=self.vlm_url,
+            vlm_model=self.vlm_model,
+            vlm_provider=self.vlm_provider,
+            timeout=120,
+        )
+        print(f"[{mode_tag} 応答 turn={turn}] {raw_text}")
+        conversation.append({"role": "assistant", "text": raw_text})
+        return parse_tool_call_response(raw_text, allowed_tools=allowed)
 
     def run_instruction(self, instruction: str) -> PureLLMAgentResult:
-        """自然文指示を Pure LLM のツール呼び出しループで実行する。"""
+        """自然文指示を統一 Function-Calling ループで実行する。"""
         history: list[dict[str, Any]] = []
         total_tool_calls = 0
+        completed_placements = 0
+        last_picked_object = "ball"
         env = self.skills.raw_env
         origins = env.scene.env_origins[0]
+        mode_tag = "ToolAgent+RL" if self.enable_rl_tools else "PureLLM"
+        schemas = build_tool_schemas(enable_rl_tools=self.enable_rl_tools)
 
         home_st = self.skills.go_home()
         if not home_st.ok:
@@ -278,7 +598,8 @@ class PureLLMToolAgent:
             rgb = self.skills.observe()
             img_b64, img_w, img_h = self._encode_rgb(rgb, draw_grid=True)
             images_b64: list[str] = [img_b64]
-            wrist_rgb = self.skills.observe_wrist()
+            observe_wrist = getattr(self.skills, "observe_wrist", None)
+            wrist_rgb = observe_wrist() if callable(observe_wrist) else None
             has_wrist = wrist_rgb is not None
             if wrist_rgb is not None:
                 wrist_b64, _, _ = self._encode_rgb(wrist_rgb, draw_crosshair=True)
@@ -298,50 +619,124 @@ class PureLLMToolAgent:
                     conversation.append(
                         {"role": "system", "text": self._build_initial_manual(instruction, box_info, has_wrist)}
                     )
-                user_text = self._build_turn_update(turn, instruction, eef_xyz, gripper_open, last_turn_results)
+                user_text = self._build_turn_update(
+                    turn,
+                    instruction,
+                    eef_xyz,
+                    gripper_open,
+                    last_turn_results,
+                    completed_placements=completed_placements,
+                )
                 conversation.append({"role": "user", "text": user_text, "images": images_b64})
-                # 直近 2 ターン分の画像のみ保持し、それ以前の画像は削ってコンテキスト肥大化を防ぐ
                 user_indices = [i for i, m in enumerate(conversation) if m.get("role") == "user"]
-                for old_idx in user_indices[:-2]:
+                keep_n = max(1, int(self.max_image_turns))
+                for old_idx in user_indices[:-keep_n]:
                     conversation[old_idx] = {"role": "user", "text": conversation[old_idx]["text"], "images": []}
                 try:
-                    raw_text = post_vlm_messages(
-                        conversation,
-                        vlm_url=self.vlm_url,
-                        vlm_model=self.vlm_model,
-                        vlm_provider=self.vlm_provider,
-                        timeout=120,
-                    )
-                    print(f"[PureLLM 応答 turn={turn}] {raw_text}")
-                    conversation.append({"role": "assistant", "text": raw_text})
-                    decision = parse_tool_call_response(raw_text)
+                    decision = self._decide_next_calls(conversation, schemas, turn)
                 except Exception as err:
+                    if conversation and conversation[-1].get("role") == "user":
+                        conversation.pop()
                     history.append({"turn": turn, "event": "llm_error", "error": str(err)})
                     last_turn_results = [{"event": "llm_error", "error": str(err)}]
-                    print(f"[PureLLM エラー turn={turn}] {err}")
+                    print(f"[{mode_tag} エラー turn={turn}] {err}")
                     continue
 
-            print(f"[PureLLM 思考 turn={turn}] {decision.get('thought', '')}")
+            print(f"[{mode_tag} 思考 turn={turn}] {decision.get('thought', '')}")
             last_turn_results = []
             for call in decision["calls"]:
                 tool = call["tool"]
                 args = call.get("args") or {}
                 total_tool_calls += 1
 
-                if tool == "done":
-                    reason = str(args.get("reason", decision.get("thought", "完了")))
-                    history.append({"turn": turn, "tool": "done", "reason": reason})
+                if tool in ("terminate", "done", "reject"):
+                    if tool == "terminate":
+                        raw_status = str(args.get("status", "done")).strip().lower()
+                        final_status = "rejected" if raw_status in ("reject", "rejected") else "done"
+                    else:
+                        final_status = "rejected" if tool == "reject" else "done"
+                    default_reason = "実行不可" if final_status == "rejected" else "完了"
+                    reason = str(args.get("reason", decision.get("thought") or default_reason))
+                    history.append({"turn": turn, "tool": tool, "status": final_status, "reason": reason})
                     return PureLLMAgentResult(
-                        status="done", reason=reason, turns=turn, tool_calls=total_tool_calls, history=history
-                    )
-                if tool == "reject":
-                    reason = str(args.get("reason", decision.get("thought", "実行不可")))
-                    history.append({"turn": turn, "tool": "reject", "reason": reason})
-                    return PureLLMAgentResult(
-                        status="rejected", reason=reason, turns=turn, tool_calls=total_tool_calls, history=history
+                        status=final_status,
+                        reason=reason,
+                        turns=turn,
+                        tool_calls=total_tool_calls,
+                        completed_placements=completed_placements,
+                        history=history,
                     )
 
-                if tool == "move_eef":
+                if tool == "rl_pick" and self.enable_rl_tools:
+                    u_norm, v_norm = _extract_uv_from_args(args)
+                    tx, ty = pixel_norm_to_local_xy(
+                        u_norm,
+                        v_norm,
+                        0.06,
+                        cam_pos=cam_pos,
+                        focal_length=focal_length,
+                        horizontal_aperture=horizontal_aperture,
+                        img_w=img_w,
+                        img_h=img_h,
+                    )
+                    st = self.skills.pick((tx, ty))
+                    if st.ok:
+                        last_picked_object = str(st.details.get("object", last_picked_object))
+                elif tool == "place_in_box" and self.enable_rl_tools:
+                    box_id = self._resolve_box_id(args.get("box_id") or args.get("target_box"))
+                    slot_offset = self._resolve_slot_offset(box_id)
+                    st = self.skills.place(box_id, slot_offset)
+                    if st.ok:
+                        in_box = self.skills.is_object_in_box(last_picked_object, box_id)
+                        st.details = {**st.details, "box_id": box_id, "object": last_picked_object, "verified_in_box": in_box}
+                        if in_box:
+                            completed_placements += 1
+                            st.details["completed_placements"] = completed_placements
+                        self.skills.go_home()
+                elif tool == "pick_and_place_rl" and self.enable_rl_tools:
+                    box_id = self._resolve_box_id(args.get("box_id") or args.get("target_box"))
+                    u_norm, v_norm = _extract_uv_from_args(args)
+                    tx, ty = pixel_norm_to_local_xy(
+                        u_norm,
+                        v_norm,
+                        0.06,
+                        cam_pos=cam_pos,
+                        focal_length=focal_length,
+                        horizontal_aperture=horizontal_aperture,
+                        img_w=img_w,
+                        img_h=img_h,
+                    )
+                    pick_st = self.skills.pick((tx, ty))
+                    if not pick_st.ok:
+                        st = pick_st
+                        if st.reason != "sim_stopped":
+                            self.skills.go_home()
+                    else:
+                        picked_obj = str(pick_st.details.get("object", "ball"))
+                        last_picked_object = picked_obj
+                        slot_offset = self._resolve_slot_offset(box_id)
+                        place_st = self.skills.place(box_id, slot_offset)
+                        if not place_st.ok:
+                            st = place_st
+                            if st.reason != "sim_stopped":
+                                self.skills.go_home()
+                        else:
+                            in_box = self.skills.is_object_in_box(picked_obj, box_id)
+                            if in_box:
+                                completed_placements += 1
+                            place_st.details = {
+                                **place_st.details,
+                                "box_id": box_id,
+                                "object": picked_obj,
+                                "verified_in_box": in_box,
+                                "completed_placements": completed_placements,
+                            }
+                            if not in_box:
+                                place_st.ok = False
+                                place_st.reason = "not_verified_in_box"
+                            st = place_st
+                            self.skills.go_home()
+                elif tool == "move_eef":
                     st = self.skills.move_eef(float(args["x"]), float(args["y"]), float(args["z"]))
                 elif tool == "move_eef_delta":
                     st = self.skills.move_eef_delta(
@@ -377,7 +772,12 @@ class PureLLMToolAgent:
                 last_turn_results.append(entry)
                 if st.reason == "sim_stopped":
                     return PureLLMAgentResult(
-                        status="stopped", reason="sim_stopped", turns=turn, tool_calls=total_tool_calls, history=history
+                        status="stopped",
+                        reason="sim_stopped",
+                        turns=turn,
+                        tool_calls=total_tool_calls,
+                        completed_placements=completed_placements,
+                        history=history,
                     )
 
         return PureLLMAgentResult(
@@ -385,5 +785,9 @@ class PureLLMToolAgent:
             reason=f"最大ターン数（{self.max_turns}）に達しました。",
             turns=self.max_turns,
             tool_calls=total_tool_calls,
+            completed_placements=completed_placements,
             history=history,
         )
+
+
+UnifiedToolAgent = PureLLMToolAgent

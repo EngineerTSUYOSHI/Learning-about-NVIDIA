@@ -222,6 +222,50 @@ uv run python scripts/vlm_pick_and_place.py \
 
 > **補足**: Gemini 3.x の思考トークン上限は `SO101_GEMINI_THINKING_BUDGET`（既定 `512`、高速化は `0`、Pro の深い推論は `2048`）で調整できます。OpenAI 推論系（`gpt-6.3-astra` 等）では非対応の `temperature=0.0` を自動省略して送信します。
 
+### 2-8. 統一 Function Calling モード（`--tool_calling` / `make vlm-tools`：外部・ローカル共通＆RL あり／なし切替）
+外部 LLM（Gemini / OpenAI 互換）でもローカル LLM（Ollama: `gemma4:26b` 等）でも、**同一のネイティブ Function Calling（`tools` / `functionDeclarations`）ループ**でロボットを制御するモードです（`tools` 非対応モデルでは自動で JSON ツール呼び出しへフォールバック）。
+
+- **`--checkpoint` を指定した場合（RL ハイブリッド）**: 共通ツール（`look_around` / `go_home` / `move_to_pixel` / `move_eef` / `move_eef_delta` / `set_gripper` / `terminate`）に加え、**RL ツール（`rl_pick` / `place_in_box` / `pick_and_place_rl`）**が開放されます。
+- **`--checkpoint` を省略した場合（Pure LLM / RL なし）**: RL ツールを除いた共通ツールのみで動作します。
+- **終了判定**: VLM が目標達成または実行不可と判断したタイミングで `terminate(status="done" | "rejected", reason=...)` を呼び出して終了します。
+
+```bash
+# 1. ローカル Ollama (gemma4:26b) + RL ハイブリッド（9ボール1空箱デモ）
+make vlm-tools SCENARIO=nine_color_balls VLM_MODEL=gemma4:26b
+
+# 2. ローカル Ollama (gemma4:26b) + RL ハイブリッド（3トレー部品山積みデモ）
+make vlm-tools-kitting VLM_MODEL=gemma4:26b
+
+# 3. Gemini API + RL ハイブリッド（ネイティブ functionDeclarations 使用）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario nine_color_balls \
+  --checkpoint models/model_latest.pt \
+  --tool_calling \
+  --vlm_provider gemini \
+  --vlm_model gemini-3.1-pro-preview \
+  --max_llm_turns 12 --episodes 3 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
+# 4. 同じ --tool_calling で RL なし（Pure LLM）として動かす場合（--checkpoint を外すだけ）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario single_box_square \
+  --tool_calling \
+  --vlm_provider gemini \
+  --vlm_model gemini-3.1-pro-preview \
+  --max_llm_turns 15 --episodes 1 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+
+# 5. モック動作確認（VLM なしで RL ツール呼び出し＋terminate を検証）
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario nine_color_balls \
+  --checkpoint models/model_latest.pt \
+  --tool_calling --mock_vlm --episodes 1 \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
+```
+
 ---
 
 ## 3. 単腕 RL 把持モデルの評価・再生・学習（状態タスク・`presets=newton_mjwarp` のみ）

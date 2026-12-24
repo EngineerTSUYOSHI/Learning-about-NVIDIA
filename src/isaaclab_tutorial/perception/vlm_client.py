@@ -353,6 +353,223 @@ def post_vlm_messages(
     return str(res_json.get("message", {}).get("content", "")).strip()
 
 
+def _parse_tool_args(raw_args: object) -> dict[str, object]:
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def post_vlm_tool_turn(
+    messages: list[dict[str, object]],
+    *,
+    tools: list[dict[str, object]],
+    vlm_url: str = DEFAULT_OLLAMA_URL,
+    vlm_model: str = "gemma4:12b",
+    vlm_provider: str | None = None,
+    timeout: int = 120,
+) -> dict[str, object]:
+    """ネイティブ Function Calling（``tools`` / ``functionDeclarations``）で 1 ターン送信する。
+
+    Ollama / Gemini / OpenAI 互換 API すべてに対応し、モデルがネイティブ ``tools`` 非対応（HTTP 400 等）
+    の場合は自動で通常の ``post_vlm_messages`` へフォールバックする。
+
+    Returns:
+        ``{"text": str, "tool_calls": [{"name": str, "args": dict}, ...]}``
+    """
+    import urllib.error
+
+    load_dotenv_if_present()
+    provider = resolve_vlm_provider(vlm_provider=vlm_provider, vlm_url=vlm_url, vlm_model=vlm_model)
+
+    if provider == "gemini":
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "Gemini API を使用するには環境変数 GEMINI_API_KEY（または GOOGLE_API_KEY）を設定してください。"
+            )
+        endpoint = f"{DEFAULT_GEMINI_BASE_URL}/{vlm_model}:generateContent" if (not vlm_url or vlm_url == DEFAULT_OLLAMA_URL) else vlm_url
+        system_texts: list[str] = []
+        contents: list[dict[str, object]] = []
+        for msg in messages:
+            raw_role = str(msg.get("role", "user")).strip().lower()
+            text = str(msg.get("text", ""))
+            if raw_role == "system":
+                if text:
+                    system_texts.append(text)
+                continue
+            role = "model" if raw_role == "assistant" else "user"
+            parts: list[dict[str, object]] = []
+            if text:
+                parts.append({"text": text})
+            for b64 in msg.get("images") or []:
+                if b64:
+                    parts.append({"inline_data": {"mime_type": "image/png", "data": str(b64)}})
+            if parts:
+                contents.append({"role": role, "parts": parts})
+        raw_budget = os.environ.get("SO101_GEMINI_THINKING_BUDGET", "512").strip()
+        gen_cfg: dict[str, object] = {"temperature": 0.0}
+        if raw_budget and raw_budget.lower() != "none":
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(raw_budget)}
+        func_decls = [
+            {
+                "name": str(t["name"]),
+                "description": str(t.get("description", "")),
+                "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+            }
+            for t in tools
+        ]
+        payload: dict[str, object] = {
+            "contents": contents,
+            "generationConfig": gen_cfg,
+            "tools": [{"functionDeclarations": func_decls}],
+        }
+        if system_texts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_texts)}]}
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        try:
+            req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                res_json = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            if err.code == 400:
+                fallback = post_vlm_messages(
+                    messages, vlm_url=vlm_url, vlm_model=vlm_model, vlm_provider=vlm_provider, timeout=timeout
+                )
+                return {"text": fallback, "tool_calls": []}
+            raise
+        candidates = res_json.get("candidates") or []
+        if not candidates:
+            raise ValueError(f"Gemini API の応答に candidates が含まれていません: {res_json}")
+        res_parts = candidates[0].get("content", {}).get("parts") or []
+        texts: list[str] = []
+        tool_calls: list[dict[str, object]] = []
+        for p in res_parts:
+            if not isinstance(p, dict):
+                continue
+            if p.get("functionCall"):
+                fc = p["functionCall"]
+                tool_calls.append({"name": str(fc.get("name", "")), "args": _parse_tool_args(fc.get("args"))})
+            elif p.get("text") and not p.get("thought", False):
+                texts.append(str(p["text"]))
+        return {"text": "\n".join(texts).strip(), "tool_calls": tool_calls}
+
+    oa_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": str(t["name"]),
+                "description": str(t.get("description", "")),
+                "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+            },
+        }
+        for t in tools
+    ]
+
+    if provider == "openai":
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        endpoint = DEFAULT_OPENAI_URL if (not vlm_url or vlm_url == DEFAULT_OLLAMA_URL) else vlm_url
+        if "api.openai.com" in endpoint.lower() and not api_key:
+            raise RuntimeError("OpenAI API を使用するには環境変数 OPENAI_API_KEY を設定してください。")
+        oa_msgs: list[dict[str, object]] = []
+        for msg in messages:
+            raw_role = str(msg.get("role", "user")).strip().lower()
+            role = raw_role if raw_role in ("system", "assistant", "user") else "user"
+            text = str(msg.get("text", ""))
+            imgs = [str(b) for b in (msg.get("images") or []) if b]
+            if imgs and role == "user":
+                content_blocks: list[dict[str, object]] = [{"type": "text", "text": text}]
+                for b64 in imgs:
+                    content_blocks.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+                oa_msgs.append({"role": role, "content": content_blocks})
+            else:
+                oa_msgs.append({"role": role, "content": text})
+        payload = {"model": vlm_model, "messages": oa_msgs, "tools": oa_tools}
+        m_low = (vlm_model or "").strip().lower()
+        if not any(tok in m_low for tok in ("astra", "gpt-6", "gpt-5", "o1", "o3", "o4")):
+            payload["temperature"] = 0.0
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                res_json = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            if err.code == 400:
+                fallback = post_vlm_messages(
+                    messages, vlm_url=vlm_url, vlm_model=vlm_model, vlm_provider=vlm_provider, timeout=timeout
+                )
+                return {"text": fallback, "tool_calls": []}
+            detail = err.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"OpenAI 互換 API HTTP {err.code}: {detail}") from err
+        choices = res_json.get("choices") or []
+        if not choices:
+            raise ValueError(f"OpenAI 互換 API の応答に choices が含まれていません: {res_json}")
+        message = choices[0].get("message") or {}
+        raw_content = message.get("content") or ""
+        if isinstance(raw_content, list):
+            text_out = "\n".join(str(b.get("text", "")) for b in raw_content if isinstance(b, dict)).strip()
+        else:
+            text_out = str(raw_content).strip()
+        tool_calls = []
+        for tc in message.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            tool_calls.append({"name": str(fn.get("name", "")), "args": _parse_tool_args(fn.get("arguments"))})
+        return {"text": text_out, "tool_calls": tool_calls}
+
+    # デフォルト: Ollama (/api/chat)
+    ol_msgs: list[dict[str, object]] = []
+    for msg in messages:
+        raw_role = str(msg.get("role", "user")).strip().lower()
+        role = raw_role if raw_role in ("system", "assistant", "user") else "user"
+        item: dict[str, object] = {"role": role, "content": str(msg.get("text", ""))}
+        imgs = [str(b) for b in (msg.get("images") or []) if b]
+        if imgs and role == "user":
+            item["images"] = imgs
+        ol_msgs.append(item)
+    payload = {
+        "model": vlm_model,
+        "messages": ol_msgs,
+        "tools": oa_tools,
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.0, "num_ctx": _resolve_ollama_num_ctx()},
+    }
+    try:
+        req = urllib.request.Request(
+            vlm_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            res_json = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        if err.code == 400:
+            fallback = post_vlm_messages(
+                messages, vlm_url=vlm_url, vlm_model=vlm_model, vlm_provider=vlm_provider, timeout=timeout
+            )
+            return {"text": fallback, "tool_calls": []}
+        raise
+    msg_obj = res_json.get("message") or {}
+    text_out = str(msg_obj.get("content", "")).strip()
+    tool_calls = []
+    for tc in msg_obj.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        tool_calls.append({"name": str(fn.get("name", "")), "args": _parse_tool_args(fn.get("arguments"))})
+    return {"text": text_out, "tool_calls": tool_calls}
+
+
 def post_vlm_chat(
     prompt: str,
     img_b64: str | list[str] | None = None,

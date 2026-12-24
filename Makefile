@@ -1,4 +1,4 @@
-.PHONY: help test scenarios vlm vlm-scenario vlm-agent vlm-kitting vlm-video vlm-single teleop-single play-latest eval-latest
+.PHONY: help test scenarios vlm vlm-scenario vlm-agent vlm-tools vlm-tools-kitting vlm-kitting vlm-video vlm-single teleop-single play-latest eval-latest
 
 CHECKPOINT ?= models/model_latest.pt
 VLM_MODEL ?= gemma4:12b
@@ -16,6 +16,8 @@ help:
 	@echo "  make vlm                                  : 3箱VLM対話実行 (gemma4:12b + Newton GUI)"
 	@echo "  make vlm-scenario SCENARIO=nut            : 任意シナリオでVLM実行 (nut/screw/shapes_cube等)"
 	@echo "  make vlm-agent SCENARIO=three_color_boxes : クローズドループVLM実行（失敗時自動リカバリ付）"
+	@echo "  make vlm-tools SCENARIO=nine_color_balls  : Function Calling + RL 統一ツール実行"
+	@echo "  make vlm-tools-kitting                    : Function Calling + RL で3トレー山積みデモ実行"
 	@echo "  make vlm-kitting                          : 3トレー(ボルト/ナット/ペグ各15個山積み)+空箱デモ"
 	@echo "  make vlm-video                            : 3箱VLM対話実行 + 動画録画 (outputs/vlm_videos)"
 	@echo "  make vlm-single BOX_SHAPE=rectangle       : 単箱VLM実行 (square/rectangle/circle)"
@@ -45,6 +47,26 @@ vlm-agent:
 		--checkpoint $(CHECKPOINT) \
 		--vlm_model $(VLM_MODEL) \
 		--closed_loop \
+		--episodes $(EPISODES) \
+		--visualizer newton \
+		presets=newton_mjwarp,newton_renderer
+
+vlm-tools:
+	uv run python scripts/vlm_pick_and_place.py \
+		--scenario $(SCENARIO) \
+		--checkpoint $(CHECKPOINT) \
+		--vlm_model $(VLM_MODEL) \
+		--tool_calling \
+		--episodes $(EPISODES) \
+		--visualizer newton \
+		presets=newton_mjwarp,newton_renderer
+
+vlm-tools-kitting:
+	uv run python scripts/vlm_pick_and_place.py \
+		--scenario parts_kitting \
+		--checkpoint $(CHECKPOINT) \
+		--vlm_model $(VLM_MODEL) \
+		--tool_calling \
 		--episodes $(EPISODES) \
 		--visualizer newton \
 		presets=newton_mjwarp,newton_renderer

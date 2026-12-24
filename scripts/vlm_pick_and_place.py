@@ -95,7 +95,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Pure LLM ツール呼び出しモード（RL モデルを使わず、LLM が move_eef/set_gripper 等を直接呼んで制御する）",
     )
-    parser.add_argument("--max_llm_turns", type=int, default=12, help="Pure LLM モード時の最大対話ターン数")
+    parser.add_argument(
+        "--tool_calling",
+        action="store_true",
+        help="統一 Function Calling モード（--checkpoint 指定時は RL ツール有効、未指定時は RL なしで実行）",
+    )
+    parser.add_argument("--max_llm_turns", type=int, default=12, help="Pure LLM / Function Calling モード時の最大対話ターン数")
     parser.add_argument(
         "--instruction",
         type=str,
@@ -192,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {sc.name:<28s} ({p.relative_to(p.parents[1])}): {sc.description}")
         return 0
 
-    if not args.checkpoint and not args.pure_llm:
+    if not args.checkpoint and not (args.pure_llm or args.tool_calling):
         print("エラー: --checkpoint を指定してください（例: --checkpoint models/model_latest.pt）", file=sys.stderr)
         return 2
 
@@ -280,8 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         env_cfg = resolve_presets(
             build_worktable_env_cfg(
                 scenario,
-                closed_loop=(args.closed_loop or args.pure_llm),
-                enable_wrist_camera=bool(args.pure_llm or args.closed_loop),
+                closed_loop=(args.closed_loop or args.pure_llm or args.tool_calling),
+                enable_wrist_camera=bool(args.pure_llm or args.closed_loop or args.tool_calling),
             ),
             presets,
         )
@@ -289,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         env_cfg = resolve_presets(load_cfg_from_registry(args.task, "env_cfg_entry_point"), presets)
         agent_cfg = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
-        if args.closed_loop or args.pure_llm:
+        if args.closed_loop or args.pure_llm or args.tool_calling:
             env_cfg.terminations.ball_dropped = None
             env_cfg.terminations.ball_out_of_bounds = None
             env_cfg.terminations.time_out = None
@@ -326,8 +331,8 @@ def main(argv: list[str] | None = None) -> int:
         raw_env = ManagerBasedRLEnv(env_cfg)
         vec_env = RslRlVecEnvWrapper(raw_env, clip_actions=agent_cfg.clip_actions)
         try:
-            if args.pure_llm and not args.checkpoint:
-                # Pure LLM モードでは RL モデル不要（ゼロアクションのダミーポリシーでツール軌道制御のみ実行）
+            if (args.pure_llm or args.tool_calling) and not args.checkpoint:
+                # RL モデル未指定時はゼロアクションのダミーポリシーでツール軌道制御のみ実行
                 action_dim = vec_env.num_actions
                 policy = lambda _obs: torch.zeros((raw_env.num_envs, action_dim), device=raw_env.device)
             else:
@@ -363,17 +368,20 @@ def main(argv: list[str] | None = None) -> int:
                     except ValueError:
                         return None, f"VLM接続に失敗し、指示から箱を特定できませんでした: {err}"
 
-            if args.pure_llm:
-                from isaaclab_tutorial.planning import PureLLMToolAgent, RobotSkills
+            if args.pure_llm or args.tool_calling:
+                from isaaclab_tutorial.planning import RobotSkills, UnifiedToolAgent
 
+                use_rl_tools = bool(args.tool_calling and args.checkpoint)
+                mode_label = "ToolCalling+RL" if use_rl_tools else "PureLLM"
                 skills = RobotSkills(vec_env, raw_env, policy)
-                agent = PureLLMToolAgent(
+                agent = UnifiedToolAgent(
                     skills,
                     vlm_url=args.vlm_url,
                     vlm_model=args.vlm_model,
                     vlm_provider=args.vlm_provider,
                     mock_vlm=args.mock_vlm,
                     max_turns=args.max_llm_turns,
+                    enable_rl_tools=use_rl_tools,
                 )
                 for ep in range(args.episodes):
                     skills.reset_episode()
@@ -386,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             user_in = _prompt_while_rendering(
                                 raw_env,
-                                f"\n[PureLLM {ep + 1}/{args.episodes}] 指示を入力してください（例: 青いボールを箱に入れて、qで終了）> ",
+                                f"\n[{mode_label} {ep + 1}/{args.episodes}] 指示を入力してください（例: 赤いボールを2個、青いボールを2個箱に入れて、qで終了）> ",
                             )
                             if user_in is None:
                                 return 0
@@ -397,11 +405,15 @@ def main(argv: list[str] | None = None) -> int:
                                 return 0
                             instruction = user_in
 
-                        print(f"\n=== エピソード {ep + 1}/{args.episodes} PureLLM 開始 (provider={args.vlm_provider}, model={args.vlm_model}) ===")
+                        print(
+                            f"\n=== エピソード {ep + 1}/{args.episodes} {mode_label} 開始 "
+                            f"(provider={args.vlm_provider}, model={args.vlm_model}, rl_tools={use_rl_tools}) ==="
+                        )
                         result = agent.run_instruction(instruction)
                         print(
                             f"=== エピソード {ep + 1} 結果: status={result.status} "
-                            f"(turns={result.turns}, tool_calls={result.tool_calls}, 理由={result.reason}) ==="
+                            f"(turns={result.turns}, tool_calls={result.tool_calls}, "
+                            f"完了={result.completed_placements}, 理由={result.reason}) ==="
                         )
                         if result.status == "rejected" and not args.instruction:
                             print(f"[再指示のお願い] {result.reason}")
