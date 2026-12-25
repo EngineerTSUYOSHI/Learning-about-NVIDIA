@@ -353,6 +353,7 @@ class RobotSkills:
         self.raw_env._so101_vlm_target_q[:] = current_q
 
         steps = 0
+        phase0_steps = 0
         phase1_steps = 0
         phase2_steps = 0
         not_holding_streak = 0
@@ -365,7 +366,16 @@ class RobotSkills:
             steps += 1
             phase = int(self.raw_env._so101_vlm_phase[0].item())
 
-            if phase == 1:
+            if phase == 0:
+                phase0_steps += 1
+                if phase0_steps > approach_timeout:
+                    return SkillStatus(
+                        ok=False,
+                        reason="approach_timeout",
+                        steps=steps,
+                        details={"object": obj_name, "target_xy": target_xy, "nearest_dist_m": dist_m},
+                    )
+            elif phase == 1:
                 phase1_steps += 1
                 if phase1_steps > grasp_timeout:
                     return SkillStatus(
@@ -410,6 +420,13 @@ class RobotSkills:
                     )
             elif phase >= 3:
                 # Phase 2 垂直持ち上げ完了（Phase 3 遷移直後）で pick スキル成功！
+                # 直後に move_eef / release_at_table (phase=-3) が呼ばれても勝手に開かないよう閉じ状態を同期
+                if not hasattr(self.raw_env, "_so101_vlm_gripper_open"):
+                    self.raw_env._so101_vlm_gripper_open = torch.zeros(
+                        self.raw_env.num_envs, dtype=torch.bool, device=self.raw_env.device
+                    )
+                else:
+                    self.raw_env._so101_vlm_gripper_open[:] = False
                 return SkillStatus(
                     ok=True,
                     reason="picked",
@@ -474,11 +491,14 @@ class RobotSkills:
         return SkillStatus(ok=False, reason="place_timeout", steps=steps)
 
     def release_at_table(self, drop_xy: tuple[float, float] | None = None) -> SkillStatus:
-        """誤把持検知時に、箱へ運ばず机上（元位置付近または現在 XY）へ降ろして解放・退避する。"""
+        """誤把持検知時に、箱へ運ばず机上（元位置付近または現在 XY）へ降ろして解放・退避する。
+
+        机上降下位置へ到達するまでグリッパーを閉じたまま運び、降下完了後に指を開いて解放する。
+        """
         ex, ey, _ = self.get_eef_pos()
         tx, ty = (float(drop_xy[0]), float(drop_xy[1])) if drop_xy is not None else (ex, ey)
         total_steps = 0
-        st1 = self.move_eef(tx, ty, 0.095, max_steps=65, refine_iters=2)
+        st1 = self.move_eef(tx, ty, 0.095, max_steps=65, refine_iters=2, keep_gripper_closed=True)
         total_steps += st1.steps
         if not st1.ok:
             return SkillStatus(ok=False, reason=st1.reason, steps=total_steps)
@@ -486,7 +506,7 @@ class RobotSkills:
         total_steps += st2.steps
         if not st2.ok:
             return SkillStatus(ok=False, reason=st2.reason, steps=total_steps)
-        st3 = self.move_eef(tx, ty, 0.16, max_steps=50, refine_iters=1)
+        st3 = self.move_eef(tx, ty, 0.16, max_steps=50, refine_iters=1, keep_gripper_closed=False)
         total_steps += st3.steps
         if not st3.ok:
             return SkillStatus(ok=False, reason=st3.reason, steps=total_steps)
@@ -512,6 +532,7 @@ class RobotSkills:
         max_steps: int = 85,
         tol_m: float = 0.010,
         refine_iters: int = 3,
+        keep_gripper_closed: bool | None = None,
     ) -> SkillStatus:
         """FK テーブル＋閉ループ位置補正で、手先（TCP）を任意のローカル 3D 座標 ``(x, y, z)`` へ高精度移動する。"""
         from isaaclab_tutorial.control.fk_trajectory import solve_arm_joints_from_table
@@ -526,6 +547,8 @@ class RobotSkills:
         arm_ids = self.raw_env._so101_vlm_arm_joint_ids
         if not hasattr(self.raw_env, "_so101_vlm_gripper_open"):
             self.raw_env._so101_vlm_gripper_open = torch.ones(self.raw_env.num_envs, dtype=torch.bool, device=device)
+        if keep_gripper_closed is not None:
+            self.raw_env._so101_vlm_gripper_open[:] = not bool(keep_gripper_closed)
 
         vx, vy, vz = cx, cy, cz
         total_steps = 0

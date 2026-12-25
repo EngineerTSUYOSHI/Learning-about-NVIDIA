@@ -288,7 +288,8 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
         xy_dist_ball = torch.linalg.vector_norm(tcp_local[:, :2] - env._so101_vlm_ball_xy, dim=-1)
         z_err_ball = (tcp_local[:, 2] - pregrasp_z).abs()
         approach_done = in_phase0 & queried & (
-            ((xy_dist_ball < 0.015) & (z_err_ball < 0.025)) | (env._so101_vlm_phase_timer >= 90)
+            ((xy_dist_ball < 0.015) & (z_err_ball < 0.025))
+            | ((env._so101_vlm_phase_timer >= 90) & (xy_dist_ball < 0.045) & (z_err_ball < 0.045))
         )
         if approach_done.any():
             env._so101_vlm_phase = torch.where(approach_done, torch.tensor(1, device=env.device), env._so101_vlm_phase)

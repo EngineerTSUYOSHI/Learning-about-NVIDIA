@@ -671,15 +671,18 @@ class PureLLMToolAgent:
         self,
         expected_label: str | None,
         target_xy: tuple[float, float],
+        allowed_labels: list[str] | None = None,
     ) -> tuple[bool, dict[str, object]]:
         """把持直後の VLM 視覚確認（実機想定・案B）。不一致なら箱へ運ばず机上へ戻す。"""
-        if self.mock_vlm or not self.verify_grasp_with_vlm or not expected_label:
+        if self.mock_vlm or not self.verify_grasp_with_vlm:
             return True, {"skipped": True}
         observe_wrist = getattr(self.skills, "observe_wrist", None)
         wrist_rgb = observe_wrist() if callable(observe_wrist) else None
         overhead_rgb = self.skills.observe()
+        expected_desc = expected_label or (", ".join(allowed_labels) if allowed_labels else "requested object")
         verify = ask_vlm_verify_held_object(
             expected_label=expected_label,
+            allowed_labels=allowed_labels,
             wrist_rgb_tensor=wrist_rgb,
             overhead_rgb_tensor=overhead_rgb,
             vlm_url=self.vlm_url,
@@ -687,10 +690,10 @@ class PureLLMToolAgent:
             vlm_provider=self.vlm_provider,
         )
         if verify["match"]:
-            print(f"[ToolAgent 把持確認 OK] 期待={expected_label}, 視覚確認={verify.get('observed')} ({verify.get('reason')})")
+            print(f"[ToolAgent 把持確認 OK] 期待={expected_desc}, 視覚確認={verify.get('observed')} ({verify.get('reason')})")
             return True, verify
         print(
-            f"[ToolAgent 把持確認 NG] 期待={expected_label}, 実際={verify.get('observed')} ({verify.get('reason')}) "
+            f"[ToolAgent 把持確認 NG] 期待={expected_desc}, 実際={verify.get('observed')} ({verify.get('reason')}) "
             "-> 箱へ入れず机上へ戻します"
         )
         release_fn = getattr(self.skills, "release_at_table", None)
@@ -723,52 +726,55 @@ class PureLLMToolAgent:
 
         # 0. 初回指示バリデーション＆色・種別別目標個数の構造化（意味不明・不可能指示を即 reject）
         if not self.mock_vlm and self.validate_goal_with_vlm:
-            rgb_init = self.skills.observe()
-            try:
-                parsed_goal = ask_vlm_parse_instruction_goal(
-                    rgb_init,
-                    instruction=instruction,
-                    available_boxes=available_boxes,
-                    available_inventory=self._safe_inventory_outside(),
-                    box_capacity_by_id=self._box_remaining_capacities(),
-                    vlm_url=self.vlm_url,
-                    vlm_model=self.vlm_model,
-                    vlm_provider=self.vlm_provider,
-                    scene_context=self._build_scene_context() or None,
-                )
-            except Exception as err:
-                msg = f"指示解析の VLM 呼び出しに失敗しました（モック自動切替なし）: {err}"
-                print(f"[{mode_tag} エラー] {msg}")
-                choice = self._ask_limit_action(
-                    kind="vlm_error", reason=msg, turns=0, completed=0, goal=goal
-                )
-                if choice == "reprompt":
-                    return PureLLMAgentResult(status="reprompt", reason=msg, history=history)
-                if choice == "quit":
-                    return PureLLMAgentResult(status="stopped", reason=msg, history=history)
-                if choice != "continue":
-                    return PureLLMAgentResult(status="vlm_error", reason=msg, history=history)
-                parsed_goal = None
-
-            if parsed_goal is not None:
-                history.append({"event": "goal_parsed", "goal": parsed_goal})
-                if not parsed_goal["executable"]:
-                    return PureLLMAgentResult(
-                        status="rejected",
-                        reason=str(parsed_goal["reason"]),
-                        turns=0,
-                        tool_calls=0,
-                        completed_placements=0,
-                        history=history,
+            parsed_goal: dict[str, object] | None = None
+            while parsed_goal is None:
+                rgb_init = self.skills.observe()
+                try:
+                    parsed_goal = ask_vlm_parse_instruction_goal(
+                        rgb_init,
+                        instruction=instruction,
+                        available_boxes=available_boxes,
+                        available_inventory=self._safe_inventory_outside(),
+                        box_capacity_by_id=self._box_remaining_capacities(),
+                        vlm_url=self.vlm_url,
+                        vlm_model=self.vlm_model,
+                        vlm_provider=self.vlm_provider,
+                        scene_context=self._build_scene_context() or None,
                     )
-                tbox = str(parsed_goal["target_box"]) if parsed_goal.get("target_box") else None
-                goal = GoalTracker(
-                    target_box=tbox,
-                    target_counts=dict(parsed_goal.get("target_counts") or {}),  # type: ignore[arg-type]
-                    any_count=int(parsed_goal["any_count"]) if parsed_goal.get("any_count") else None,
-                    baseline_counts=self._safe_counts_in_box(tbox) or {},
+                except Exception as err:
+                    msg = f"指示解析の VLM 呼び出しに失敗しました（モック自動切替なし）: {err}"
+                    print(f"[{mode_tag} エラー] {msg}")
+                    history.append({"event": "goal_parse_vlm_error", "error": str(err)})
+                    choice = self._ask_limit_action(
+                        kind="vlm_error", reason=msg, turns=0, completed=0, goal=goal
+                    )
+                    if choice == "continue":
+                        # 検証を飛ばさずに目標解析を再試行する
+                        continue
+                    if choice == "reprompt":
+                        return PureLLMAgentResult(status="reprompt", reason=msg, history=history)
+                    if choice == "quit":
+                        return PureLLMAgentResult(status="stopped", reason=msg, history=history)
+                    return PureLLMAgentResult(status="vlm_error", reason=msg, history=history)
+
+            history.append({"event": "goal_parsed", "goal": parsed_goal})
+            if not parsed_goal["executable"]:
+                return PureLLMAgentResult(
+                    status="rejected",
+                    reason=str(parsed_goal["reason"]),
+                    turns=0,
+                    tool_calls=0,
+                    completed_placements=0,
+                    history=history,
                 )
-                print(f"[{mode_tag} 目標確定] box={goal.target_box} {goal.format_progress_text(self._safe_counts_in_box(goal.target_box))}")
+            tbox = str(parsed_goal["target_box"]) if parsed_goal.get("target_box") else None
+            goal = GoalTracker(
+                target_box=tbox,
+                target_counts=dict(parsed_goal.get("target_counts") or {}),  # type: ignore[arg-type]
+                any_count=int(parsed_goal["any_count"]) if parsed_goal.get("any_count") else None,
+                baseline_counts=self._safe_counts_in_box(tbox) or {},
+            )
+            print(f"[{mode_tag} 目標確定] box={goal.target_box} {goal.format_progress_text(self._safe_counts_in_box(goal.target_box))}")
 
         cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
         conversation: list[dict[str, object]] = []
@@ -857,7 +863,6 @@ class PureLLMToolAgent:
                     conversation[old_idx] = {"role": "user", "text": conversation[old_idx]["text"], "images": []}
                 try:
                     decision = self._decide_next_calls(conversation, schemas, turn)
-                    consecutive_errors = 0
                 except Exception as err:
                     if conversation and conversation[-1].get("role") == "user":
                         conversation.pop()
@@ -904,6 +909,7 @@ class PureLLMToolAgent:
 
             print(f"[{mode_tag} 思考 turn={turn}] {decision.get('thought', '')}")
             last_turn_results = []
+            turn_had_vlm_error = False
             for call in decision["calls"]:
                 tool = call["tool"]
                 args = call.get("args") or {}
@@ -961,17 +967,25 @@ class PureLLMToolAgent:
                     )
                     st = self.skills.pick((tx, ty))
                     if st.ok:
+                        counts_now = self._safe_counts_in_box(goal.target_box)
                         avail_cats = list(self._safe_inventory_outside().keys()) + list(goal.target_counts.keys())
-                        raw_exp = args.get("expected_label") or goal.next_needed_label(self._safe_counts_in_box(goal.target_box))
+                        raw_exp = args.get("expected_label") or goal.next_needed_label(counts_now)
                         exp_label = normalize_object_label(str(raw_exp), avail_cats) if raw_exp else None
+                        allowed_labels = [exp_label] if exp_label else goal.needed_labels(counts_now)
                         try:
-                            v_ok, v_info = self._verify_and_handle_wrong_grasp(exp_label, (tx, ty))
+                            v_ok, v_info = self._verify_and_handle_wrong_grasp(
+                                exp_label,
+                                (tx, ty),
+                                allowed_labels=allowed_labels or None,
+                            )
                         except Exception as err:
                             release_fn = getattr(self.skills, "release_at_table", None)
                             if callable(release_fn):
                                 release_fn((tx, ty))
                             st = SkillStatus(ok=False, reason="grasp_verify_vlm_error", steps=st.steps, details={"error": str(err)})
                             last_picked_object = None
+                            turn_had_vlm_error = True
+                            consecutive_errors += 1
                         else:
                             if v_info.get("sim_stopped"):
                                 return PureLLMAgentResult(
@@ -987,7 +1001,7 @@ class PureLLMToolAgent:
                                     ok=False,
                                     reason="wrong_object_grasped",
                                     steps=st.steps,
-                                    details={"expected": exp_label, **v_info},
+                                    details={"expected": exp_label or allowed_labels, **v_info},
                                 )
                                 last_picked_object = None
                             else:
@@ -997,7 +1011,13 @@ class PureLLMToolAgent:
                     box_id = self._resolve_box_id(args.get("box_id") or args.get("target_box"))
                     hold_fn = getattr(self.skills, "is_holding_any_object", None)
                     currently_holding = bool(hold_fn()) if callable(hold_fn) else (last_picked_object is not None)
-                    if not currently_holding and last_picked_object is None:
+                    if goal.target_box and box_id != goal.target_box:
+                        st = SkillStatus(
+                            ok=False,
+                            reason="wrong_target_box",
+                            details={"requested_box": box_id, "expected_box": goal.target_box},
+                        )
+                    elif not currently_holding and last_picked_object is None:
                         st = SkillStatus(ok=False, reason="not_holding_any_object", details={"box_id": box_id})
                     elif self.skills.count_objects_in_box(box_id) >= self.skills.get_box_capacity(box_id):
                         st = SkillStatus(ok=False, reason="box_is_full", details={"box_id": box_id})
@@ -1010,7 +1030,8 @@ class PureLLMToolAgent:
                             cat = self._safe_object_category(target_obj)
                             if in_box:
                                 completed_placements += 1
-                                goal.record_placement(cat)
+                                if not goal.target_box or box_id == goal.target_box:
+                                    goal.record_placement(cat)
                             else:
                                 st.ok = False
                                 st.reason = "not_verified_in_box"
@@ -1026,7 +1047,13 @@ class PureLLMToolAgent:
                             self.skills.go_home()
                 elif tool == "pick_and_place_rl" and self.enable_rl_tools:
                     box_id = self._resolve_box_id(args.get("box_id") or args.get("target_box"))
-                    if self.skills.count_objects_in_box(box_id) >= self.skills.get_box_capacity(box_id):
+                    if goal.target_box and box_id != goal.target_box:
+                        st = SkillStatus(
+                            ok=False,
+                            reason="wrong_target_box",
+                            details={"requested_box": box_id, "expected_box": goal.target_box},
+                        )
+                    elif self.skills.count_objects_in_box(box_id) >= self.skills.get_box_capacity(box_id):
                         st = SkillStatus(ok=False, reason="box_is_full", details={"box_id": box_id})
                     else:
                         u_norm, v_norm = _extract_uv_from_args(args)
@@ -1046,17 +1073,26 @@ class PureLLMToolAgent:
                             if st.reason != "sim_stopped":
                                 self.skills.go_home()
                         else:
+                            eval_box = goal.target_box or box_id
+                            counts_now = self._safe_counts_in_box(eval_box)
                             avail_cats = list(self._safe_inventory_outside().keys()) + list(goal.target_counts.keys())
-                            raw_exp = args.get("expected_label") or goal.next_needed_label(self._safe_counts_in_box(box_id))
+                            raw_exp = args.get("expected_label") or goal.next_needed_label(counts_now)
                             exp_label = normalize_object_label(str(raw_exp), avail_cats) if raw_exp else None
+                            allowed_labels = [exp_label] if exp_label else goal.needed_labels(counts_now)
                             try:
-                                v_ok, v_info = self._verify_and_handle_wrong_grasp(exp_label, (tx, ty))
+                                v_ok, v_info = self._verify_and_handle_wrong_grasp(
+                                    exp_label,
+                                    (tx, ty),
+                                    allowed_labels=allowed_labels or None,
+                                )
                             except Exception as err:
                                 release_fn = getattr(self.skills, "release_at_table", None)
                                 if callable(release_fn):
                                     release_fn((tx, ty))
                                 st = SkillStatus(ok=False, reason="grasp_verify_vlm_error", steps=pick_st.steps, details={"error": str(err)})
                                 self.skills.go_home()
+                                turn_had_vlm_error = True
+                                consecutive_errors += 1
                             else:
                                 if v_info.get("sim_stopped"):
                                     return PureLLMAgentResult(
@@ -1072,7 +1108,7 @@ class PureLLMToolAgent:
                                         ok=False,
                                         reason="wrong_object_grasped",
                                         steps=pick_st.steps,
-                                        details={"expected": exp_label, **v_info},
+                                        details={"expected": exp_label or allowed_labels, **v_info},
                                     )
                                     self.skills.go_home()
                                 else:
@@ -1089,7 +1125,8 @@ class PureLLMToolAgent:
                                         cat = self._safe_object_category(picked_obj)
                                         if in_box:
                                             completed_placements += 1
-                                            goal.record_placement(cat)
+                                            if not goal.target_box or box_id == goal.target_box:
+                                                goal.record_placement(cat)
                                         else:
                                             place_st.ok = False
                                             place_st.reason = "not_verified_in_box"
@@ -1148,6 +1185,46 @@ class PureLLMToolAgent:
                         completed_placements=completed_placements,
                         history=history,
                     )
+                if st.reason == "grasp_verify_vlm_error" and consecutive_errors >= self.max_consecutive_errors:
+                    msg = f"把持後視覚確認の VLM エラーが {consecutive_errors} 回連続したため中断しました: {st.details.get('error', '')}"
+                    print(f"[{mode_tag} エラー] {msg}")
+                    choice = self._ask_limit_action(
+                        kind="vlm_error", reason=msg, turns=turn, completed=completed_placements, goal=goal
+                    )
+                    if choice == "continue":
+                        consecutive_errors = 0
+                        turn_budget += 4
+                        break
+                    if choice == "reprompt":
+                        return PureLLMAgentResult(
+                            status="reprompt",
+                            reason=msg,
+                            turns=turn,
+                            tool_calls=total_tool_calls,
+                            completed_placements=completed_placements,
+                            history=history,
+                        )
+                    if choice == "quit":
+                        return PureLLMAgentResult(
+                            status="stopped",
+                            reason="ユーザー終了",
+                            turns=turn,
+                            tool_calls=total_tool_calls,
+                            completed_placements=completed_placements,
+                            history=history,
+                        )
+                    return PureLLMAgentResult(
+                        status="vlm_error",
+                        reason=msg,
+                        turns=turn,
+                        tool_calls=total_tool_calls,
+                        completed_placements=completed_placements,
+                        history=history,
+                    )
+
+            if not turn_had_vlm_error:
+                consecutive_errors = 0
+
 
 
 UnifiedToolAgent = PureLLMToolAgent

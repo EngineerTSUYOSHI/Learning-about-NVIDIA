@@ -93,6 +93,12 @@ class GoalTracker:
             "unexpected": unexpected,
         }
 
+    def needed_labels(self, current_in_box: dict[str, int] | None = None) -> list[str]:
+        """まだ目標個数に達していないカテゴリ一覧を返す。"""
+        ev = self.evaluate(current_in_box)
+        rem: dict[str, int] = ev["remaining"]  # type: ignore[assignment]
+        return sorted(rem.keys())
+
     def next_needed_label(self, current_in_box: dict[str, int] | None = None) -> str | None:
         """まだ不足しているカテゴリが 1 種類だけ残っている場合、そのキーを返す。"""
         ev = self.evaluate(current_in_box)

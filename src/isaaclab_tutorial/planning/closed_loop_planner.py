@@ -337,7 +337,8 @@ class ClosedLoopVLMPlanner:
 
     def _verify_grasped_object_visually(
         self,
-        expected_label: str,
+        expected_label: str | None = None,
+        allowed_labels: list[str] | None = None,
     ) -> dict[str, object]:
         """持ち上げ直後に手首カメラ＋俯瞰カメラで VLM 視覚確認を行う（実機想定・案B）。"""
         observe_wrist = getattr(self.skills, "observe_wrist", None)
@@ -345,6 +346,7 @@ class ClosedLoopVLMPlanner:
         overhead_rgb = self.skills.observe()
         return ask_vlm_verify_held_object(
             expected_label=expected_label,
+            allowed_labels=allowed_labels,
             wrist_rgb_tensor=wrist_rgb,
             overhead_rgb_tensor=overhead_rgb,
             vlm_url=self.vlm_url,
@@ -387,46 +389,51 @@ class ClosedLoopVLMPlanner:
         skip_next_go_home = True
 
         if not self.mock_vlm and self.validate_goal_with_vlm:
-            rgb_init = self.skills.observe()
-            inventory = self._safe_inventory_outside()
-            caps = self._box_remaining_capacities()
-            try:
-                parsed_goal = ask_vlm_parse_instruction_goal(
-                    rgb_init,
-                    instruction=instruction,
-                    available_boxes=available_boxes,
-                    available_inventory=inventory,
-                    box_capacity_by_id=caps,
-                    vlm_url=self.vlm_url,
-                    vlm_model=self.vlm_model,
-                    vlm_provider=self.vlm_provider,
-                    scene_context=scene_context,
-                )
-            except Exception as err:
-                msg = f"指示解析の VLM 呼び出しに失敗しました（モック自動切替なし）: {err}"
-                print(f"[ClosedLoop エラー] {msg}")
-                choice = self._ask_limit_action(
-                    kind="vlm_error", reason=msg, completed=completed, retries=retries, goal=goal
-                )
-                if choice == "reprompt":
-                    return PlannerResult("reprompt", msg, completed, retries, history)
-                if choice == "quit":
-                    return PlannerResult("stopped", msg, completed, retries, history)
-                if choice != "continue":
+            parsed_goal: dict[str, object] | None = None
+            while parsed_goal is None:
+                rgb_init = self.skills.observe()
+                inventory = self._safe_inventory_outside()
+                caps = self._box_remaining_capacities()
+                try:
+                    parsed_goal = ask_vlm_parse_instruction_goal(
+                        rgb_init,
+                        instruction=instruction,
+                        available_boxes=available_boxes,
+                        available_inventory=inventory,
+                        box_capacity_by_id=caps,
+                        vlm_url=self.vlm_url,
+                        vlm_model=self.vlm_model,
+                        vlm_provider=self.vlm_provider,
+                        scene_context=scene_context,
+                    )
+                except Exception as err:
+                    msg = f"指示解析の VLM 呼び出しに失敗しました（モック自動切替なし）: {err}"
+                    print(f"[ClosedLoop エラー] {msg}")
+                    history.append({"event": "goal_parse_vlm_error", "error": str(err)})
+                    choice = self._ask_limit_action(
+                        kind="vlm_error", reason=msg, completed=completed, retries=retries, goal=goal
+                    )
+                    if choice == "continue":
+                        # 検証を飛ばさずに目標解析を再試行する
+                        continue
+                    if choice == "reprompt":
+                        return PlannerResult("reprompt", msg, completed, retries, history)
+                    if choice == "quit":
+                        return PlannerResult("stopped", msg, completed, retries, history)
                     return PlannerResult("vlm_error", msg, completed, retries, history)
-                parsed_goal = None
 
-            if parsed_goal is not None:
-                history.append({"event": "goal_parsed", "goal": parsed_goal})
-                if not parsed_goal["executable"]:
-                    if parsed_goal.get("needs_look_around") and not looked_around:
-                        looked_around = True
-                        look_res = self.skills.look_around()
-                        if not look_res.ok:
-                            return PlannerResult("stopped", look_res.reason, completed, retries, history)
+            history.append({"event": "goal_parsed", "goal": parsed_goal})
+            if not parsed_goal["executable"]:
+                if parsed_goal.get("needs_look_around") and not looked_around:
+                    looked_around = True
+                    look_res = self.skills.look_around()
+                    if not look_res.ok:
+                        return PlannerResult("stopped", look_res.reason, completed, retries, history)
+                    parsed_after_look: dict[str, object] | None = None
+                    while parsed_after_look is None:
                         rgb_after_look = self.skills.observe()
                         try:
-                            parsed_goal = ask_vlm_parse_instruction_goal(
+                            parsed_after_look = ask_vlm_parse_instruction_goal(
                                 rgb_after_look,
                                 instruction=instruction,
                                 available_boxes=available_boxes,
@@ -437,25 +444,38 @@ class ClosedLoopVLMPlanner:
                                 vlm_provider=self.vlm_provider,
                                 scene_context=scene_context,
                             )
-                            history.append({"event": "goal_parsed_after_look_around", "goal": parsed_goal})
                         except Exception as err:
-                            return PlannerResult("vlm_error", f"VLM再解析に失敗しました: {err}", completed, retries, history)
-                    if not parsed_goal["executable"]:
-                        return PlannerResult(
-                            status="rejected",
-                            reason=str(parsed_goal["reason"]),
-                            completed_placements=0,
-                            retries=0,
-                            history=history,
-                        )
-                tbox = str(parsed_goal["target_box"]) if parsed_goal.get("target_box") else None
-                goal = GoalTracker(
-                    target_box=tbox,
-                    target_counts=dict(parsed_goal.get("target_counts") or {}),  # type: ignore[arg-type]
-                    any_count=int(parsed_goal["any_count"]) if parsed_goal.get("any_count") else None,
-                    baseline_counts=self._safe_counts_in_box(tbox) or {},
-                )
-                print(f"[ClosedLoop 目標確定] box={goal.target_box} {goal.format_progress_text(self._safe_counts_in_box(goal.target_box))}")
+                            msg = f"死角確認後の指示再解析に失敗しました（モック自動切替なし）: {err}"
+                            print(f"[ClosedLoop エラー] {msg}")
+                            history.append({"event": "goal_parse_after_look_error", "error": str(err)})
+                            choice = self._ask_limit_action(
+                                kind="vlm_error", reason=msg, completed=completed, retries=retries, goal=goal
+                            )
+                            if choice == "continue":
+                                continue
+                            if choice == "reprompt":
+                                return PlannerResult("reprompt", msg, completed, retries, history)
+                            if choice == "quit":
+                                return PlannerResult("stopped", msg, completed, retries, history)
+                            return PlannerResult("vlm_error", msg, completed, retries, history)
+                    parsed_goal = parsed_after_look
+                    history.append({"event": "goal_parsed_after_look_around", "goal": parsed_goal})
+                if not parsed_goal["executable"]:
+                    return PlannerResult(
+                        status="rejected",
+                        reason=str(parsed_goal["reason"]),
+                        completed_placements=0,
+                        retries=0,
+                        history=history,
+                    )
+            tbox = str(parsed_goal["target_box"]) if parsed_goal.get("target_box") else None
+            goal = GoalTracker(
+                target_box=tbox,
+                target_counts=dict(parsed_goal.get("target_counts") or {}),  # type: ignore[arg-type]
+                any_count=int(parsed_goal["any_count"]) if parsed_goal.get("any_count") else None,
+                baseline_counts=self._safe_counts_in_box(tbox) or {},
+            )
+            print(f"[ClosedLoop 目標確定] box={goal.target_box} {goal.format_progress_text(self._safe_counts_in_box(goal.target_box))}")
 
         # 動的な最大投入上限（固定値 4 による早期打ち切りを防ぐ）
         total_box_cap = sum(int(self.skills.get_box_capacity(bid)) for bid, _ in available_boxes)
@@ -512,7 +532,6 @@ class ClosedLoopVLMPlanner:
                         scene_context=scene_context,
                         goal_progress_text=progress_text or None,
                     )
-                    consecutive_vlm_errors = 0
                 except Exception as err:
                     consecutive_vlm_errors += 1
                     msg = f"VLM計画呼び出しに失敗しました（モック自動切替なし, {consecutive_vlm_errors}/{self.max_consecutive_vlm_errors}）: {err}"
@@ -542,6 +561,7 @@ class ClosedLoopVLMPlanner:
             print(f"[ClosedLoop] cycle={cycle + 1} action={action} reason={reason}")
 
             if action == "look_around":
+                consecutive_vlm_errors = 0
                 if not looked_around:
                     looked_around = True
                     print(f"[ClosedLoop] アームを横へ避けて死角を再確認します ({reason})")
@@ -574,6 +594,7 @@ class ClosedLoopVLMPlanner:
                 )
 
             if action == "reject":
+                consecutive_vlm_errors = 0
                 if not looked_around and any(k in instruction for k in ("アームの下", "アームの陰", "隠れ", "探して")):
                     looked_around = True
                     print("[ClosedLoop] アーム直下の確認指示を検知 -> アームを横へ避けて再確認します")
@@ -587,6 +608,7 @@ class ClosedLoopVLMPlanner:
                 return PlannerResult("rejected", reason, completed, retries, history)
 
             if action == "done":
+                consecutive_vlm_errors = 0
                 if goal.has_structured_goal:
                     ev = goal.evaluate(self._safe_counts_in_box(goal.target_box))
                     if not ev["satisfied"]:
@@ -613,10 +635,52 @@ class ClosedLoopVLMPlanner:
             target_box = str(decision["target_box"])
             target_xy = decision["target_xy"]
 
+            # 目標箱ガード: 指示で指定された箱と異なる箱が選ばれた場合は把持・投入せず差し戻す
+            if goal.target_box and target_box != goal.target_box:
+                consecutive_vlm_errors = 0
+                retries += 1
+                msg = f"指定外の箱（{target_box}）が選択されました。目標箱は '{goal.target_box}' です。"
+                print(f"[ClosedLoop 箱ガード {retries}/{retry_budget}] {msg}")
+                history.append(
+                    {
+                        "cycle": cycle,
+                        "event": "wrong_target_box",
+                        "requested_box": target_box,
+                        "expected_box": goal.target_box,
+                    }
+                )
+                last_feedback = (
+                    f"Wrong target_box '{target_box}'! You MUST place into '{goal.target_box}', "
+                    f"not any other box. Output target_box='{goal.target_box}'."
+                )
+                if retries > retry_budget:
+                    choice = self._ask_limit_action(
+                        kind="retry_limit",
+                        reason=f"リトライ上限超過 ({msg})",
+                        completed=completed,
+                        retries=retries,
+                        goal=goal,
+                    )
+                    if choice == "continue":
+                        retry_budget += max(1, self.max_retries)
+                        cycle_budget += max(2, self.max_retries + 1)
+                        cycle += 1
+                        continue
+                    if choice == "reprompt":
+                        return PlannerResult("reprompt", msg, completed, retries, history)
+                    if choice == "quit":
+                        return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
+                    return PlannerResult("failed", f"リトライ上限超過 ({msg})", completed, retries, history)
+                cycle += 1
+                continue
+
+            eval_box = goal.target_box or target_box
+
             # 満杯ガード: 対象箱がすでに収容上限に達している場合
             if self.skills.count_objects_in_box(target_box) >= self.skills.get_box_capacity(target_box):
+                consecutive_vlm_errors = 0
                 if goal.has_structured_goal:
-                    ev = goal.evaluate(self._safe_counts_in_box(target_box))
+                    ev = goal.evaluate(self._safe_counts_in_box(eval_box))
                     if ev["satisfied"]:
                         return PlannerResult("done", f"目標を達成しました（{target_box} 満杯）。", completed, retries, history)
                     msg = (
@@ -643,6 +707,7 @@ class ClosedLoopVLMPlanner:
             if not pick_res.ok:
                 if pick_res.reason == "sim_stopped":
                     return PlannerResult("stopped", "sim_stopped", completed, retries, history)
+                consecutive_vlm_errors = 0
                 retries += 1
                 last_feedback = (
                     f"Pick failed at ({target_xy[0]:.3f}, {target_xy[1]:.3f}) with reason='{pick_res.reason}'. "
@@ -673,14 +738,30 @@ class ClosedLoopVLMPlanner:
                 cycle += 1
                 continue
 
-            # ★ 把持後の VLM 視覚確認（実機想定・案B: 手首＋俯瞰カメラで期待対象と一致するか判定）
+            # ★ 把持後の VLM 視覚確認（実機想定・案B: target_label 欠落時も allowed_labels で省略せず確認）
+            counts_before_place = self._safe_counts_in_box(eval_box)
             avail_cats = list(self._safe_inventory_outside().keys()) + list(goal.target_counts.keys())
-            raw_expected = decision.get("target_label") or goal.next_needed_label(self._safe_counts_in_box(target_box))
+            raw_expected = decision.get("target_label") or goal.next_needed_label(counts_before_place)
             expected_label = normalize_object_label(str(raw_expected), avail_cats) if raw_expected else None
-            if not self.mock_vlm and self.verify_grasp_with_vlm and expected_label:
+            allowed_labels = (
+                [expected_label]
+                if expected_label
+                else goal.needed_labels(counts_before_place)
+            )
+            expected_desc = expected_label or (", ".join(allowed_labels) if allowed_labels else "requested object")
+            if not self.mock_vlm and self.verify_grasp_with_vlm:
                 try:
-                    verify = self._verify_grasped_object_visually(expected_label)
-                    history.append({"cycle": cycle, "grasp_verify": verify, "expected": expected_label})
+                    verify = self._verify_grasped_object_visually(
+                        expected_label=expected_label,
+                        allowed_labels=allowed_labels or None,
+                    )
+                    history.append(
+                        {
+                            "cycle": cycle,
+                            "grasp_verify": verify,
+                            "expected": expected_label or allowed_labels,
+                        }
+                    )
                 except Exception as err:
                     # 視覚確認自体が VLM 通信エラーで失敗した場合も、誤投入防止のため箱に入れず戻す
                     print(f"[ClosedLoop 把持確認エラー] VLM視覚確認に失敗したため安全のため戻します: {err}")
@@ -690,8 +771,9 @@ class ClosedLoopVLMPlanner:
                     retries += 1
                     last_feedback = f"Post-grasp visual verification failed due to VLM error ({err}); released object back on table."
                     if consecutive_vlm_errors >= self.max_consecutive_vlm_errors or retries > retry_budget:
+                        is_vlm_limit = consecutive_vlm_errors >= self.max_consecutive_vlm_errors
                         choice = self._ask_limit_action(
-                            kind="vlm_error" if consecutive_vlm_errors >= self.max_consecutive_vlm_errors else "retry_limit",
+                            kind="vlm_error" if is_vlm_limit else "retry_limit",
                             reason=f"把持後視覚確認に失敗しました: {err}",
                             completed=completed,
                             retries=retries,
@@ -707,29 +789,36 @@ class ClosedLoopVLMPlanner:
                             return PlannerResult("reprompt", f"把持後視覚確認失敗: {err}", completed, retries, history)
                         if choice == "quit":
                             return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
-                        return PlannerResult("vlm_error", f"把持後視覚確認失敗: {err}", completed, retries, history)
+                        return PlannerResult(
+                            "vlm_error" if is_vlm_limit else "failed",
+                            f"把持後視覚確認失敗: {err}",
+                            completed,
+                            retries,
+                            history,
+                        )
                     cycle += 1
                     continue
 
                 if not verify["match"]:
+                    consecutive_vlm_errors = 0
                     observed = str(verify.get("observed", "unknown"))
                     v_reason = str(verify.get("reason", ""))
                     print(
-                        f"[把持確認 NG] 期待={expected_label}, 実際={observed} ({v_reason}) "
+                        f"[把持確認 NG] 期待={expected_desc}, 実際={observed} ({v_reason}) "
                         "-> 箱へ入れず机上へ戻して再試行します"
                     )
                     if not self._release_wrong_object(target_xy):
                         return PlannerResult("stopped", "sim_stopped", completed, retries, history)
                     retries += 1
                     last_feedback = (
-                        f"Post-grasp visual verification REJECTED: expected '{expected_label}', "
+                        f"Post-grasp visual verification REJECTED: expected '{expected_desc}', "
                         f"but gripper held '{observed}' ({v_reason}). Released it back onto the table (NOT placed in box). "
                         "Re-observe carefully and pick the correct object."
                     )
                     if retries > retry_budget:
                         choice = self._ask_limit_action(
                             kind="retry_limit",
-                            reason=f"誤把持が続いたためリトライ上限に到達（期待={expected_label}, 実際={observed}）",
+                            reason=f"誤把持が続いたためリトライ上限に到達（期待={expected_desc}, 実際={observed}）",
                             completed=completed,
                             retries=retries,
                             goal=goal,
@@ -745,14 +834,14 @@ class ClosedLoopVLMPlanner:
                             return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
                         return PlannerResult(
                             "failed",
-                            f"リトライ上限超過 (誤把持: 期待={expected_label}, 実際={observed})",
+                            f"リトライ上限超過 (誤把持: 期待={expected_desc}, 実際={observed})",
                             completed,
                             retries,
                             history,
                         )
                     cycle += 1
                     continue
-                print(f"[把持確認 OK] 期待={expected_label}, 視覚確認={verify.get('observed')} ({verify.get('reason')})")
+                print(f"[把持確認 OK] 期待={expected_desc}, 視覚確認={verify.get('observed')} ({verify.get('reason')})")
 
             try:
                 slot_offset = self._resolve_slot_offset(rgb, target_box)
@@ -761,6 +850,7 @@ class ClosedLoopVLMPlanner:
                 if not self._release_wrong_object(target_xy):
                     return PlannerResult("stopped", "sim_stopped", completed, retries, history)
                 consecutive_vlm_errors += 1
+                last_feedback = f"Free-slot VLM check failed ({err}); released object back on table."
                 if consecutive_vlm_errors >= self.max_consecutive_vlm_errors:
                     choice = self._ask_limit_action(
                         kind="vlm_error", reason=f"空きスロット判定VLM失敗: {err}", completed=completed, retries=retries, goal=goal
@@ -777,6 +867,9 @@ class ClosedLoopVLMPlanner:
                     return PlannerResult("vlm_error", f"空きスロット判定VLM失敗: {err}", completed, retries, history)
                 cycle += 1
                 continue
+
+            # このサイクルのすべての VLM 呼び出し（計画・把持確認・空きスロット判定）が成功
+            consecutive_vlm_errors = 0
 
             place_res = self.skills.place(target_box, slot_offset)
             history.append({"cycle": cycle, "place": place_res.__dict__})
@@ -827,8 +920,9 @@ class ClosedLoopVLMPlanner:
             )
             if in_box:
                 completed += 1
-                goal.record_placement(actual_cat)
-                post_in_box = self._safe_counts_in_box(target_box)
+                if not goal.target_box or target_box == goal.target_box:
+                    goal.record_placement(actual_cat)
+                post_in_box = self._safe_counts_in_box(eval_box)
                 ev = goal.evaluate(post_in_box)
                 progress_summary = goal.format_progress_text(post_in_box)
                 last_feedback = (

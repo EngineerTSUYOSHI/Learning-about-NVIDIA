@@ -834,3 +834,479 @@ def test_skills_exclude_in_box_and_balance_slots():
     slots = ((0.027, 0.027), (0.027, -0.027), (-0.027, 0.027), (-0.027, -0.027))
     chosen = RobotSkills.find_free_slot_offset(skills, "box", slots)
     assert chosen != (0.027, 0.027)
+
+
+# ---------------------------------------------------------------------------
+# レビュー指摘 7 件の回帰テスト
+# ---------------------------------------------------------------------------
+
+
+def test_review_fix1_wrong_target_box_rejected_in_closed_loop_and_tool_agent():
+    """指摘#1: 指定外の箱への投入は成功扱いにせず拒否・差し戻しすること。"""
+    from isaaclab_tutorial.planning import UnifiedToolAgent
+
+    # 1. ClosedLoopVLMPlanner: 目標は box_red なのに box_blue しか返さない場合、done にならず failed になる
+    skills_cl = _FakeSkills(box_names=("box_red", "box_blue"), objects=[("red_ball_1", (0.24, 0.10))])
+    skills_cl.list_inventory_outside_boxes = lambda: {"red": 1}  # type: ignore[attr-defined]
+    skills_cl.count_objects_in_box_by_category = lambda box=None: {}  # type: ignore[attr-defined]
+    skills_cl.get_object_category = lambda name: "red"  # type: ignore[attr-defined]
+
+    parsed_goal = {
+        "executable": True,
+        "reason": "OK",
+        "target_box": "box_red",
+        "target_counts": {"red": 1},
+        "any_count": None,
+        "needs_look_around": False,
+    }
+    wrong_box_decision = {
+        "action": "pick_and_place",
+        "target_xy": (0.24, 0.10),
+        "target_box": "box_blue",
+        "target_label": "red",
+        "reason": "青箱へ誤選択",
+    }
+    planner = ClosedLoopVLMPlanner(skills_cl, mock_vlm=False, max_retries=1, verify_grasp_with_vlm=False)  # type: ignore[arg-type]
+    with (
+        patch("isaaclab_tutorial.planning.closed_loop_planner.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.resolve_active_box", return_value=("box_red", None, torch.zeros((1, 3)), ("square", 0.12, 0.12, 0.05), [])),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_parse_instruction_goal", return_value=parsed_goal),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_local_vlm_plan_step", return_value=wrong_box_decision),
+    ):
+        res_cl = planner.run_instruction("赤いボールを1個赤い箱に入れて")
+    assert res_cl.status == "failed"
+    assert len(skills_cl.pick_calls) == 0
+    assert len(skills_cl.place_calls) == 0
+
+    # 2. UnifiedToolAgent: 目標は box_red なのに box_blue を指定した pick_and_place_rl / place_in_box は wrong_target_box
+    skills_ta = _FakeSkills(box_names=("box_red", "box_blue"), objects=[("red_ball_1", (0.24, 0.10))])
+    skills_ta.raw_env.scene["box_red"] = SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[0.35, -0.15, 0.035]]))))
+    skills_ta.raw_env.scene["box_blue"] = SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[0.35, 0.15, 0.035]]))))
+    skills_ta.get_eef_pos = lambda: (0.20, 0.0, 0.15)  # type: ignore[attr-defined]
+    skills_ta.observe_wrist = lambda: torch.zeros((1, 240, 320, 3), dtype=torch.uint8)  # type: ignore[attr-defined]
+    skills_ta.list_inventory_outside_boxes = lambda: {"red": 1}  # type: ignore[attr-defined]
+    skills_ta.count_objects_in_box_by_category = lambda box=None: {}  # type: ignore[attr-defined]
+    skills_ta.get_object_category = lambda name: "red"  # type: ignore[attr-defined]
+
+    agent = UnifiedToolAgent(
+        skills_ta,
+        vlm_model="gemma4:26b",
+        enable_rl_tools=True,
+        max_turns=3,
+        validate_goal_with_vlm=True,
+        verify_grasp_with_vlm=False,
+    )  # type: ignore[arg-type]
+    turns = [
+        {
+            "text": "青箱へ入れる",
+            "tool_calls": [{"name": "pick_and_place_rl", "args": {"u_norm": 500, "v_norm": 500, "box_id": "box_blue"}}],
+        },
+        {
+            "text": "完了",
+            "tool_calls": [{"name": "terminate", "args": {"status": "done", "reason": "完了"}}],
+        },
+        {
+            "text": "完了2",
+            "tool_calls": [{"name": "terminate", "args": {"status": "done", "reason": "完了"}}],
+        },
+    ]
+    with (
+        patch("isaaclab_tutorial.planning.pure_llm_agent.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.ask_vlm_parse_instruction_goal", return_value=parsed_goal),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.post_vlm_tool_turn", side_effect=turns),
+    ):
+        res_ta = agent.run_instruction("赤いボールを1個赤い箱に入れて")
+    assert res_ta.status == "failed"
+    assert len(skills_ta.place_calls) == 0
+    assert any(h.get("reason") == "wrong_target_box" for h in res_ta.history)
+
+
+def test_review_fix2_missing_target_label_still_runs_grasp_verification():
+    """指摘#2: 複数色が残っていて target_label が欠落していても、把持後視覚確認を省略せず allowed_labels で検査すること。"""
+    from isaaclab_tutorial.planning import UnifiedToolAgent
+
+    parsed_goal = {
+        "executable": True,
+        "reason": "OK",
+        "target_box": "box",
+        "target_counts": {"red": 1, "blue": 1},
+        "any_count": None,
+        "needs_look_around": False,
+    }
+
+    # 1. ClosedLoopVLMPlanner
+    skills_cl = _FakeSkills(
+        box_names=("box",),
+        objects=[("yellow_ball_1", (0.24, 0.10)), ("red_ball_1", (0.26, 0.10))],
+        pick_outcomes=[
+            SkillStatus(ok=True, reason="picked", details={"object": "yellow_ball_1"}),
+            SkillStatus(ok=True, reason="picked", details={"object": "red_ball_1"}),
+        ],
+    )
+    released_cl: list[object] = []
+    skills_cl.observe_wrist = lambda: torch.zeros((1, 240, 320, 3), dtype=torch.uint8)  # type: ignore[attr-defined]
+    skills_cl.release_at_table = lambda xy=None: (released_cl.append(xy), SkillStatus(ok=True, reason="released_at_table"))[1]  # type: ignore[attr-defined]
+    skills_cl.list_inventory_outside_boxes = lambda: {"red": 1, "blue": 1, "yellow": 1}  # type: ignore[attr-defined]
+    skills_cl.count_objects_in_box_by_category = lambda box=None: {}  # type: ignore[attr-defined]
+    skills_cl.get_object_category = lambda name: "yellow" if "yellow" in name else "red"  # type: ignore[attr-defined]
+
+    verify_calls_cl: list[dict] = []
+
+    def _fake_verify_cl(**kwargs):
+        verify_calls_cl.append(kwargs)
+        return {"holding": True, "match": False, "observed": "yellow", "reason": "対象外の黄色"}
+
+    planner = ClosedLoopVLMPlanner(skills_cl, mock_vlm=False, max_retries=0, verify_grasp_with_vlm=True)  # type: ignore[arg-type]
+    with (
+        patch("isaaclab_tutorial.planning.closed_loop_planner.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.resolve_active_box", return_value=("box", None, torch.zeros((1, 3)), ("square", 0.12, 0.12, 0.05), [])),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_parse_instruction_goal", return_value=parsed_goal),
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.ask_local_vlm_plan_step",
+            return_value={"action": "pick_and_place", "target_xy": (0.24, 0.10), "target_box": "box", "target_label": None, "reason": "ラベル省略"},
+        ),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_verify_held_object", side_effect=_fake_verify_cl),
+    ):
+        res_cl = planner.run_instruction("赤1個と青1個を箱に入れて")
+    assert res_cl.status == "failed"
+    assert len(verify_calls_cl) == 1
+    assert set(verify_calls_cl[0]["allowed_labels"]) == {"red", "blue"}
+    assert len(released_cl) == 1
+    assert len(skills_cl.place_calls) == 0
+
+    # 2. UnifiedToolAgent
+    skills_ta = _FakeSkills(box_names=("box",), objects=[("yellow_ball_1", (0.24, 0.10))])
+    skills_ta.raw_env.scene["box"] = SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[0.35, -0.15, 0.035]]))))
+    skills_ta.get_eef_pos = lambda: (0.20, 0.0, 0.15)  # type: ignore[attr-defined]
+    skills_ta.observe_wrist = lambda: torch.zeros((1, 240, 320, 3), dtype=torch.uint8)  # type: ignore[attr-defined]
+    released_ta: list[object] = []
+    skills_ta.release_at_table = lambda xy=None: (released_ta.append(xy), SkillStatus(ok=True, reason="released_at_table"))[1]  # type: ignore[attr-defined]
+    skills_ta.list_inventory_outside_boxes = lambda: {"red": 1, "blue": 1, "yellow": 1}  # type: ignore[attr-defined]
+    skills_ta.count_objects_in_box_by_category = lambda box=None: {}  # type: ignore[attr-defined]
+    skills_ta.get_object_category = lambda name: "yellow"  # type: ignore[attr-defined]
+
+    verify_calls_ta: list[dict] = []
+
+    def _fake_verify_ta(**kwargs):
+        verify_calls_ta.append(kwargs)
+        return {"holding": True, "match": False, "observed": "yellow", "reason": "黄色"}
+
+    agent = UnifiedToolAgent(
+        skills_ta,
+        vlm_model="gemma4:26b",
+        enable_rl_tools=True,
+        max_turns=2,
+        validate_goal_with_vlm=True,
+        verify_grasp_with_vlm=True,
+    )  # type: ignore[arg-type]
+    turns = [
+        {"text": "ラベル省略で把持", "tool_calls": [{"name": "pick_and_place_rl", "args": {"u_norm": 500, "v_norm": 500, "box_id": "box"}}]},
+        {"text": "中止", "tool_calls": [{"name": "terminate", "args": {"status": "rejected", "reason": "誤把持"}}]},
+    ]
+    with (
+        patch("isaaclab_tutorial.planning.pure_llm_agent.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.ask_vlm_parse_instruction_goal", return_value=parsed_goal),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.post_vlm_tool_turn", side_effect=turns),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.ask_vlm_verify_held_object", side_effect=_fake_verify_ta),
+    ):
+        res_ta = agent.run_instruction("赤1個と青1個を箱に入れて")
+    assert res_ta.status == "rejected"
+    assert len(verify_calls_ta) == 1
+    assert set(verify_calls_ta[0]["allowed_labels"]) == {"red", "blue"}
+    assert len(released_ta) == 1
+    assert len(skills_ta.place_calls) == 0
+
+
+def test_review_fix3_release_at_table_keeps_gripper_closed_during_descent():
+    """指摘#3: release_at_table の返却降下中はグリッパーを閉じたまま維持し、降下後に開くこと。"""
+    from isaaclab_tutorial.planning import RobotSkills
+
+    skills = object.__new__(RobotSkills)
+    skills.get_eef_pos = lambda: (0.25, 0.10, 0.16)  # type: ignore[method-assign]
+    call_log: list[tuple] = []
+
+    def _fake_move_eef(x, y, z, *, max_steps=85, tol_m=0.010, refine_iters=3, keep_gripper_closed=None):
+        call_log.append(("move_eef", round(x, 3), round(y, 3), round(z, 3), keep_gripper_closed))
+        return SkillStatus(ok=True, reason="moved", steps=10)
+
+    def _fake_set_gripper(open_gripper, hold_steps=20):
+        call_log.append(("set_gripper", open_gripper, hold_steps))
+        return SkillStatus(ok=True, reason="gripper_set", steps=hold_steps)
+
+    skills.move_eef = _fake_move_eef  # type: ignore[method-assign]
+    skills.set_gripper = _fake_set_gripper  # type: ignore[method-assign]
+
+    st = RobotSkills.release_at_table(skills, (0.24, 0.12))
+    assert st.ok is True
+    assert call_log == [
+        ("move_eef", 0.24, 0.12, 0.095, True),
+        ("set_gripper", True, 20),
+        ("move_eef", 0.24, 0.12, 0.16, False),
+    ]
+
+
+def test_review_fix4_goal_parse_error_continue_retries_validation():
+    """指摘#4: 指示解析失敗後に continue を選んだ場合、検証を飛ばさず再試行すること。"""
+    from isaaclab_tutorial.planning import UnifiedToolAgent
+
+    # 1. ClosedLoopVLMPlanner
+    skills_cl = _FakeSkills(box_names=("box",))
+    parse_calls_cl = 0
+
+    def _parse_then_reject(*args, **kwargs):
+        nonlocal parse_calls_cl
+        parse_calls_cl += 1
+        if parse_calls_cl == 1:
+            raise RuntimeError("transient VLM timeout")
+        return {"executable": False, "reason": "意味不明な指示", "target_box": None, "target_counts": {}, "any_count": None, "needs_look_around": False}
+
+    planner = ClosedLoopVLMPlanner(
+        skills_cl,
+        mock_vlm=False,
+        validate_goal_with_vlm=True,
+        on_limit_reached=lambda info: "continue",
+    )  # type: ignore[arg-type]
+    with patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_parse_instruction_goal", side_effect=_parse_then_reject):
+        res_cl = planner.run_instruction("あああ")
+    assert parse_calls_cl == 2
+    assert res_cl.status == "rejected"
+    assert len(skills_cl.pick_calls) == 0
+
+    # 2. UnifiedToolAgent
+    skills_ta = _FakeSkills(box_names=("box",))
+    parse_calls_ta = 0
+
+    def _parse_then_reject_ta(*args, **kwargs):
+        nonlocal parse_calls_ta
+        parse_calls_ta += 1
+        if parse_calls_ta == 1:
+            raise RuntimeError("transient VLM timeout")
+        return {"executable": False, "reason": "意味不明な指示", "target_box": None, "target_counts": {}, "any_count": None, "needs_look_around": False}
+
+    agent = UnifiedToolAgent(
+        skills_ta,
+        vlm_model="gemma4:26b",
+        enable_rl_tools=True,
+        validate_goal_with_vlm=True,
+        on_limit_reached=lambda info: "continue",
+    )  # type: ignore[arg-type]
+    with patch("isaaclab_tutorial.planning.pure_llm_agent.ask_vlm_parse_instruction_goal", side_effect=_parse_then_reject_ta):
+        res_ta = agent.run_instruction("あああ")
+    assert parse_calls_ta == 2
+    assert res_ta.status == "rejected"
+    assert len(skills_ta.pick_calls) == 0
+
+
+def test_review_fix5_parse_grasp_verification_strict_boolean_parsing():
+    """指摘#5: 文字列 'false' や holding 欠落を True と誤認しないこと。"""
+    from isaaclab_tutorial.perception.vlm_client import (
+        parse_grasp_verification_response,
+        parse_instruction_goal_response,
+    )
+
+    r1 = parse_grasp_verification_response('{"holding": "false", "match": "true", "observed": "red", "reason": "空"}')
+    assert r1["holding"] is False
+    assert r1["match"] is False
+
+    r2 = parse_grasp_verification_response('{"holding": true, "match": "false", "observed": "blue", "reason": "色違い"}')
+    assert r2["holding"] is True
+    assert r2["match"] is False
+
+    r3 = parse_grasp_verification_response('{"match": true, "observed": "red", "reason": "holding欠落"}')
+    assert r3["holding"] is False
+    assert r3["match"] is False
+
+    r4 = parse_grasp_verification_response(
+        '{"holding": true, "match": true, "observed": "yellow", "reason": "一致と誤回答"}',
+        allowed_labels=["red", "blue"],
+    )
+    assert r4["holding"] is True
+    assert r4["match"] is False
+
+    r5 = parse_grasp_verification_response(
+        '{"holding": true, "match": true, "observed": "blue", "reason": "青を把持"}',
+        allowed_labels=["red", "blue"],
+    )
+    assert r5["holding"] is True
+    assert r5["match"] is True
+
+    g1 = parse_instruction_goal_response(
+        '{"executable": "false", "reason": "対象なし", "target_box": null, "items": [], "needs_look_around": "false"}',
+        available_box_ids=["box"],
+        available_inventory={"red": 1},
+    )
+    assert g1["executable"] is False
+    assert g1["needs_look_around"] is False
+
+
+def test_review_fix6_post_grasp_consecutive_vlm_errors_hit_limit():
+    """指摘#6: 計画呼び出しが成功しても、把持後確認VLMエラーが連続すれば上限で停止すること。"""
+    from isaaclab_tutorial.planning import UnifiedToolAgent
+
+    parsed_goal = {
+        "executable": True,
+        "reason": "OK",
+        "target_box": "box",
+        "target_counts": {"red": 1},
+        "any_count": None,
+        "needs_look_around": False,
+    }
+
+    # 1. ClosedLoopVLMPlanner: max_consecutive_vlm_errors=2, max_retries=5 -> 2回目で vlm_error 停止
+    skills_cl = _FakeSkills(
+        box_names=("box",),
+        objects=[("red_ball_1", (0.24, 0.10))],
+        pick_outcomes=[
+            SkillStatus(ok=True, reason="picked", details={"object": "red_ball_1"}),
+            SkillStatus(ok=True, reason="picked", details={"object": "red_ball_1"}),
+            SkillStatus(ok=True, reason="picked", details={"object": "red_ball_1"}),
+        ],
+    )
+    skills_cl.observe_wrist = lambda: torch.zeros((1, 240, 320, 3), dtype=torch.uint8)  # type: ignore[attr-defined]
+    skills_cl.release_at_table = lambda xy=None: SkillStatus(ok=True, reason="released_at_table")  # type: ignore[attr-defined]
+    skills_cl.list_inventory_outside_boxes = lambda: {"red": 1}  # type: ignore[attr-defined]
+    skills_cl.count_objects_in_box_by_category = lambda box=None: {}  # type: ignore[attr-defined]
+
+    planner = ClosedLoopVLMPlanner(
+        skills_cl,
+        mock_vlm=False,
+        max_retries=5,
+        max_consecutive_vlm_errors=2,
+        verify_grasp_with_vlm=True,
+    )  # type: ignore[arg-type]
+    with (
+        patch("isaaclab_tutorial.planning.closed_loop_planner.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.resolve_active_box", return_value=("box", None, torch.zeros((1, 3)), ("square", 0.12, 0.12, 0.05), [])),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_parse_instruction_goal", return_value=parsed_goal),
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.ask_local_vlm_plan_step",
+            return_value={"action": "pick_and_place", "target_xy": (0.24, 0.10), "target_box": "box", "target_label": "red", "reason": "赤"},
+        ),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_verify_held_object", side_effect=RuntimeError("verify offline")),
+    ):
+        res_cl = planner.run_instruction("赤いボールを1個箱に入れて")
+    assert res_cl.status == "vlm_error"
+    assert len(skills_cl.pick_calls) == 2
+
+    # 2. UnifiedToolAgent: max_consecutive_errors=2, max_turns=8 -> 2ターン目で vlm_error 停止
+    skills_ta = _FakeSkills(
+        box_names=("box",),
+        objects=[("red_ball_1", (0.24, 0.10))],
+        pick_outcomes=[
+            SkillStatus(ok=True, reason="picked", details={"object": "red_ball_1"}),
+            SkillStatus(ok=True, reason="picked", details={"object": "red_ball_1"}),
+            SkillStatus(ok=True, reason="picked", details={"object": "red_ball_1"}),
+        ],
+    )
+    skills_ta.raw_env.scene["box"] = SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[0.35, -0.15, 0.035]]))))
+    skills_ta.get_eef_pos = lambda: (0.20, 0.0, 0.15)  # type: ignore[attr-defined]
+    skills_ta.observe_wrist = lambda: torch.zeros((1, 240, 320, 3), dtype=torch.uint8)  # type: ignore[attr-defined]
+    skills_ta.release_at_table = lambda xy=None: SkillStatus(ok=True, reason="released_at_table")  # type: ignore[attr-defined]
+    skills_ta.list_inventory_outside_boxes = lambda: {"red": 1}  # type: ignore[attr-defined]
+    skills_ta.count_objects_in_box_by_category = lambda box=None: {}  # type: ignore[attr-defined]
+
+    agent = UnifiedToolAgent(
+        skills_ta,
+        vlm_model="gemma4:26b",
+        enable_rl_tools=True,
+        max_turns=8,
+        max_consecutive_errors=2,
+        validate_goal_with_vlm=True,
+        verify_grasp_with_vlm=True,
+    )  # type: ignore[arg-type]
+    with (
+        patch("isaaclab_tutorial.planning.pure_llm_agent.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.ask_vlm_parse_instruction_goal", return_value=parsed_goal),
+        patch(
+            "isaaclab_tutorial.planning.pure_llm_agent.post_vlm_tool_turn",
+            return_value={
+                "text": "赤を掴む",
+                "tool_calls": [{"name": "pick_and_place_rl", "args": {"u_norm": 500, "v_norm": 500, "box_id": "box", "expected_label": "red"}}],
+            },
+        ),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.ask_vlm_verify_held_object", side_effect=RuntimeError("verify offline")),
+    ):
+        res_ta = agent.run_instruction("赤いボールを1個箱に入れて")
+    assert res_ta.status == "vlm_error"
+    assert res_ta.turns == 2
+    assert len(skills_ta.pick_calls) == 2
+
+
+def test_review_fix7_phase0_approach_error_guard_and_approach_timeout():
+    """指摘#7: Phase 0 で接近誤差が大きい場合は 90 ステップ超でも Phase 1 へ移らず、pick が approach_timeout を返すこと。"""
+    from isaaclab_tutorial.planning import RobotSkills
+    from isaaclab_tutorial.planning.vlm_state_machine import update_vlm_transport_state
+
+    class _FakeScene(dict):
+        env_origins = torch.zeros((1, 3))
+
+    robot = SimpleNamespace(
+        find_joints=lambda names, preserve_order=True: (list(range(len(names))), names),
+        data=SimpleNamespace(joint_pos=SimpleNamespace(torch=torch.zeros((1, 6)))),
+    )
+    ball = SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[0.28, 0.08, 0.06]]))))
+    box = SimpleNamespace(
+        data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[0.35, -0.15, 0.035]]))),
+        cfg=SimpleNamespace(spawn=SimpleNamespace(shape="square", size=0.12, size_x=0.12, size_y=0.12, height=0.05)),
+    )
+    env = SimpleNamespace(
+        num_envs=1,
+        device="cpu",
+        scene=_FakeScene({"robot": robot, "ball": ball, "box": box}),
+        cfg=SimpleNamespace(),
+    )
+
+    # 1. timer=95 でも XY 誤差 0.12m と大きい場合は Phase 0 のまま留まること
+    env._so101_vlm_initialized = True
+    env._so101_vlm_external_control = True
+    env._so101_vlm_fk_table = (torch.zeros((1, 3)), torch.zeros((1, 4)), torch.zeros((1, 3)), torch.zeros((1, 4)))
+    env._so101_vlm_phase = torch.zeros(1, dtype=torch.long)
+    env._so101_vlm_phase_timer = torch.tensor([95], dtype=torch.long)
+    env._so101_vlm_queried = torch.tensor([True])
+    env._so101_vlm_ball_xy = torch.tensor([[0.28, 0.08]])
+    env._so101_vlm_slot_offset = torch.zeros((1, 2))
+    env._so101_vlm_saved_lift_xy = torch.zeros((1, 2))
+    env._so101_vlm_saved_wrist_roll = torch.tensor([-0.8044])
+    env._so101_vlm_target_q = torch.zeros((1, 5))
+    env._so101_vlm_cmd_q = torch.zeros((1, 5))
+    env._so101_vlm_arm_joint_ids = [0, 1, 2, 3, 4]
+    env._so101_vlm_all_joint_ids = [0, 1, 2, 3, 4, 5]
+
+    with (
+        patch("isaaclab_tutorial.planning.vlm_state_machine.grasp_center_w", return_value=torch.tensor([[0.16, 0.08, 0.135]])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.ball_is_holding", return_value=torch.tensor([False])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.compute_pregrasp_z", return_value=torch.tensor([0.135])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.compute_safe_lift_z", return_value=torch.tensor([0.16])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.move_arm_approach_ball_joints", return_value=torch.zeros((1, 5))),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.ball_height", return_value=torch.tensor([0.06])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.ball_lift_min_height", return_value=torch.tensor([0.08])),
+    ):
+        update_vlm_transport_state(env)
+    assert int(env._so101_vlm_phase[0].item()) == 0
+
+    # 2. timer=95 で XY/Z 誤差が 0.045m 未満なら Phase 1 へ遷移すること
+    env._so101_vlm_phase_timer = torch.tensor([95], dtype=torch.long)
+    with (
+        patch("isaaclab_tutorial.planning.vlm_state_machine.grasp_center_w", return_value=torch.tensor([[0.26, 0.08, 0.13]])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.ball_is_holding", return_value=torch.tensor([False])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.compute_pregrasp_z", return_value=torch.tensor([0.135])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.compute_safe_lift_z", return_value=torch.tensor([0.16])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.move_arm_approach_ball_joints", return_value=torch.zeros((1, 5))),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.ball_height", return_value=torch.tensor([0.06])),
+        patch("isaaclab_tutorial.planning.vlm_state_machine.ball_lift_min_height", return_value=torch.tensor([0.08])),
+    ):
+        update_vlm_transport_state(env)
+    assert int(env._so101_vlm_phase[0].item()) == 1
+
+    # 3. RobotSkills.pick が Phase 0 のまま approach_timeout を超えると approach_timeout を返すこと
+    skills = object.__new__(RobotSkills)
+    skills.raw_env = env
+    env._so101_vlm_phase[:] = 0
+    skills.find_nearest_tabletop_object = lambda xy, exclude_in_box=True: ("ball", 0.01)  # type: ignore[method-assign]
+    skills._step_once = lambda: True  # type: ignore[method-assign]
+    with patch("isaaclab_tutorial.planning.skills.ensure_vlm_state"):
+        st = RobotSkills.pick(skills, (0.28, 0.08), approach_timeout=5, grasp_timeout=10, lift_timeout=10)
+    assert st.ok is False
+    assert st.reason == "approach_timeout"
+    assert st.steps == 6
+

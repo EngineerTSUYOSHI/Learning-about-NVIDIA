@@ -967,6 +967,22 @@ def normalize_object_label(raw: str | None, available_categories: list[str] | tu
     return s
 
 
+def _parse_bool(value: object, *, default: bool = False) -> bool:
+    """JSON 由来の真偽値を厳密に bool 化する（文字列 ``'false'`` を ``True`` と誤解釈しない）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", "", "null", "none"):
+            return False
+        return default
+    return default
+
+
 def parse_instruction_goal_response(
     content: str,
     *,
@@ -979,8 +995,8 @@ def parse_instruction_goal_response(
     if not json_match:
         raise ValueError(f"指示解析VLM応答からJSONを取得できませんでした: {content!r}")
     data = json.loads(json_match.group(0))
-    executable = bool(data.get("executable", False))
-    needs_look_around = bool(data.get("needs_look_around", False))
+    executable = _parse_bool(data.get("executable"), default=False)
+    needs_look_around = _parse_bool(data.get("needs_look_around"), default=False)
     reason = str(data.get("reason", "")).strip() or "理由未記載"
 
     if not executable:
@@ -1173,16 +1189,34 @@ def ask_vlm_parse_instruction_goal(
     )
 
 
-def parse_grasp_verification_response(content: str) -> dict[str, object]:
-    """把持後視覚確認 VLM 応答 JSON をパースし ``holding`` / ``match`` / ``observed`` / ``reason`` を返す。"""
+def parse_grasp_verification_response(
+    content: str,
+    *,
+    allowed_labels: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, object]:
+    """把持後視覚確認 VLM 応答 JSON をパースし ``holding`` / ``match`` / ``observed`` / ``reason`` を返す。
+
+    ``holding`` / ``match`` は ``_parse_bool`` で厳密に解釈（文字列 ``"false"`` や欠落は ``False``）し、
+    ``allowed_labels`` が与えられた場合は ``observed`` が正規化後に許可集合と矛盾していないかも照合する。
+    """
     json_match = re.search(r"\{.*\}", content, re.DOTALL)
     if not json_match:
         raise ValueError(f"把持確認VLM応答からJSONを取得できませんでした: {content!r}")
     data = json.loads(json_match.group(0))
-    holding = bool(data.get("holding", True))
-    match = bool(data.get("match", False)) and holding
+    holding = _parse_bool(data.get("holding"), default=False)
+    raw_match = _parse_bool(data.get("match"), default=False)
     observed = str(data.get("observed", "unknown")).strip() or "unknown"
     reason = str(data.get("reason", "")).strip() or "理由未記載"
+    match = raw_match and holding
+
+    if match and allowed_labels:
+        allowed_norm = [c.strip().lower() for c in allowed_labels if c and str(c).strip()]
+        if allowed_norm:
+            obs_norm = normalize_object_label(observed, allowed_norm)
+            if obs_norm is not None and obs_norm != "unknown" and obs_norm not in allowed_norm:
+                match = False
+                reason = f"観察された対象 '{observed}' ({obs_norm}) が許可対象 {allowed_norm} と一致しません（{reason}）"
+
     return {
         "holding": holding,
         "match": match,
@@ -1193,7 +1227,8 @@ def parse_grasp_verification_response(content: str) -> dict[str, object]:
 
 def ask_vlm_verify_held_object(
     *,
-    expected_label: str,
+    expected_label: str | None = None,
+    allowed_labels: list[str] | tuple[str, ...] | None = None,
     wrist_rgb_tensor: torch.Tensor | None = None,
     overhead_rgb_tensor: torch.Tensor | None = None,
     vlm_url: str = DEFAULT_OLLAMA_URL,
@@ -1214,14 +1249,24 @@ def ask_vlm_verify_held_object(
     if not images:
         raise ValueError("把持確認用のカメラ画像がありません（wrist_rgb_tensor または overhead_rgb_tensor が必要です）。")
 
+    effective_allowed: list[str] = []
+    if expected_label:
+        effective_allowed = [str(expected_label).strip().lower()]
+        expected_desc = f'Expected grasped object (color/type): "{expected_label}".'
+    elif allowed_labels:
+        effective_allowed = [str(x).strip().lower() for x in allowed_labels if x and str(x).strip()]
+        expected_desc = f"Expected grasped object MUST be one of these needed colors/types: {effective_allowed}."
+    else:
+        expected_desc = "Verify that the gripper is firmly holding a target object (not empty)."
+
     prompt = (
         "The robot arm just finished grasping and lifting an object BEFORE transporting it to the box.\n"
         + "; ".join(cam_desc_parts)
         + ".\n"
-        f'Expected grasped object (color/type): "{expected_label}".\n'
+        f"{expected_desc}\n"
         "Carefully inspect what is currently held inside the gripper jaws (NOT objects still resting on the table):\n"
-        "1. Is the gripper actually holding an object? (holding: true/false)\n"
-        "2. Does the color/shape/part type of the held object STRICTLY match the expected object? (match: true/false)\n"
+        "1. Is the gripper actually holding an object? (holding: true or false as JSON boolean)\n"
+        "2. Does the color/shape/part type of the held object STRICTLY match the expected object? (match: true or false as JSON boolean)\n"
         "   - Be strict about color (e.g., red vs yellow vs blue) and part type (bolt vs nut vs peg).\n"
         "   - If the held object is a DIFFERENT color/type or empty, set match=false.\n"
         "Respond ONLY with JSON: "
@@ -1236,7 +1281,7 @@ def ask_vlm_verify_held_object(
         timeout=90,
     )
     print(f"[VLM把持確認応答] {content}")
-    return parse_grasp_verification_response(content)
+    return parse_grasp_verification_response(content, allowed_labels=effective_allowed or None)
 
 
 def ask_local_vlm_plan_step(
