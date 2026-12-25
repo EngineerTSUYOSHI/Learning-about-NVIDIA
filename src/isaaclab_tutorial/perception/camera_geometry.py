@@ -106,3 +106,53 @@ def crop_and_annotate_box_image(
     draw.text((8, 236), "BL", fill=(255, 255, 0))
     draw.text((228, 236), "BR", fill=(255, 255, 0))
     return cropped
+
+
+def crop_box_image(
+    rgb_tensor: torch.Tensor,
+    box_local_xy: tuple[float, float],
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    box_shape: str = "square",
+    box_size_x: float = BOX_SIZE,
+    box_size_y: float = BOX_SIZE,
+    box_height: float = BOX_HEIGHT,
+):
+    """俯瞰カメラ画像から対象箱の周辺だけを区切り線・文字なしでクリーンに拡大クロップして PIL 画像を返す。
+
+    箱入れ完了後の色・個数カウント用。黄色ラベル等でボール色誤認が起きないよう注釈は一切描かない。
+    """
+    from PIL import Image
+
+    img_np = rgb_tensor[0, ..., :3].detach().cpu().numpy()
+    if img_np.dtype != "uint8":
+        img_np = (img_np.clip(0.0, 1.0) * 255).astype("uint8")
+    pil_img = Image.fromarray(img_np)
+    w, h = pil_img.size
+
+    depth = max(cam_pos[2] - (0.035 + 0.5 * box_height), 0.1)
+    fov_w_m = depth * (horizontal_aperture / focal_length)
+    px_per_m = w / fov_w_m
+
+    cx = w * 0.5 - (box_local_xy[1] - cam_pos[1]) * px_per_m
+    cy = h * 0.5 - (box_local_xy[0] - cam_pos[0]) * px_per_m
+
+    if box_shape == "rectangle":
+        half_crop_w = max(int(0.5 * box_size_y * 1.45 * px_per_m), 24)
+        half_crop_h = max(int(0.5 * box_size_x * 1.12 * px_per_m), 48)
+        out_size = (200, 384)
+    else:
+        box_span = max(box_size_x, box_size_y)
+        half_crop_w = max(int(0.5 * box_span * 1.30 * px_per_m), 32)
+        half_crop_h = half_crop_w
+        out_size = (320, 320)
+
+    left = max(0, int(cx - half_crop_w))
+    top = max(0, int(cy - half_crop_h))
+    right = min(w, int(cx + half_crop_w))
+    bottom = min(h, int(cy + half_crop_h))
+    if right <= left or bottom <= top:
+        return pil_img.resize(out_size, Image.Resampling.BILINEAR)
+    return pil_img.crop((left, top, right, bottom)).resize(out_size, Image.Resampling.BILINEAR)
+

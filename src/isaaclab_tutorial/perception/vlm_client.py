@@ -15,7 +15,7 @@ import torch
 
 from isaaclab_tutorial.tasks.place_vial.mdp.task import BOX_HEIGHT, BOX_SIZE
 
-from .camera_geometry import crop_and_annotate_box_image
+from .camera_geometry import crop_and_annotate_box_image, crop_box_image
 
 # 俯瞰カメラ画像上の向きに合わせた4スロットのオフセット [m]
 # 画像の上 = +X（ロボット前方）、画像の下 = -X（手前）、画像の左 = +Y（左）、画像の右 = -Y（右）
@@ -945,14 +945,14 @@ _LABEL_ALIAS_MAP: dict[str, tuple[str, ...]] = {
 }
 
 
-def normalize_object_label(raw: str | None, available_categories: list[str] | tuple[str, ...] = ()) -> str | None:
+def normalize_object_label(raw: str | None, available_categories: list[str] | tuple[str, ...] | None = ()) -> str | None:
     """VLM やユーザー応答の色・種別表現をシーンの正規カテゴリキーへ正規化する。"""
     if raw is None:
         return None
     s = str(raw).strip().lower()
     if not s or s in ("null", "none", "any", "anything", "どれでも", "何でも", "なんでも"):
         return None
-    avail_low = {c.lower(): c for c in available_categories}
+    avail_low = {c.lower(): c for c in (available_categories or ())}
     if s in avail_low:
         return avail_low[s]
     # まず候補カテゴリに合致するエイリアスを優先探索
@@ -1189,88 +1189,135 @@ def ask_vlm_parse_instruction_goal(
     )
 
 
-def parse_grasp_verification_response(
+def parse_box_contents_response(
     content: str,
     *,
-    allowed_labels: list[str] | tuple[str, ...] | None = None,
+    known_categories: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, object]:
-    """把持後視覚確認 VLM 応答 JSON をパースし ``holding`` / ``match`` / ``observed`` / ``reason`` を返す。
+    """俯瞰カメラによる箱内個数確認 VLM 応答 JSON をパースし ``counts`` / ``total`` / ``reason`` を返す。
 
-    ``holding`` / ``match`` は ``_parse_bool`` で厳密に解釈（文字列 ``"false"`` や欠落は ``False``）し、
-    ``allowed_labels`` が与えられた場合は ``observed`` が正規化後に許可集合と矛盾していないかも照合する。
+    ``{"counts": {"red": 2, "blue": 1}, "total": 3, "reason": "..."}`` 形式と
+    ``{"items": [{"label": "red", "count": 2}], ...}`` 形式の両方を受け付ける。
     """
     json_match = re.search(r"\{.*\}", content, re.DOTALL)
     if not json_match:
-        raise ValueError(f"把持確認VLM応答からJSONを取得できませんでした: {content!r}")
+        raise ValueError(f"箱内個数確認VLM応答からJSONを取得できませんでした: {content!r}")
     data = json.loads(json_match.group(0))
-    holding = _parse_bool(data.get("holding"), default=False)
-    raw_match = _parse_bool(data.get("match"), default=False)
-    observed = str(data.get("observed", "unknown")).strip() or "unknown"
-    reason = str(data.get("reason", "")).strip() or "理由未記載"
-    match = raw_match and holding
+    if not isinstance(data, dict):
+        raise ValueError(f"箱内個数確認VLM応答のJSONルートがオブジェクトではありません: {content!r}")
+    if "counts" not in data and "items" not in data and "total" not in data:
+        raise ValueError(f"箱内個数確認VLM応答に counts / items / total のいずれもありません: {content!r}")
 
-    if match and allowed_labels:
-        allowed_norm = [c.strip().lower() for c in allowed_labels if c and str(c).strip()]
-        if allowed_norm:
-            obs_norm = normalize_object_label(observed, allowed_norm)
-            if obs_norm is not None and obs_norm != "unknown" and obs_norm not in allowed_norm:
-                match = False
-                reason = f"観察された対象 '{observed}' ({obs_norm}) が許可対象 {allowed_norm} と一致しません（{reason}）"
+    known_list = [str(c).strip().lower() for c in (known_categories or []) if c and str(c).strip()]
+    counts: dict[str, int] = {}
+    _IGNORE_KEYS = {"", "none", "null", "empty", "total", "all", "any"}
 
+    def _add_entry(raw_label: object, raw_cnt: object) -> None:
+        if raw_label is None or isinstance(raw_cnt, bool):
+            return
+        try:
+            cnt = int(raw_cnt)
+        except (TypeError, ValueError):
+            return
+        if cnt <= 0:
+            return
+        raw_s = str(raw_label).strip()
+        if raw_s.lower() in _IGNORE_KEYS:
+            return
+        norm = normalize_object_label(raw_s, known_list or None)
+        key = norm if norm else raw_s.lower()
+        if key in _IGNORE_KEYS:
+            return
+        counts[key] = counts.get(key, 0) + cnt
+
+    raw_counts = data.get("counts")
+    if isinstance(raw_counts, dict):
+        for k, v in raw_counts.items():
+            _add_entry(k, v)
+
+    raw_items = data.get("items")
+    if isinstance(raw_items, list) and not counts:
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            lbl = item.get("label") or item.get("color") or item.get("part") or item.get("category")
+            _add_entry(lbl, item.get("count", 0))
+
+    total = sum(counts.values())
+    if total == 0 and isinstance(data.get("total"), (int, float)) and not isinstance(data.get("total"), bool):
+        raw_total = int(data["total"])
+        if raw_total > 0:
+            counts["object"] = raw_total
+            total = raw_total
+
+    reason = str(data.get("reason", "")).strip() or "確認完了"
     return {
-        "holding": holding,
-        "match": match,
-        "observed": observed,
+        "counts": counts,
+        "total": total,
         "reason": reason,
     }
 
 
-def ask_vlm_verify_held_object(
+def ask_vlm_count_objects_in_box(
+    rgb_tensor: torch.Tensor,
     *,
-    expected_label: str | None = None,
-    allowed_labels: list[str] | tuple[str, ...] | None = None,
-    wrist_rgb_tensor: torch.Tensor | None = None,
-    overhead_rgb_tensor: torch.Tensor | None = None,
+    box_id: str,
+    box_local_xy: tuple[float, float] | None = None,
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    box_shape: str = "square",
+    box_size_x: float = BOX_SIZE,
+    box_size_y: float = BOX_SIZE,
+    box_height: float = BOX_HEIGHT,
+    known_categories: list[str] | tuple[str, ...] | None = None,
     vlm_url: str = DEFAULT_OLLAMA_URL,
     vlm_model: str = "gemma4:12b",
     vlm_provider: str | None = None,
 ) -> dict[str, object]:
-    """把持・持ち上げ直後のカメラ画像（手首カメラ優先＋俯瞰カメラ）を VLM に送り、期待対象を掴んでいるか視覚確認する（実機想定・案B）。"""
+    """箱入れ・ホーム退避後の俯瞰カメラ画像から、対象箱の中に入っている物体の色・種別別個数を VLM で数える。"""
     images: list[str] = []
-    cam_desc_parts: list[str] = []
-    if wrist_rgb_tensor is not None:
-        wb64, _, _ = _encode_rgb_tensor_png_b64(wrist_rgb_tensor)
-        images.append(wb64)
-        cam_desc_parts.append(f"Image {len(images)} is the wrist/gripper close-up camera showing what is held between the jaws")
-    if overhead_rgb_tensor is not None:
-        ob64, _, _ = _encode_rgb_tensor_png_b64(overhead_rgb_tensor)
-        images.append(ob64)
-        cam_desc_parts.append(f"Image {len(images)} is the top-down overhead camera showing the lifted arm and table")
-    if not images:
-        raise ValueError("把持確認用のカメラ画像がありません（wrist_rgb_tensor または overhead_rgb_tensor が必要です）。")
+    if box_local_xy is not None:
+        cropped_pil = crop_box_image(
+            rgb_tensor,
+            box_local_xy=box_local_xy,
+            cam_pos=cam_pos,
+            focal_length=focal_length,
+            horizontal_aperture=horizontal_aperture,
+            box_shape=box_shape,
+            box_size_x=box_size_x,
+            box_size_y=box_size_y,
+            box_height=box_height,
+        )
+        buf = io.BytesIO()
+        cropped_pil.save(buf, format="PNG")
+        images.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+    overhead_b64, _, _ = _encode_rgb_tensor_png_b64(rgb_tensor)
+    images.append(overhead_b64)
 
-    effective_allowed: list[str] = []
-    if expected_label:
-        effective_allowed = [str(expected_label).strip().lower()]
-        expected_desc = f'Expected grasped object (color/type): "{expected_label}".'
-    elif allowed_labels:
-        effective_allowed = [str(x).strip().lower() for x in allowed_labels if x and str(x).strip()]
-        expected_desc = f"Expected grasped object MUST be one of these needed colors/types: {effective_allowed}."
-    else:
-        expected_desc = "Verify that the gripper is firmly holding a target object (not empty)."
-
+    known_list = sorted({str(c).strip().lower() for c in (known_categories or []) if c and str(c).strip()})
+    cat_hint = (
+        f"Use ONLY these category labels as keys in counts when applicable: {known_list}.\n"
+        if known_list
+        else 'Use simple lowercase English color or part names as keys (e.g., "red", "blue", "yellow", "bolt", "nut").\n'
+    )
+    img_desc = (
+        f"Image 1 is a zoomed-in top-down crop of target box '{box_id}' (primary image to count from). "
+        f"Image 2 is the full overhead camera view of the worktable for reference."
+        if box_local_xy is not None
+        else f"The image is a top-down overhead camera view of the worktable containing target box '{box_id}'."
+    )
     prompt = (
-        "The robot arm just finished grasping and lifting an object BEFORE transporting it to the box.\n"
-        + "; ".join(cam_desc_parts)
-        + ".\n"
-        f"{expected_desc}\n"
-        "Carefully inspect what is currently held inside the gripper jaws (NOT objects still resting on the table):\n"
-        "1. Is the gripper actually holding an object? (holding: true or false as JSON boolean)\n"
-        "2. Does the color/shape/part type of the held object STRICTLY match the expected object? (match: true or false as JSON boolean)\n"
-        "   - Be strict about color (e.g., red vs yellow vs blue) and part type (bolt vs nut vs peg).\n"
-        "   - If the held object is a DIFFERENT color/type or empty, set match=false.\n"
+        "The robot arm has returned to home position after placing an object. "
+        f"{img_desc}\n"
+        f"Count EVERY object currently INSIDE the walls of box '{box_id}', grouped by color/type.\n"
+        "Strict rules:\n"
+        "1. Count ONLY objects resting INSIDE the box walls. NEVER count objects outside the box on the table.\n"
+        "2. Distinguish colors carefully (e.g., red vs blue vs yellow) and part types (e.g., bolt vs nut vs peg).\n"
+        "3. If the box is empty, return {\"counts\": {}, \"total\": 0, \"reason\": \"空\"}.\n"
+        f"4. {cat_hint}"
         "Respond ONLY with JSON: "
-        '{"holding": true | false, "match": true | false, "observed": "<color/part name>", "reason": "<short Japanese explanation>"}'
+        '{"counts": {"<label>": <integer count>, ...}, "total": <integer>, "reason": "<short Japanese summary>"}'
     )
     content = post_vlm_chat(
         prompt,
@@ -1280,8 +1327,8 @@ def ask_vlm_verify_held_object(
         vlm_provider=vlm_provider,
         timeout=90,
     )
-    print(f"[VLM把持確認応答] {content}")
-    return parse_grasp_verification_response(content, allowed_labels=effective_allowed or None)
+    print(f"[VLM箱内確認応答 ({box_id})] {content}")
+    return parse_box_contents_response(content, known_categories=known_list or None)
 
 
 def ask_local_vlm_plan_step(

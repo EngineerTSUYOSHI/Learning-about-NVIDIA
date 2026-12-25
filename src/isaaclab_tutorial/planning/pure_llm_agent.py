@@ -5,8 +5,8 @@
 
 強化ポイント:
   - 開始時の指示バリデーション＋色・種別別目標個数の独立管理（``GoalTracker``）
-  - ``rl_pick`` / ``pick_and_place_rl`` 後の手首＋俯瞰カメラ VLM 視覚確認（実機想定・案B）と誤把持時の机上戻し
-  - 満杯ガード・未把持ガード・連続エラー即打ち切り
+  - ``place_in_box`` / ``pick_and_place_rl`` 後のホーム退避＋俯瞰カメラによる箱内個数 VLM 視覚確認
+  - 満杯ガード・未把持ガード・対象箱一致ガード・連続エラー即打ち切り
   - リトライ／ターン上限・VLM エラー時の ``on_limit_reached`` 継続判断コールバック
 """
 
@@ -23,14 +23,13 @@ from typing import Any
 from isaaclab_tutorial.perception import (
     SLOT_OFFSETS,
     SLOT_OFFSETS_BY_SHAPE,
+    ask_vlm_count_objects_in_box,
     ask_vlm_parse_instruction_goal,
-    ask_vlm_verify_held_object,
     get_overhead_camera_params,
-    normalize_object_label,
     post_vlm_messages,
     post_vlm_tool_turn,
 )
-from isaaclab_tutorial.tasks.place_vial.mdp.task import discover_scene_boxes
+from isaaclab_tutorial.tasks.place_vial.mdp.task import BOX_HEIGHT, BOX_SIZE, discover_scene_boxes
 
 from .goal_tracker import GoalTracker
 from .skills import RobotSkills, SkillStatus
@@ -296,7 +295,7 @@ class PureLLMToolAgent:
         use_native_tools: bool = True,
         max_image_turns: int = 1,
         validate_goal_with_vlm: bool = True,
-        verify_grasp_with_vlm: bool = True,
+        verify_box_with_vlm: bool = True,
         max_consecutive_errors: int = 2,
         on_limit_reached: Callable[[dict[str, Any]], str] | None = None,
     ) -> None:
@@ -310,7 +309,7 @@ class PureLLMToolAgent:
         self.use_native_tools = use_native_tools
         self.max_image_turns = max_image_turns
         self.validate_goal_with_vlm = validate_goal_with_vlm
-        self.verify_grasp_with_vlm = verify_grasp_with_vlm
+        self.verify_box_with_vlm = verify_box_with_vlm
         self.max_consecutive_errors = max(1, int(max_consecutive_errors))
         self.on_limit_reached = on_limit_reached
 
@@ -667,43 +666,64 @@ class PureLLMToolAgent:
         )
         return str(choice or "abort").strip().lower()
 
-    def _verify_and_handle_wrong_grasp(
+    def _count_box_objects_visually(
         self,
-        expected_label: str | None,
-        target_xy: tuple[float, float],
-        allowed_labels: list[str] | None = None,
-    ) -> tuple[bool, dict[str, object]]:
-        """把持直後の VLM 視覚確認（実機想定・案B）。不一致なら箱へ運ばず机上へ戻す。"""
-        if self.mock_vlm or not self.verify_grasp_with_vlm:
-            return True, {"skipped": True}
-        observe_wrist = getattr(self.skills, "observe_wrist", None)
-        wrist_rgb = observe_wrist() if callable(observe_wrist) else None
-        overhead_rgb = self.skills.observe()
-        expected_desc = expected_label or (", ".join(allowed_labels) if allowed_labels else "requested object")
-        verify = ask_vlm_verify_held_object(
-            expected_label=expected_label,
-            allowed_labels=allowed_labels,
-            wrist_rgb_tensor=wrist_rgb,
-            overhead_rgb_tensor=overhead_rgb,
+        rgb: Any,
+        target_box: str,
+        goal: GoalTracker,
+    ) -> dict[str, object]:
+        """投入・ホーム退避後の俯瞰カメラ画像（＋箱クロップ）から VLM で箱内の色・種別別個数を数える。"""
+        env = self.skills.raw_env
+        cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
+        box_local_xy: tuple[float, float] | None = None
+        box_shape = "square"
+        box_size_x = BOX_SIZE
+        box_size_y = BOX_SIZE
+        box_height = BOX_HEIGHT
+        try:
+            scene = env.scene
+            if target_box in scene:
+                ent = scene[target_box]
+                origins = scene.env_origins[0]
+                pos = ent.data.root_pos_w.torch[0] - origins
+                box_local_xy = (float(pos[0]), float(pos[1]))
+                spawn = getattr(getattr(ent, "cfg", None), "spawn", None)
+                if spawn is not None:
+                    box_shape = str(getattr(spawn, "shape", "square"))
+                    base_sz = float(getattr(spawn, "size", BOX_SIZE))
+                    box_size_x = float(getattr(spawn, "size_x", None) or base_sz)
+                    box_size_y = float(getattr(spawn, "size_y", None) or base_sz)
+                    box_height = float(getattr(spawn, "height", BOX_HEIGHT))
+        except Exception:
+            box_local_xy = None
+
+        known_cats = sorted(
+            {
+                str(c).strip().lower()
+                for c in (
+                    list(self._safe_inventory_outside().keys())
+                    + list((self._safe_counts_in_box(target_box) or {}).keys())
+                    + list(goal.target_counts.keys())
+                )
+                if c and str(c).strip()
+            }
+        )
+        return ask_vlm_count_objects_in_box(
+            rgb,
+            box_id=target_box,
+            box_local_xy=box_local_xy,
+            cam_pos=cam_pos,
+            focal_length=focal_length,
+            horizontal_aperture=horizontal_aperture,
+            box_shape=box_shape,
+            box_size_x=box_size_x,
+            box_size_y=box_size_y,
+            box_height=box_height,
+            known_categories=known_cats or None,
             vlm_url=self.vlm_url,
             vlm_model=self.vlm_model,
             vlm_provider=self.vlm_provider,
         )
-        if verify["match"]:
-            print(f"[ToolAgent 把持確認 OK] 期待={expected_desc}, 視覚確認={verify.get('observed')} ({verify.get('reason')})")
-            return True, verify
-        print(
-            f"[ToolAgent 把持確認 NG] 期待={expected_desc}, 実際={verify.get('observed')} ({verify.get('reason')}) "
-            "-> 箱へ入れず机上へ戻します"
-        )
-        release_fn = getattr(self.skills, "release_at_table", None)
-        if callable(release_fn):
-            rel_st = release_fn(target_xy)
-            if not rel_st.ok and rel_st.reason == "sim_stopped":
-                return False, {**verify, "sim_stopped": True}
-        else:
-            self.skills.go_home()
-        return False, verify
 
     def run_instruction(self, instruction: str) -> PureLLMAgentResult:
         """自然文指示を統一 Function-Calling ループで実行する。"""
@@ -713,6 +733,7 @@ class PureLLMToolAgent:
         last_picked_object: str | None = None
         consecutive_errors = 0
         done_pushbacks = 0
+        latest_visual_box_counts: dict[str, int] | None = None
         env = self.skills.raw_env
         origins = env.scene.env_origins[0]
         mode_tag = "ToolAgent+RL" if self.enable_rl_tools else "PureLLM"
@@ -776,6 +797,11 @@ class PureLLMToolAgent:
             )
             print(f"[{mode_tag} 目標確定] box={goal.target_box} {goal.format_progress_text(self._safe_counts_in_box(goal.target_box))}")
 
+        def _current_box_counts(box_name: str | None) -> dict[str, int] | None:
+            if not self.mock_vlm and self.verify_box_with_vlm and latest_visual_box_counts is not None:
+                return dict(latest_visual_box_counts)
+            return self._safe_counts_in_box(box_name)
+
         cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
         conversation: list[dict[str, object]] = []
         last_turn_results: list[dict[str, Any]] = []
@@ -837,7 +863,7 @@ class PureLLMToolAgent:
                 bp = env.scene[bname].data.root_pos_w.torch[0] - origins
                 box_info.append(f"{bname}@(x={float(bp[0]):.2f},y={float(bp[1]):.2f})")
 
-            progress_text = goal.format_progress_text(self._safe_counts_in_box(goal.target_box))
+            progress_text = goal.format_progress_text(_current_box_counts(goal.target_box))
 
             if self.mock_vlm:
                 decision = self._mock_decide(turn)
@@ -910,6 +936,81 @@ class PureLLMToolAgent:
             print(f"[{mode_tag} 思考 turn={turn}] {decision.get('thought', '')}")
             last_turn_results = []
             turn_had_vlm_error = False
+
+            def _finalize_placement(place_st: SkillStatus, target_obj: str, box_id: str) -> SkillStatus:
+                nonlocal completed_placements, last_picked_object, latest_visual_box_counts
+                nonlocal turn_had_vlm_error, consecutive_errors
+
+                eval_box = goal.target_box or box_id
+                in_box = self.skills.is_object_in_box(target_obj, box_id)
+                cat = self._safe_object_category(target_obj)
+                last_picked_object = None
+                home_after = self.skills.go_home()
+                if not home_after.ok:
+                    return SkillStatus(ok=False, reason=home_after.reason, steps=place_st.steps)
+
+                if not self.mock_vlm and self.verify_box_with_vlm:
+                    rgb_after = self.skills.observe()
+                    prev_total = (
+                        sum(latest_visual_box_counts.values())
+                        if latest_visual_box_counts is not None
+                        else sum(goal.baseline_counts.values())
+                    )
+                    try:
+                        box_check = self._count_box_objects_visually(rgb_after, eval_box, goal)
+                    except Exception as err:
+                        turn_had_vlm_error = True
+                        consecutive_errors += 1
+                        return SkillStatus(
+                            ok=False,
+                            reason="box_verify_vlm_error",
+                            steps=place_st.steps,
+                            details={"box_id": box_id, "error": str(err)},
+                        )
+                    visual_counts: dict[str, int] = dict(box_check["counts"])  # type: ignore[arg-type]
+                    visual_total = int(box_check["total"])  # type: ignore[arg-type]
+                    latest_visual_box_counts = visual_counts
+                    placed_detected = (visual_total > prev_total) or in_box
+                    if placed_detected:
+                        completed_placements += 1
+                        if not goal.target_box or box_id == goal.target_box:
+                            goal.record_placement(cat)
+                    else:
+                        place_st.ok = False
+                        place_st.reason = "not_verified_in_box"
+                    ev_now = goal.evaluate(visual_counts)
+                    prog_now = goal.format_progress_text(visual_counts)
+                    print(f"[{mode_tag} 箱内確認] box={eval_box} counts={visual_counts} | {prog_now}")
+                    place_st.details = {
+                        **place_st.details,
+                        "box_id": box_id,
+                        "object": target_obj,
+                        "category": cat,
+                        "verified_in_box": placed_detected,
+                        "completed_placements": completed_placements,
+                        "box_visual_check": box_check,
+                        "goal_progress": prog_now,
+                        "goal_satisfied": bool(ev_now["satisfied"]),
+                    }
+                    return place_st
+
+                if in_box:
+                    completed_placements += 1
+                    if not goal.target_box or box_id == goal.target_box:
+                        goal.record_placement(cat)
+                else:
+                    place_st.ok = False
+                    place_st.reason = "not_verified_in_box"
+                place_st.details = {
+                    **place_st.details,
+                    "box_id": box_id,
+                    "object": target_obj,
+                    "category": cat,
+                    "verified_in_box": in_box,
+                    "completed_placements": completed_placements,
+                }
+                return place_st
+
             for call in decision["calls"]:
                 tool = call["tool"]
                 args = call.get("args") or {}
@@ -925,7 +1026,7 @@ class PureLLMToolAgent:
                     reason = str(args.get("reason", decision.get("thought") or default_reason))
 
                     if final_status == "done" and goal.has_structured_goal:
-                        ev = goal.evaluate(self._safe_counts_in_box(goal.target_box))
+                        ev = goal.evaluate(_current_box_counts(goal.target_box))
                         if not ev["satisfied"]:
                             if done_pushbacks < 1 and self.skills.list_remaining_objects_outside_boxes():
                                 done_pushbacks += 1
@@ -967,46 +1068,7 @@ class PureLLMToolAgent:
                     )
                     st = self.skills.pick((tx, ty))
                     if st.ok:
-                        counts_now = self._safe_counts_in_box(goal.target_box)
-                        avail_cats = list(self._safe_inventory_outside().keys()) + list(goal.target_counts.keys())
-                        raw_exp = args.get("expected_label") or goal.next_needed_label(counts_now)
-                        exp_label = normalize_object_label(str(raw_exp), avail_cats) if raw_exp else None
-                        allowed_labels = [exp_label] if exp_label else goal.needed_labels(counts_now)
-                        try:
-                            v_ok, v_info = self._verify_and_handle_wrong_grasp(
-                                exp_label,
-                                (tx, ty),
-                                allowed_labels=allowed_labels or None,
-                            )
-                        except Exception as err:
-                            release_fn = getattr(self.skills, "release_at_table", None)
-                            if callable(release_fn):
-                                release_fn((tx, ty))
-                            st = SkillStatus(ok=False, reason="grasp_verify_vlm_error", steps=st.steps, details={"error": str(err)})
-                            last_picked_object = None
-                            turn_had_vlm_error = True
-                            consecutive_errors += 1
-                        else:
-                            if v_info.get("sim_stopped"):
-                                return PureLLMAgentResult(
-                                    status="stopped",
-                                    reason="sim_stopped",
-                                    turns=turn,
-                                    tool_calls=total_tool_calls,
-                                    completed_placements=completed_placements,
-                                    history=history,
-                                )
-                            if not v_ok:
-                                st = SkillStatus(
-                                    ok=False,
-                                    reason="wrong_object_grasped",
-                                    steps=st.steps,
-                                    details={"expected": exp_label or allowed_labels, **v_info},
-                                )
-                                last_picked_object = None
-                            else:
-                                last_picked_object = str(st.details.get("object", "ball"))
-                                st.details = {**st.details, "grasp_verify": v_info}
+                        last_picked_object = str(st.details.get("object", "ball"))
                 elif tool == "place_in_box" and self.enable_rl_tools:
                     box_id = self._resolve_box_id(args.get("box_id") or args.get("target_box"))
                     hold_fn = getattr(self.skills, "is_holding_any_object", None)
@@ -1026,25 +1088,7 @@ class PureLLMToolAgent:
                         st = self.skills.place(box_id, slot_offset)
                         if st.ok:
                             target_obj = last_picked_object or "ball"
-                            in_box = self.skills.is_object_in_box(target_obj, box_id)
-                            cat = self._safe_object_category(target_obj)
-                            if in_box:
-                                completed_placements += 1
-                                if not goal.target_box or box_id == goal.target_box:
-                                    goal.record_placement(cat)
-                            else:
-                                st.ok = False
-                                st.reason = "not_verified_in_box"
-                            st.details = {
-                                **st.details,
-                                "box_id": box_id,
-                                "object": target_obj,
-                                "category": cat,
-                                "verified_in_box": in_box,
-                                "completed_placements": completed_placements,
-                            }
-                            last_picked_object = None
-                            self.skills.go_home()
+                            st = _finalize_placement(st, target_obj, box_id)
                 elif tool == "pick_and_place_rl" and self.enable_rl_tools:
                     box_id = self._resolve_box_id(args.get("box_id") or args.get("target_box"))
                     if goal.target_box and box_id != goal.target_box:
@@ -1073,75 +1117,16 @@ class PureLLMToolAgent:
                             if st.reason != "sim_stopped":
                                 self.skills.go_home()
                         else:
-                            eval_box = goal.target_box or box_id
-                            counts_now = self._safe_counts_in_box(eval_box)
-                            avail_cats = list(self._safe_inventory_outside().keys()) + list(goal.target_counts.keys())
-                            raw_exp = args.get("expected_label") or goal.next_needed_label(counts_now)
-                            exp_label = normalize_object_label(str(raw_exp), avail_cats) if raw_exp else None
-                            allowed_labels = [exp_label] if exp_label else goal.needed_labels(counts_now)
-                            try:
-                                v_ok, v_info = self._verify_and_handle_wrong_grasp(
-                                    exp_label,
-                                    (tx, ty),
-                                    allowed_labels=allowed_labels or None,
-                                )
-                            except Exception as err:
-                                release_fn = getattr(self.skills, "release_at_table", None)
-                                if callable(release_fn):
-                                    release_fn((tx, ty))
-                                st = SkillStatus(ok=False, reason="grasp_verify_vlm_error", steps=pick_st.steps, details={"error": str(err)})
-                                self.skills.go_home()
-                                turn_had_vlm_error = True
-                                consecutive_errors += 1
-                            else:
-                                if v_info.get("sim_stopped"):
-                                    return PureLLMAgentResult(
-                                        status="stopped",
-                                        reason="sim_stopped",
-                                        turns=turn,
-                                        tool_calls=total_tool_calls,
-                                        completed_placements=completed_placements,
-                                        history=history,
-                                    )
-                                if not v_ok:
-                                    st = SkillStatus(
-                                        ok=False,
-                                        reason="wrong_object_grasped",
-                                        steps=pick_st.steps,
-                                        details={"expected": exp_label or allowed_labels, **v_info},
-                                    )
+                            picked_obj = str(pick_st.details.get("object", "ball"))
+                            last_picked_object = picked_obj
+                            slot_offset = self._resolve_slot_offset(box_id)
+                            place_st = self.skills.place(box_id, slot_offset)
+                            if not place_st.ok:
+                                st = place_st
+                                if st.reason != "sim_stopped":
                                     self.skills.go_home()
-                                else:
-                                    picked_obj = str(pick_st.details.get("object", "ball"))
-                                    last_picked_object = picked_obj
-                                    slot_offset = self._resolve_slot_offset(box_id)
-                                    place_st = self.skills.place(box_id, slot_offset)
-                                    if not place_st.ok:
-                                        st = place_st
-                                        if st.reason != "sim_stopped":
-                                            self.skills.go_home()
-                                    else:
-                                        in_box = self.skills.is_object_in_box(picked_obj, box_id)
-                                        cat = self._safe_object_category(picked_obj)
-                                        if in_box:
-                                            completed_placements += 1
-                                            if not goal.target_box or box_id == goal.target_box:
-                                                goal.record_placement(cat)
-                                        else:
-                                            place_st.ok = False
-                                            place_st.reason = "not_verified_in_box"
-                                        place_st.details = {
-                                            **place_st.details,
-                                            "box_id": box_id,
-                                            "object": picked_obj,
-                                            "category": cat,
-                                            "verified_in_box": in_box,
-                                            "completed_placements": completed_placements,
-                                            "grasp_verify": v_info,
-                                        }
-                                        st = place_st
-                                        last_picked_object = None
-                                        self.skills.go_home()
+                            else:
+                                st = _finalize_placement(place_st, picked_obj, box_id)
                 elif tool == "move_eef":
                     st = self.skills.move_eef(float(args["x"]), float(args["y"]), float(args["z"]))
                 elif tool == "move_eef_delta":
@@ -1185,8 +1170,8 @@ class PureLLMToolAgent:
                         completed_placements=completed_placements,
                         history=history,
                     )
-                if st.reason == "grasp_verify_vlm_error" and consecutive_errors >= self.max_consecutive_errors:
-                    msg = f"把持後視覚確認の VLM エラーが {consecutive_errors} 回連続したため中断しました: {st.details.get('error', '')}"
+                if st.reason == "box_verify_vlm_error" and consecutive_errors >= self.max_consecutive_errors:
+                    msg = f"投入後の俯瞰箱内確認で VLM エラーが {consecutive_errors} 回連続したため中断しました: {st.details.get('error', '')}"
                     print(f"[{mode_tag} エラー] {msg}")
                     choice = self._ask_limit_action(
                         kind="vlm_error", reason=msg, turns=turn, completed=completed_placements, goal=goal
@@ -1224,7 +1209,6 @@ class PureLLMToolAgent:
 
             if not turn_had_vlm_error:
                 consecutive_errors = 0
-
 
 
 UnifiedToolAgent = PureLLMToolAgent

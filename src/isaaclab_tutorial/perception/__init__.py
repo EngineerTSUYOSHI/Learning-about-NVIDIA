@@ -1,6 +1,6 @@
 """知覚ドメイン（カメラ幾何・VLMクライアント）。"""
 
-from .camera_geometry import crop_and_annotate_box_image, get_overhead_camera_params
+from .camera_geometry import crop_and_annotate_box_image, crop_box_image, get_overhead_camera_params
 from .vlm_client import (
     BOX_COLOR_LABELS_JA,
     SLOT_OFFSETS,
@@ -10,11 +10,11 @@ from .vlm_client import (
     ask_local_vlm_empty_slot,
     ask_local_vlm_plan_step,
     ask_local_vlm_target_box,
+    ask_vlm_count_objects_in_box,
     ask_vlm_parse_instruction_goal,
-    ask_vlm_verify_held_object,
     normalize_object_label,
+    parse_box_contents_response,
     parse_empty_slot_response,
-    parse_grasp_verification_response,
     parse_instruction_goal_response,
     parse_plan_step_response,
     post_vlm_chat,
@@ -33,13 +33,14 @@ __all__ = [
     "ask_local_vlm_empty_slot",
     "ask_local_vlm_plan_step",
     "ask_local_vlm_target_box",
+    "ask_vlm_count_objects_in_box",
     "ask_vlm_parse_instruction_goal",
-    "ask_vlm_verify_held_object",
     "crop_and_annotate_box_image",
+    "crop_box_image",
     "get_overhead_camera_params",
     "normalize_object_label",
+    "parse_box_contents_response",
     "parse_empty_slot_response",
-    "parse_grasp_verification_response",
     "parse_instruction_goal_response",
     "parse_plan_step_response",
     "post_vlm_chat",

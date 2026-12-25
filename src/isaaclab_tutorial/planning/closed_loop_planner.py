@@ -3,8 +3,8 @@
 1. 開始時に VLM で指示の実行可否と色・種別ごとの目標個数（``GoalTracker``）を確定（意味不明・不可能指示は即 reject）
 2. ``go_home()`` → ``observe()`` + ``observe_wrist()`` で机上全体と手首カメラを撮影
 3. VLM が色・種別ごとの進捗を踏まえ「次に掴む対象（位置・期待ラベル）・投入先の箱・完了/拒否」を判断（モック自動フォールバックなし）
-4. ``pick(target_xy)`` → 持ち上げ直後に手首＋俯瞰カメラで VLM 視覚確認（案B）を実施し、誤把持なら箱へ入れず ``release_at_table()`` で戻して再試行
-5. ``place(target_box, slot_offset)`` → 物理座標で箱内の色・種別別個数を独立照合し、全目標を達成した場合のみ完了
+4. ``pick(target_xy)`` → ``place(target_box, slot_offset)`` → ``go_home()``（アーム退避）
+5. ホーム退避後の遮蔽がない俯瞰カメラ画像から VLM で箱内の色・種別別個数を確認し、全目標を達成した場合のみ完了
 6. リトライ上限・連続 VLM エラー到達時は ``on_limit_reached`` コールバックで継続／再指示／終了のユーザー判断に対応
 """
 
@@ -19,13 +19,12 @@ from isaaclab_tutorial.perception import (
     SLOT_OFFSETS_BY_SHAPE,
     ask_local_vlm_empty_slot,
     ask_local_vlm_plan_step,
+    ask_vlm_count_objects_in_box,
     ask_vlm_parse_instruction_goal,
-    ask_vlm_verify_held_object,
     get_overhead_camera_params,
-    normalize_object_label,
     resolve_target_box_color,
 )
-from isaaclab_tutorial.tasks.place_vial.mdp.task import discover_scene_boxes
+from isaaclab_tutorial.tasks.place_vial.mdp.task import BOX_HEIGHT, BOX_SIZE, discover_scene_boxes
 
 from .goal_tracker import GoalTracker
 from .skills import RobotSkills
@@ -44,7 +43,7 @@ class PlannerResult:
 
 
 class ClosedLoopVLMPlanner:
-    """VLM 状況判断・原子スキル実行・把持後視覚確認・失敗時リカバリを統合するクローズドループ実行器。"""
+    """VLM 状況判断・原子スキル実行・投入後の俯瞰箱内確認・失敗時リカバリを統合するクローズドループ実行器。"""
 
     def __init__(
         self,
@@ -58,7 +57,7 @@ class ClosedLoopVLMPlanner:
         max_placements: int = 4,
         simulate_drop_once: bool = False,
         validate_goal_with_vlm: bool = True,
-        verify_grasp_with_vlm: bool = True,
+        verify_box_with_vlm: bool = True,
         max_consecutive_vlm_errors: int = 2,
         on_limit_reached: Callable[[dict[str, Any]], str] | None = None,
     ) -> None:
@@ -71,7 +70,7 @@ class ClosedLoopVLMPlanner:
         self.max_placements = max_placements
         self._simulate_drop_remaining = simulate_drop_once
         self.validate_goal_with_vlm = validate_goal_with_vlm
-        self.verify_grasp_with_vlm = verify_grasp_with_vlm
+        self.verify_box_with_vlm = verify_box_with_vlm
         self.max_consecutive_vlm_errors = max(1, int(max_consecutive_vlm_errors))
         self.on_limit_reached = on_limit_reached
 
@@ -335,27 +334,67 @@ class ClosedLoopVLMPlanner:
         )
         return str(choice or "abort").strip().lower()
 
-    def _verify_grasped_object_visually(
+    def _count_box_objects_visually(
         self,
-        expected_label: str | None = None,
-        allowed_labels: list[str] | None = None,
+        rgb: Any,
+        target_box: str,
+        goal: GoalTracker,
     ) -> dict[str, object]:
-        """持ち上げ直後に手首カメラ＋俯瞰カメラで VLM 視覚確認を行う（実機想定・案B）。"""
-        observe_wrist = getattr(self.skills, "observe_wrist", None)
-        wrist_rgb = observe_wrist() if callable(observe_wrist) else None
-        overhead_rgb = self.skills.observe()
-        return ask_vlm_verify_held_object(
-            expected_label=expected_label,
-            allowed_labels=allowed_labels,
-            wrist_rgb_tensor=wrist_rgb,
-            overhead_rgb_tensor=overhead_rgb,
+        """投入・ホーム退避後の俯瞰カメラ画像（＋箱クロップ）から VLM で箱内の色・種別別個数を数える。"""
+        env = self.skills.raw_env
+        cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
+        box_local_xy: tuple[float, float] | None = None
+        box_shape = "square"
+        box_size_x = BOX_SIZE
+        box_size_y = BOX_SIZE
+        box_height = BOX_HEIGHT
+        try:
+            scene = env.scene
+            if target_box in scene:
+                ent = scene[target_box]
+                origins = scene.env_origins[0]
+                pos = ent.data.root_pos_w.torch[0] - origins
+                box_local_xy = (float(pos[0]), float(pos[1]))
+                spawn = getattr(getattr(ent, "cfg", None), "spawn", None)
+                if spawn is not None:
+                    box_shape = str(getattr(spawn, "shape", "square"))
+                    base_sz = float(getattr(spawn, "size", BOX_SIZE))
+                    box_size_x = float(getattr(spawn, "size_x", None) or base_sz)
+                    box_size_y = float(getattr(spawn, "size_y", None) or base_sz)
+                    box_height = float(getattr(spawn, "height", BOX_HEIGHT))
+        except Exception:
+            box_local_xy = None
+
+        known_cats = sorted(
+            {
+                str(c).strip().lower()
+                for c in (
+                    list(self._safe_inventory_outside().keys())
+                    + list((self._safe_counts_in_box(target_box) or {}).keys())
+                    + list(goal.target_counts.keys())
+                )
+                if c and str(c).strip()
+            }
+        )
+        return ask_vlm_count_objects_in_box(
+            rgb,
+            box_id=target_box,
+            box_local_xy=box_local_xy,
+            cam_pos=cam_pos,
+            focal_length=focal_length,
+            horizontal_aperture=horizontal_aperture,
+            box_shape=box_shape,
+            box_size_x=box_size_x,
+            box_size_y=box_size_y,
+            box_height=box_height,
+            known_categories=known_cats or None,
             vlm_url=self.vlm_url,
             vlm_model=self.vlm_model,
             vlm_provider=self.vlm_provider,
         )
 
     def _release_wrong_object(self, target_xy: tuple[float, float]) -> bool:
-        """誤把持と判定された物体を箱へ運ばず机上へ戻して解放する。"""
+        """スロット判定失敗時等に、把持中の物体を箱へ運ばず机上へ戻して解放する。"""
         release_fn = getattr(self.skills, "release_at_table", None)
         if callable(release_fn):
             st = release_fn(target_xy)
@@ -366,7 +405,7 @@ class ClosedLoopVLMPlanner:
         return home_st.ok
 
     def run_instruction(self, instruction: str) -> PlannerResult:
-        """ユーザー指示をクローズドループで計画・実行・把持確認・リカバリ・完了確認する。"""
+        """ユーザー指示をクローズドループで計画・実行・投入後の俯瞰箱内確認・リカバリ・完了確認する。"""
         retries = 0
         retry_budget = max(0, int(self.max_retries))
         completed = 0
@@ -377,6 +416,7 @@ class ClosedLoopVLMPlanner:
         history: list[dict[str, Any]] = []
         conversation: list[dict[str, object]] = []
         last_feedback: str | None = None
+        latest_visual_box_counts: dict[str, int] | None = None
 
         available_boxes = self._collect_available_boxes()
         scene_context = self._build_scene_context()
@@ -484,6 +524,11 @@ class ClosedLoopVLMPlanner:
         else:
             effective_max_placements = max(self.max_placements, total_box_cap)
 
+        def _current_box_counts(box_name: str | None) -> dict[str, int] | None:
+            if not self.mock_vlm and self.verify_box_with_vlm and latest_visual_box_counts is not None:
+                return dict(latest_visual_box_counts)
+            return self._safe_counts_in_box(box_name)
+
         cycle = 0
         cycle_budget = effective_max_placements + retry_budget + 5
 
@@ -504,7 +549,7 @@ class ClosedLoopVLMPlanner:
             observe_wrist = getattr(self.skills, "observe_wrist", None)
             wrist_rgb = observe_wrist() if callable(observe_wrist) else None
 
-            current_in_box = self._safe_counts_in_box(goal.target_box)
+            current_in_box = _current_box_counts(goal.target_box)
             progress_text = goal.format_progress_text(current_in_box)
 
             if self.mock_vlm:
@@ -573,7 +618,7 @@ class ClosedLoopVLMPlanner:
                     cycle += 1
                     continue
                 if goal.has_structured_goal:
-                    ev = goal.evaluate(self._safe_counts_in_box(goal.target_box))
+                    ev = goal.evaluate(_current_box_counts(goal.target_box))
                     if ev["satisfied"]:
                         return PlannerResult("done", f"目標を達成しました（{completed} 個投入）。", completed, retries, history)
                     return PlannerResult(
@@ -610,7 +655,7 @@ class ClosedLoopVLMPlanner:
             if action == "done":
                 consecutive_vlm_errors = 0
                 if goal.has_structured_goal:
-                    ev = goal.evaluate(self._safe_counts_in_box(goal.target_box))
+                    ev = goal.evaluate(_current_box_counts(goal.target_box))
                     if not ev["satisfied"]:
                         # 目標未達での早すぎる完了を防止（1回は差し戻して続行を促す）
                         if done_pushbacks < 1 and self.skills.list_remaining_objects_outside_boxes():
@@ -680,7 +725,7 @@ class ClosedLoopVLMPlanner:
             if self.skills.count_objects_in_box(target_box) >= self.skills.get_box_capacity(target_box):
                 consecutive_vlm_errors = 0
                 if goal.has_structured_goal:
-                    ev = goal.evaluate(self._safe_counts_in_box(eval_box))
+                    ev = goal.evaluate(_current_box_counts(eval_box))
                     if ev["satisfied"]:
                         return PlannerResult("done", f"目標を達成しました（{target_box} 満杯）。", completed, retries, history)
                     msg = (
@@ -738,111 +783,6 @@ class ClosedLoopVLMPlanner:
                 cycle += 1
                 continue
 
-            # ★ 把持後の VLM 視覚確認（実機想定・案B: target_label 欠落時も allowed_labels で省略せず確認）
-            counts_before_place = self._safe_counts_in_box(eval_box)
-            avail_cats = list(self._safe_inventory_outside().keys()) + list(goal.target_counts.keys())
-            raw_expected = decision.get("target_label") or goal.next_needed_label(counts_before_place)
-            expected_label = normalize_object_label(str(raw_expected), avail_cats) if raw_expected else None
-            allowed_labels = (
-                [expected_label]
-                if expected_label
-                else goal.needed_labels(counts_before_place)
-            )
-            expected_desc = expected_label or (", ".join(allowed_labels) if allowed_labels else "requested object")
-            if not self.mock_vlm and self.verify_grasp_with_vlm:
-                try:
-                    verify = self._verify_grasped_object_visually(
-                        expected_label=expected_label,
-                        allowed_labels=allowed_labels or None,
-                    )
-                    history.append(
-                        {
-                            "cycle": cycle,
-                            "grasp_verify": verify,
-                            "expected": expected_label or allowed_labels,
-                        }
-                    )
-                except Exception as err:
-                    # 視覚確認自体が VLM 通信エラーで失敗した場合も、誤投入防止のため箱に入れず戻す
-                    print(f"[ClosedLoop 把持確認エラー] VLM視覚確認に失敗したため安全のため戻します: {err}")
-                    if not self._release_wrong_object(target_xy):
-                        return PlannerResult("stopped", "sim_stopped", completed, retries, history)
-                    consecutive_vlm_errors += 1
-                    retries += 1
-                    last_feedback = f"Post-grasp visual verification failed due to VLM error ({err}); released object back on table."
-                    if consecutive_vlm_errors >= self.max_consecutive_vlm_errors or retries > retry_budget:
-                        is_vlm_limit = consecutive_vlm_errors >= self.max_consecutive_vlm_errors
-                        choice = self._ask_limit_action(
-                            kind="vlm_error" if is_vlm_limit else "retry_limit",
-                            reason=f"把持後視覚確認に失敗しました: {err}",
-                            completed=completed,
-                            retries=retries,
-                            goal=goal,
-                        )
-                        if choice == "continue":
-                            consecutive_vlm_errors = 0
-                            retry_budget += max(1, self.max_retries)
-                            cycle_budget += max(2, self.max_retries + 1)
-                            cycle += 1
-                            continue
-                        if choice == "reprompt":
-                            return PlannerResult("reprompt", f"把持後視覚確認失敗: {err}", completed, retries, history)
-                        if choice == "quit":
-                            return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
-                        return PlannerResult(
-                            "vlm_error" if is_vlm_limit else "failed",
-                            f"把持後視覚確認失敗: {err}",
-                            completed,
-                            retries,
-                            history,
-                        )
-                    cycle += 1
-                    continue
-
-                if not verify["match"]:
-                    consecutive_vlm_errors = 0
-                    observed = str(verify.get("observed", "unknown"))
-                    v_reason = str(verify.get("reason", ""))
-                    print(
-                        f"[把持確認 NG] 期待={expected_desc}, 実際={observed} ({v_reason}) "
-                        "-> 箱へ入れず机上へ戻して再試行します"
-                    )
-                    if not self._release_wrong_object(target_xy):
-                        return PlannerResult("stopped", "sim_stopped", completed, retries, history)
-                    retries += 1
-                    last_feedback = (
-                        f"Post-grasp visual verification REJECTED: expected '{expected_desc}', "
-                        f"but gripper held '{observed}' ({v_reason}). Released it back onto the table (NOT placed in box). "
-                        "Re-observe carefully and pick the correct object."
-                    )
-                    if retries > retry_budget:
-                        choice = self._ask_limit_action(
-                            kind="retry_limit",
-                            reason=f"誤把持が続いたためリトライ上限に到達（期待={expected_desc}, 実際={observed}）",
-                            completed=completed,
-                            retries=retries,
-                            goal=goal,
-                        )
-                        if choice == "continue":
-                            retry_budget += max(1, self.max_retries)
-                            cycle_budget += max(2, self.max_retries + 1)
-                            cycle += 1
-                            continue
-                        if choice == "reprompt":
-                            return PlannerResult("reprompt", "誤把持により再指示待ち", completed, retries, history)
-                        if choice == "quit":
-                            return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
-                        return PlannerResult(
-                            "failed",
-                            f"リトライ上限超過 (誤把持: 期待={expected_desc}, 実際={observed})",
-                            completed,
-                            retries,
-                            history,
-                        )
-                    cycle += 1
-                    continue
-                print(f"[把持確認 OK] 期待={expected_desc}, 視覚確認={verify.get('observed')} ({verify.get('reason')})")
-
             try:
                 slot_offset = self._resolve_slot_offset(rgb, target_box)
             except Exception as err:
@@ -868,14 +808,15 @@ class ClosedLoopVLMPlanner:
                 cycle += 1
                 continue
 
-            # このサイクルのすべての VLM 呼び出し（計画・把持確認・空きスロット判定）が成功
-            consecutive_vlm_errors = 0
+            if self.mock_vlm or not self.verify_box_with_vlm:
+                consecutive_vlm_errors = 0
 
             place_res = self.skills.place(target_box, slot_offset)
             history.append({"cycle": cycle, "place": place_res.__dict__})
             if not place_res.ok:
                 if place_res.reason == "sim_stopped":
                     return PlannerResult("stopped", "sim_stopped", completed, retries, history)
+                consecutive_vlm_errors = 0
                 retries += 1
                 last_feedback = (
                     f"Transport/place into {target_box} failed with reason='{place_res.reason}'. "
@@ -909,77 +850,189 @@ class ClosedLoopVLMPlanner:
             picked_obj = str(pick_res.details.get("object", "ball"))
             in_box = self.skills.is_object_in_box(picked_obj, target_box)
             actual_cat = self._safe_object_category(picked_obj)
-            history.append(
-                {
-                    "cycle": cycle,
-                    "verified_in_box": in_box,
-                    "object": picked_obj,
-                    "category": actual_cat,
-                    "box": target_box,
-                }
-            )
-            if in_box:
-                completed += 1
-                if not goal.target_box or target_box == goal.target_box:
-                    goal.record_placement(actual_cat)
-                post_in_box = self._safe_counts_in_box(eval_box)
-                ev = goal.evaluate(post_in_box)
-                progress_summary = goal.format_progress_text(post_in_box)
-                last_feedback = (
-                    f"Placed 1 '{actual_cat}' ({picked_obj}) into {target_box}. "
-                    f"Total placements={completed}. {progress_summary}"
-                )
-                print(f"[ClosedLoop] 投入確認 OK: {picked_obj}({actual_cat}) -> {target_box} | {progress_summary}")
 
-                # 構造化目標がある場合: 全カテゴリの目標個数を満たしたときだけ完了！
-                if goal.has_structured_goal:
-                    if ev["satisfied"]:
-                        self.skills.go_home()
-                        return PlannerResult(
-                            status="done",
-                            reason=f"指定された全目標を達成しました（{progress_summary}）。",
-                            completed_placements=completed,
-                            retries=retries,
-                            history=history,
+            # ★ 箱入れ完了後にホーム退避し、遮蔽ゼロの俯瞰カメラから箱内の色・個数を確認する
+            if not self.mock_vlm and self.verify_box_with_vlm:
+                home_after_place = self.skills.go_home()
+                if not home_after_place.ok:
+                    return PlannerResult(
+                        status="stopped",
+                        reason=home_after_place.reason,
+                        completed_placements=completed,
+                        retries=retries,
+                        history=history,
+                    )
+                skip_next_go_home = True
+                rgb_after_place = self.skills.observe()
+                prev_total = (
+                    sum(latest_visual_box_counts.values())
+                    if latest_visual_box_counts is not None
+                    else sum(goal.baseline_counts.values())
+                )
+                try:
+                    box_check = self._count_box_objects_visually(rgb_after_place, eval_box, goal)
+                except Exception as err:
+                    consecutive_vlm_errors += 1
+                    msg = f"投入後の俯瞰カメラ箱内確認に失敗しました（モック自動切替なし, {consecutive_vlm_errors}/{self.max_consecutive_vlm_errors}）: {err}"
+                    print(f"[ClosedLoop 箱内確認エラー] {msg}")
+                    history.append({"cycle": cycle, "event": "box_verify_vlm_error", "error": str(err)})
+                    last_feedback = f"Post-place overhead box verification failed due to VLM error ({err}). Re-observe the box."
+                    if consecutive_vlm_errors >= self.max_consecutive_vlm_errors:
+                        choice = self._ask_limit_action(
+                            kind="vlm_error", reason=msg, completed=completed, retries=retries, goal=goal
                         )
-                    # 誤投入だけで総数が到達してしまった場合でも完了扱いにしない
+                        if choice == "continue":
+                            consecutive_vlm_errors = 0
+                            cycle_budget += 3
+                            cycle += 1
+                            continue
+                        if choice == "reprompt":
+                            return PlannerResult("reprompt", msg, completed, retries, history)
+                        if choice == "quit":
+                            return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
+                        return PlannerResult("vlm_error", msg, completed, retries, history)
+                    cycle += 1
+                    continue
+
+                consecutive_vlm_errors = 0
+                visual_counts: dict[str, int] = dict(box_check["counts"])  # type: ignore[arg-type]
+                visual_total = int(box_check["total"])  # type: ignore[arg-type]
+                latest_visual_box_counts = visual_counts
+                placed_detected = (visual_total > prev_total) or in_box
+                history.append(
+                    {
+                        "cycle": cycle,
+                        "verified_in_box": placed_detected,
+                        "object": picked_obj,
+                        "category": actual_cat,
+                        "box": target_box,
+                        "box_visual_check": box_check,
+                    }
+                )
+                if placed_detected:
+                    completed += 1
+                    if not goal.target_box or target_box == goal.target_box:
+                        goal.record_placement(actual_cat)
+                    ev = goal.evaluate(visual_counts)
+                    progress_summary = goal.format_progress_text(visual_counts)
+                    last_feedback = (
+                        f"Overhead box check after placing into {target_box}: "
+                        f"counts={visual_counts} ({box_check.get('reason', '')}). {progress_summary}"
+                    )
+                    print(f"[ClosedLoop 箱内確認 OK] box={eval_box} counts={visual_counts} | {progress_summary}")
+
+                    if goal.has_structured_goal:
+                        if ev["satisfied"]:
+                            return PlannerResult(
+                                status="done",
+                                reason=f"俯瞰カメラ確認で全目標を達成しました（{progress_summary}）。",
+                                completed_placements=completed,
+                                retries=retries,
+                                history=history,
+                            )
+                        cycle += 1
+                        continue
+                else:
+                    retries += 1
+                    last_feedback = (
+                        f"Overhead box check found no new object in {target_box} (counts={visual_counts}). "
+                        "Re-observe the table and retry."
+                    )
+                    print(
+                        f"[リカバリ {retries}/{retry_budget}] 投入後の俯瞰箱内確認で新規投入が確認できませんでした "
+                        f"(counts={visual_counts}) -> 再認識してリトライします"
+                    )
+                    if retries > retry_budget:
+                        choice = self._ask_limit_action(
+                            kind="retry_limit",
+                            reason="投入確認失敗（リトライ上限超過）",
+                            completed=completed,
+                            retries=retries,
+                            goal=goal,
+                        )
+                        if choice == "continue":
+                            retry_budget += max(1, self.max_retries)
+                            cycle_budget += max(2, self.max_retries + 1)
+                            cycle += 1
+                            continue
+                        if choice == "reprompt":
+                            return PlannerResult("reprompt", "投入確認失敗により再指示待ち", completed, retries, history)
+                        if choice == "quit":
+                            return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
+                        return PlannerResult("failed", "投入確認失敗（リトライ上限超過）", completed, retries, history)
                     cycle += 1
                     continue
             else:
-                retries += 1
-                last_feedback = (
-                    f"Placement verification failed: {picked_obj} was found outside {target_box}. "
-                    "Re-observe the table and retry."
+                history.append(
+                    {
+                        "cycle": cycle,
+                        "verified_in_box": in_box,
+                        "object": picked_obj,
+                        "category": actual_cat,
+                        "box": target_box,
+                    }
                 )
-                print(
-                    f"[リカバリ {retries}/{retry_budget}] 投入確認で {picked_obj} が {target_box} 外に検出されました "
-                    "-> 再認識してリトライします"
-                )
-                if retries > retry_budget:
-                    choice = self._ask_limit_action(
-                        kind="retry_limit",
-                        reason="投入確認失敗（リトライ上限超過）",
-                        completed=completed,
-                        retries=retries,
-                        goal=goal,
+                if in_box:
+                    completed += 1
+                    if not goal.target_box or target_box == goal.target_box:
+                        goal.record_placement(actual_cat)
+                    post_in_box = self._safe_counts_in_box(eval_box)
+                    ev = goal.evaluate(post_in_box)
+                    progress_summary = goal.format_progress_text(post_in_box)
+                    last_feedback = (
+                        f"Placed 1 '{actual_cat}' ({picked_obj}) into {target_box}. "
+                        f"Total placements={completed}. {progress_summary}"
                     )
-                    if choice == "continue":
-                        retry_budget += max(1, self.max_retries)
-                        cycle_budget += max(2, self.max_retries + 1)
+                    print(f"[ClosedLoop] 投入確認 OK: {picked_obj}({actual_cat}) -> {target_box} | {progress_summary}")
+
+                    if goal.has_structured_goal:
+                        if ev["satisfied"]:
+                            self.skills.go_home()
+                            return PlannerResult(
+                                status="done",
+                                reason=f"指定された全目標を達成しました（{progress_summary}）。",
+                                completed_placements=completed,
+                                retries=retries,
+                                history=history,
+                            )
                         cycle += 1
                         continue
-                    if choice == "reprompt":
-                        return PlannerResult("reprompt", "投入確認失敗により再指示待ち", completed, retries, history)
-                    if choice == "quit":
-                        return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
-                    return PlannerResult("failed", "投入確認失敗（リトライ上限超過）", completed, retries, history)
-                cycle += 1
-                continue
+                else:
+                    retries += 1
+                    last_feedback = (
+                        f"Placement verification failed: {picked_obj} was found outside {target_box}. "
+                        "Re-observe the table and retry."
+                    )
+                    print(
+                        f"[リカバリ {retries}/{retry_budget}] 投入確認で {picked_obj} が {target_box} 外に検出されました "
+                        "-> 再認識してリトライします"
+                    )
+                    if retries > retry_budget:
+                        choice = self._ask_limit_action(
+                            kind="retry_limit",
+                            reason="投入確認失敗（リトライ上限超過）",
+                            completed=completed,
+                            retries=retries,
+                            goal=goal,
+                        )
+                        if choice == "continue":
+                            retry_budget += max(1, self.max_retries)
+                            cycle_budget += max(2, self.max_retries + 1)
+                            cycle += 1
+                            continue
+                        if choice == "reprompt":
+                            return PlannerResult("reprompt", "投入確認失敗により再指示待ち", completed, retries, history)
+                        if choice == "quit":
+                            return PlannerResult("stopped", "ユーザー終了", completed, retries, history)
+                        return PlannerResult("failed", "投入確認失敗（リトライ上限超過）", completed, retries, history)
+                    cycle += 1
+                    continue
 
             # 構造化目標が無い場合（モック／validate無効時のみ）のフォールバック完了条件
             remaining = self.skills.list_remaining_objects_outside_boxes()
             if not remaining or completed >= effective_max_placements:
-                self.skills.go_home()
+                if not skip_next_go_home:
+                    self.skills.go_home()
                 return PlannerResult(
                     status="done",
                     reason=f"{completed} 個の投入を完了しました。",
@@ -989,9 +1042,9 @@ class ClosedLoopVLMPlanner:
                 )
             cycle += 1
 
-        # サイクル予算超過時も継続確認を問い合わせる
+        # サイクル予算超過時
         if goal.has_structured_goal:
-            ev = goal.evaluate(self._safe_counts_in_box(goal.target_box))
+            ev = goal.evaluate(_current_box_counts(goal.target_box))
             if ev["satisfied"]:
                 return PlannerResult("done", f"目標を達成しました（完了={completed}）。", completed, retries, history)
             return PlannerResult(
