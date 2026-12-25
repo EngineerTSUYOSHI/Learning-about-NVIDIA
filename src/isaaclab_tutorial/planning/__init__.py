@@ -1,6 +1,6 @@
 """計画ドメイン（3層ハイブリッド状態機械・原子スキル・クローズドループ VLM プランナー・Pure LLM エージェント）。"""
 
-from .closed_loop_planner import ClosedLoopVLMPlanner, PlannerResult
+from .closed_loop_planner import ClosedLoopVLMPlanner, PlannerResult, SimpleRobotAgent
 from .goal_tracker import GoalTracker
 from .pure_llm_agent import (
     PureLLMAgentResult,
@@ -20,6 +20,7 @@ __all__ = [
     "PureLLMAgentResult",
     "PureLLMToolAgent",
     "RobotSkills",
+    "SimpleRobotAgent",
     "SkillStatus",
     "UnifiedToolAgent",
     "build_tool_schemas",

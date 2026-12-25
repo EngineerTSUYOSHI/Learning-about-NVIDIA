@@ -983,352 +983,299 @@ def _parse_bool(value: object, *, default: bool = False) -> bool:
     return default
 
 
-def parse_instruction_goal_response(
-    content: str,
-    *,
-    available_box_ids: list[str],
-    available_inventory: dict[str, int],
-    box_capacity_by_id: dict[str, int] | None = None,
-) -> dict[str, object]:
-    """指示解析 VLM 応答 JSON をパースし、実行可否と色・種別ごとの目標個数 ``target_counts`` を返す。"""
-    json_match = re.search(r"\{.*\}", content, re.DOTALL)
-    if not json_match:
-        raise ValueError(f"指示解析VLM応答からJSONを取得できませんでした: {content!r}")
-    data = json.loads(json_match.group(0))
-    executable = _parse_bool(data.get("executable"), default=False)
-    needs_look_around = _parse_bool(data.get("needs_look_around"), default=False)
-    reason = str(data.get("reason", "")).strip() or "理由未記載"
+SOM_TOOL_SCHEMAS: list[dict[str, object]] = [
+    {
+        "name": "pick_and_place",
+        "description": (
+            "Pick ONE labeled object outside the boxes from Image 1 by its number label (item_id) "
+            "and place it into target box (box_id)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "item_id": {
+                    "type": "integer",
+                    "description": "Number label [1], [2], [3]... drawn on the target object in Image 1.",
+                },
+                "box_id": {
+                    "type": "string",
+                    "description": "Target box ID (e.g. 'box', 'box_red', 'box_blue').",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short Japanese explanation including what is currently in the box.",
+                },
+            },
+            "required": ["item_id", "box_id"],
+        },
+    },
+    {
+        "name": "look_around",
+        "description": "Move the robot arm aside to inspect any blind spot under/behind the arm.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Short Japanese reason."},
+            },
+        },
+    },
+    {
+        "name": "finish",
+        "description": (
+            "End the task. Use status='done' ONLY when all requested colors/types/counts are visible inside the target box. "
+            "Use status='rejected' immediately if the instruction is nonsensical, impossible, or no matching object exists."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["done", "rejected"]},
+                "reason": {"type": "string", "description": "Short Japanese reason."},
+            },
+            "required": ["status", "reason"],
+        },
+    },
+]
 
-    if not executable:
-        return {
-            "executable": False,
-            "needs_look_around": needs_look_around,
-            "target_box": None,
-            "target_counts": {},
-            "any_count": None,
-            "reason": reason,
-        }
 
-    raw_box = data.get("target_box")
-    target_box: str | None = None
+def _resolve_box_id_from_text(raw_box: object, available_box_ids: list[str]) -> str:
     if raw_box not in (None, "", "null"):
         rb = str(raw_box).strip().lower()
         for bid in available_box_ids:
             if rb in (bid.lower(), bid.lower().removeprefix("box_")):
-                target_box = bid
-                break
-        if target_box is None:
-            return {
-                "executable": False,
-                "needs_look_around": False,
-                "target_box": None,
-                "target_counts": {},
-                "any_count": None,
-                "reason": f"指定された箱（{raw_box}）はシーンに存在しません（候補: {', '.join(available_box_ids)}）。",
-            }
-    elif len(available_box_ids) == 1:
-        target_box = available_box_ids[0]
-    else:
+                return bid
+        raise ValueError(f"指定された箱 '{raw_box}' は存在しません（候補: {available_box_ids}）")
+    if len(available_box_ids) == 1:
+        return available_box_ids[0]
+    raise ValueError(f"複数箱があるため box_id の明示が必要です（候補: {available_box_ids}）")
+
+
+def _normalize_som_action(
+    tool_name: str,
+    args: dict[str, object],
+    *,
+    valid_item_ids: list[int],
+    available_box_ids: list[str],
+    default_thought: str = "",
+) -> dict[str, object]:
+    name = str(tool_name).strip().lower()
+    reason = str(args.get("reason") or default_thought or "").strip()
+
+    if name in ("finish", "terminate", "done", "reject", "rejected"):
+        if name in ("reject", "rejected"):
+            status = "rejected"
+        elif name == "done":
+            status = "done"
+        else:
+            raw_st = str(args.get("status", "done")).strip().lower()
+            status = "rejected" if raw_st in ("reject", "rejected") else "done"
         return {
-            "executable": False,
-            "needs_look_around": False,
-            "target_box": None,
-            "target_counts": {},
-            "any_count": None,
-            "reason": f"投入先の箱が特定できませんでした（候補: {', '.join(available_box_ids)}）。",
+            "action": status,
+            "item_id": None,
+            "box_id": None,
+            "reason": reason or ("実行不可" if status == "rejected" else "完了"),
         }
 
-    avail_keys = list(available_inventory.keys())
-    target_counts: dict[str, int] = {}
-    any_count: int | None = None
-
-    raw_items = data.get("items")
-    if isinstance(raw_items, list):
-        for item in raw_items:
-            if not isinstance(item, dict):
-                continue
-            raw_lbl = item.get("label") or item.get("color") or item.get("part")
-            cnt_val = item.get("count", 1)
-            try:
-                cnt = int(cnt_val)
-            except (TypeError, ValueError):
-                cnt = 0
-            if cnt <= 0:
-                continue
-            norm = normalize_object_label(str(raw_lbl) if raw_lbl is not None else None, avail_keys)
-            if norm is None:
-                any_count = (any_count or 0) + cnt
-            else:
-                if avail_keys and norm not in available_inventory:
-                    return {
-                        "executable": False,
-                        "needs_look_around": needs_look_around,
-                        "target_box": target_box,
-                        "target_counts": {},
-                        "any_count": None,
-                        "reason": f"指定された対象「{raw_lbl}」は机上に存在しません（利用可能: {', '.join(avail_keys)}）。",
-                    }
-                target_counts[norm] = target_counts.get(norm, 0) + cnt
-
-    if not target_counts and any_count is None:
-        raw_any = data.get("any_count")
-        if raw_any not in (None, "", "null"):
-            try:
-                val = int(raw_any)
-                if val > 0:
-                    any_count = val
-            except (TypeError, ValueError):
-                pass
-
-    # 在庫チェック
-    for key, req in target_counts.items():
-        stock = available_inventory.get(key, 0)
-        if req > stock and not needs_look_around:
-            return {
-                "executable": False,
-                "needs_look_around": False,
-                "target_box": target_box,
-                "target_counts": {},
-                "any_count": None,
-                "reason": f"「{key}」は机上に {stock} 個しかないため、{req} 個入れることはできません。",
-            }
-
-    total_req = sum(target_counts.values()) + (any_count or 0)
-    if total_req <= 0 and not needs_look_around:
+    if name == "look_around":
         return {
-            "executable": False,
-            "needs_look_around": False,
-            "target_box": target_box,
-            "target_counts": {},
-            "any_count": None,
-            "reason": "投入する対象または個数が指示から特定できませんでした。もう一度具体的に指示してください。",
+            "action": "look_around",
+            "item_id": None,
+            "box_id": None,
+            "reason": reason or "死角を確認します",
         }
 
-    if box_capacity_by_id and target_box in box_capacity_by_id:
-        cap = box_capacity_by_id[target_box]
-        if total_req > cap:
-            return {
-                "executable": False,
-                "needs_look_around": False,
-                "target_box": target_box,
-                "target_counts": {},
-                "any_count": None,
-                "reason": f"箱（{target_box}）の収容上限は {cap} 個のため、合計 {total_req} 個は入りません。",
-            }
+    if name in ("pick_and_place", "pick"):
+        raw_id = args.get("item_id")
+        if raw_id is None or isinstance(raw_id, bool):
+            raise ValueError(f"item_id が指定されていません: {args!r}")
+        try:
+            item_id = int(raw_id)
+        except (TypeError, ValueError) as err:
+            raise ValueError(f"item_id が整数ではありません: {raw_id!r}") from err
+        if item_id not in valid_item_ids:
+            raise ValueError(f"item_id={item_id} は現在の候補一覧 {valid_item_ids} にありません")
+        box_id = _resolve_box_id_from_text(args.get("box_id") or args.get("target_box"), available_box_ids)
+        return {
+            "action": "pick_and_place",
+            "item_id": item_id,
+            "box_id": box_id,
+            "reason": reason or f"番号[{item_id}]を{box_id}へ投入",
+        }
 
-    return {
-        "executable": True,
-        "needs_look_around": needs_look_around,
-        "target_box": target_box,
-        "target_counts": target_counts,
-        "any_count": any_count,
-        "reason": reason,
-    }
+    raise ValueError(f"未知のアクション／ツール名です: {tool_name!r}")
 
 
-def ask_vlm_parse_instruction_goal(
-    rgb_tensor: torch.Tensor,
+def parse_som_decision(
+    content: str,
+    *,
+    valid_item_ids: list[int],
+    available_box_ids: list[str],
+) -> dict[str, object]:
+    """Set-of-Mark VLM テキスト応答（JSON）をパースして正規化アクション辞書を返す。"""
+    json_match = re.search(r"\{.*\}", content, re.DOTALL)
+    if not json_match:
+        raise ValueError(f"VLM応答からJSONを取得できませんでした: {content!r}")
+    data = json.loads(json_match.group(0))
+    if not isinstance(data, dict):
+        raise ValueError(f"VLM応答のJSONがオブジェクトではありません: {content!r}")
+
+    if "tool" in data:
+        tool_name = str(data.get("tool", ""))
+        args = data.get("args") if isinstance(data.get("args"), dict) else {}
+        return _normalize_som_action(
+            tool_name,
+            args,
+            valid_item_ids=valid_item_ids,
+            available_box_ids=available_box_ids,
+            default_thought=str(data.get("reason") or data.get("thought") or ""),
+        )
+    action = str(data.get("action", "")).strip()
+    if not action:
+        raise ValueError(f"VLM応答に action / tool が含まれていません: {content!r}")
+    return _normalize_som_action(
+        action,
+        data,
+        valid_item_ids=valid_item_ids,
+        available_box_ids=available_box_ids,
+    )
+
+
+def _pil_to_png_b64(pil_img) -> str:
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def ask_vlm_som_step(
+    annotated_pil,
     *,
     instruction: str,
     available_boxes: list[tuple[str, str]],
-    available_inventory: dict[str, int],
-    box_capacity_by_id: dict[str, int] | None = None,
+    valid_item_ids: list[int],
+    box_crop_pils: list[tuple[str, object]] = (),
+    failed_item_ids: list[int] = (),
+    turn_logs: list[str] = (),
+    turn_feedback: str | None = None,
+    conversation: list[dict[str, object]] | None = None,
     vlm_url: str = DEFAULT_OLLAMA_URL,
     vlm_model: str = "gemma4:12b",
     vlm_provider: str | None = None,
-    scene_context: str | None = None,
+    use_native_tools: bool = True,
+    max_image_turns: int = 1,
 ) -> dict[str, object]:
-    """指示開始時に 1 回 VLM へ問い合わせ、実行可否と色・種別ごとの目標個数を構造化する。"""
-    img_b64, _, _ = _encode_rgb_tensor_png_b64(rgb_tensor)
-    box_desc = ", ".join(f"{bid}({color})" for bid, color in available_boxes)
-    available_ids = [bid for bid, _ in available_boxes]
-    inv_desc = ", ".join(f"{k}={v}" for k, v in sorted(available_inventory.items())) if available_inventory else "none"
-    cap_desc = (
-        ", ".join(f"{bid}:max={cap}" for bid, cap in box_capacity_by_id.items())
-        if box_capacity_by_id
-        else "unknown"
-    )
-    scene_ctx_line = f"{scene_context}\n" if scene_context else ""
+    """番号付き俯瞰画像（Set-of-Mark）＋箱拡大画像から 1 ターン 1 回で次の行動を決定する。"""
+    available_box_ids = [bid for bid, _ in available_boxes]
+    box_desc = ", ".join(f"{bid}({lbl})" for bid, lbl in available_boxes)
 
-    prompt = (
-        "You are a strict instruction validator and goal parser for an SO-101 robot pick-and-place task.\n"
-        f"Available destination boxes: {box_desc} (remaining capacities: {cap_desc}).\n"
-        f"Available pickable object categories outside boxes (category=count): {inv_desc}.\n"
-        f"{scene_ctx_line}"
-        f'User instruction: "{instruction}"\n\n'
-        "Rules:\n"
-        "1. If the instruction is nonsensical, gibberish, unrelated to moving objects into a box, ambiguous, "
-        "asks for a color/part/box that does NOT exist, or requests more items than available or box capacity, "
-        "set executable=false with a polite Japanese reason.\n"
-        "2. If the user asks to check under/behind the robot arm, set needs_look_around=true.\n"
-        "3. Otherwise, set executable=true, choose target_box from "
-        f"{available_ids}, and list every requested object category and count in 'items' using ONLY exact category keys "
-        f"from {list(available_inventory.keys())} (or label='any' if the user did not specify color/type).\n"
-        "   - Example: '赤いボールを2個、青いボールを2個入れて' -> "
-        '{"executable": true, "needs_look_around": false, "target_box": "box", '
-        '"items": [{"label": "red", "count": 2}, {"label": "blue", "count": 2}], "reason": "赤2個・青2個をboxへ投入"}\n'
-        "   - Example: '全部箱に入れて' -> include all available categories up to box capacity.\n"
-        "   - Example: 'あああ' or 'コーヒーを淹れて' or '紫のボールを入れて' -> "
-        '{"executable": false, "needs_look_around": false, "target_box": null, "items": [], "reason": "指示内容が実行できません。"}\n'
-        "Respond ONLY with JSON."
-    )
-    content = post_vlm_chat(
-        prompt,
-        img_b64,
-        vlm_url=vlm_url,
-        vlm_model=vlm_model,
-        vlm_provider=vlm_provider,
-        timeout=90,
-    )
-    print(f"[VLM指示解析応答] {content}")
-    return parse_instruction_goal_response(
-        content,
-        available_box_ids=available_ids,
-        available_inventory=available_inventory,
-        box_capacity_by_id=box_capacity_by_id,
-    )
-
-
-def parse_box_contents_response(
-    content: str,
-    *,
-    known_categories: list[str] | tuple[str, ...] | None = None,
-) -> dict[str, object]:
-    """俯瞰カメラによる箱内個数確認 VLM 応答 JSON をパースし ``counts`` / ``total`` / ``reason`` を返す。
-
-    ``{"counts": {"red": 2, "blue": 1}, "total": 3, "reason": "..."}`` 形式と
-    ``{"items": [{"label": "red", "count": 2}], ...}`` 形式の両方を受け付ける。
-    """
-    json_match = re.search(r"\{.*\}", content, re.DOTALL)
-    if not json_match:
-        raise ValueError(f"箱内個数確認VLM応答からJSONを取得できませんでした: {content!r}")
-    data = json.loads(json_match.group(0))
-    if not isinstance(data, dict):
-        raise ValueError(f"箱内個数確認VLM応答のJSONルートがオブジェクトではありません: {content!r}")
-    if "counts" not in data and "items" not in data and "total" not in data:
-        raise ValueError(f"箱内個数確認VLM応答に counts / items / total のいずれもありません: {content!r}")
-
-    known_list = [str(c).strip().lower() for c in (known_categories or []) if c and str(c).strip()]
-    counts: dict[str, int] = {}
-    _IGNORE_KEYS = {"", "none", "null", "empty", "total", "all", "any"}
-
-    def _add_entry(raw_label: object, raw_cnt: object) -> None:
-        if raw_label is None or isinstance(raw_cnt, bool):
-            return
-        try:
-            cnt = int(raw_cnt)
-        except (TypeError, ValueError):
-            return
-        if cnt <= 0:
-            return
-        raw_s = str(raw_label).strip()
-        if raw_s.lower() in _IGNORE_KEYS:
-            return
-        norm = normalize_object_label(raw_s, known_list or None)
-        key = norm if norm else raw_s.lower()
-        if key in _IGNORE_KEYS:
-            return
-        counts[key] = counts.get(key, 0) + cnt
-
-    raw_counts = data.get("counts")
-    if isinstance(raw_counts, dict):
-        for k, v in raw_counts.items():
-            _add_entry(k, v)
-
-    raw_items = data.get("items")
-    if isinstance(raw_items, list) and not counts:
-        for item in raw_items:
-            if not isinstance(item, dict):
-                continue
-            lbl = item.get("label") or item.get("color") or item.get("part") or item.get("category")
-            _add_entry(lbl, item.get("count", 0))
-
-    total = sum(counts.values())
-    if total == 0 and isinstance(data.get("total"), (int, float)) and not isinstance(data.get("total"), bool):
-        raw_total = int(data["total"])
-        if raw_total > 0:
-            counts["object"] = raw_total
-            total = raw_total
-
-    reason = str(data.get("reason", "")).strip() or "確認完了"
-    return {
-        "counts": counts,
-        "total": total,
-        "reason": reason,
-    }
-
-
-def ask_vlm_count_objects_in_box(
-    rgb_tensor: torch.Tensor,
-    *,
-    box_id: str,
-    box_local_xy: tuple[float, float] | None = None,
-    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
-    focal_length: float = 18.0,
-    horizontal_aperture: float = 20.955,
-    box_shape: str = "square",
-    box_size_x: float = BOX_SIZE,
-    box_size_y: float = BOX_SIZE,
-    box_height: float = BOX_HEIGHT,
-    known_categories: list[str] | tuple[str, ...] | None = None,
-    vlm_url: str = DEFAULT_OLLAMA_URL,
-    vlm_model: str = "gemma4:12b",
-    vlm_provider: str | None = None,
-) -> dict[str, object]:
-    """箱入れ・ホーム退避後の俯瞰カメラ画像から、対象箱の中に入っている物体の色・種別別個数を VLM で数える。"""
-    images: list[str] = []
-    if box_local_xy is not None:
-        cropped_pil = crop_box_image(
-            rgb_tensor,
-            box_local_xy=box_local_xy,
-            cam_pos=cam_pos,
-            focal_length=focal_length,
-            horizontal_aperture=horizontal_aperture,
-            box_shape=box_shape,
-            box_size_x=box_size_x,
-            box_size_y=box_size_y,
-            box_height=box_height,
+    images_b64: list[str] = [_pil_to_png_b64(annotated_pil)]
+    img_desc_lines = [
+        "Image 1: Top-down overhead view with numbered candidate objects OUTSIDE the boxes ([1], [2], [3]...). "
+        "Red 'X' marks indicate positions where a recent pick failed."
+    ]
+    for bid, crop_pil in box_crop_pils:
+        images_b64.append(_pil_to_png_b64(crop_pil))
+        img_desc_lines.append(
+            f"Image {len(images_b64)}: Zoomed-in top-down view of box '{bid}' to inspect what is ALREADY inside it."
         )
-        buf = io.BytesIO()
-        cropped_pil.save(buf, format="PNG")
-        images.append(base64.b64encode(buf.getvalue()).decode("ascii"))
-    overhead_b64, _, _ = _encode_rgb_tensor_png_b64(rgb_tensor)
-    images.append(overhead_b64)
 
-    known_list = sorted({str(c).strip().lower() for c in (known_categories or []) if c and str(c).strip()})
-    cat_hint = (
-        f"Use ONLY these category labels as keys in counts when applicable: {known_list}.\n"
-        if known_list
-        else 'Use simple lowercase English color or part names as keys (e.g., "red", "blue", "yellow", "bolt", "nut").\n'
+    system_prompt = (
+        "You control a tabletop robot arm via 3 simple tools: pick_and_place, look_around, finish.\n"
+        f"Available boxes: {box_desc}.\n"
+        f'User instruction (ALWAYS obey strictly): "{instruction}"\n'
+        "Rules:\n"
+        "1. If the instruction is nonsensical, impossible, or asks for colors/items/boxes that do NOT exist on the table, "
+        "IMMEDIATELY call finish(status='rejected', reason='<Japanese>').\n"
+        "2. First inspect the zoomed box image(s) carefully and count each color/type ALREADY inside the target box. "
+        "Only call finish(status='done', reason='<Japanese>') when ALL requested colors/types and exact counts are present in the box "
+        "(ignore wrong-colored objects when checking if requested counts are met).\n"
+        "3. If more objects are still needed, pick ONE candidate number from Image 1 that matches a STILL-NEEDED color/type "
+        "and call pick_and_place(item_id=<int>, box_id='<box_id>', reason='<Japanese>'). "
+        "Avoid recently failed numbers unless no other matching candidate exists.\n"
+        "4. Use look_around(reason='<Japanese>') only if a target might be hidden under the robot arm.\n"
+        "If responding in text instead of native tool call, respond ONLY with JSON: "
+        '{"action": "pick_and_place" | "look_around" | "done" | "rejected", "item_id": <int or null>, '
+        '"box_id": "<box_id or null>", "reason": "<short Japanese explanation>"}'
     )
-    img_desc = (
-        f"Image 1 is a zoomed-in top-down crop of target box '{box_id}' (primary image to count from). "
-        f"Image 2 is the full overhead camera view of the worktable for reference."
-        if box_local_xy is not None
-        else f"The image is a top-down overhead camera view of the worktable containing target box '{box_id}'."
+
+    log_block = ("Recent actions:\n" + "\n".join(f"- {ln}" for ln in turn_logs[-6:]) + "\n") if turn_logs else ""
+    fb_line = f"Last step feedback: {turn_feedback}\n" if turn_feedback else ""
+    failed_line = f"Recently failed candidate IDs (avoid if possible): {failed_item_ids}\n" if failed_item_ids else ""
+    user_prompt = (
+        f'User instruction: "{instruction}"\n'
+        f"Detected candidate item IDs outside boxes in Image 1: {valid_item_ids}\n"
+        f"{failed_line}"
+        f"{log_block}"
+        f"{fb_line}"
+        + "\n".join(img_desc_lines)
+        + "\nInspect the box contents and Image 1 carefully, then call ONE tool."
     )
-    prompt = (
-        "The robot arm has returned to home position after placing an object. "
-        f"{img_desc}\n"
-        f"Count EVERY object currently INSIDE the walls of box '{box_id}', grouped by color/type.\n"
-        "Strict rules:\n"
-        "1. Count ONLY objects resting INSIDE the box walls. NEVER count objects outside the box on the table.\n"
-        "2. Distinguish colors carefully (e.g., red vs blue vs yellow) and part types (e.g., bolt vs nut vs peg).\n"
-        "3. If the box is empty, return {\"counts\": {}, \"total\": 0, \"reason\": \"空\"}.\n"
-        f"4. {cat_hint}"
-        "Respond ONLY with JSON: "
-        '{"counts": {"<label>": <integer count>, ...}, "total": <integer>, "reason": "<short Japanese summary>"}'
-    )
-    content = post_vlm_chat(
-        prompt,
-        images,
-        vlm_url=vlm_url,
-        vlm_model=vlm_model,
-        vlm_provider=vlm_provider,
-        timeout=90,
-    )
-    print(f"[VLM箱内確認応答 ({box_id})] {content}")
-    return parse_box_contents_response(content, known_categories=known_list or None)
+
+    msgs: list[dict[str, object]] = conversation if conversation is not None else []
+    added_system = False
+    if len(msgs) == 0:
+        msgs.append({"role": "system", "text": system_prompt})
+        added_system = True
+    msgs.append({"role": "user", "text": user_prompt, "images": images_b64})
+
+    user_indices = [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+    keep_n = max(1, int(max_image_turns))
+    for old_idx in user_indices[:-keep_n]:
+        msgs[old_idx] = {"role": "user", "text": msgs[old_idx]["text"], "images": []}
+
+    try:
+        if use_native_tools:
+            resp = post_vlm_tool_turn(
+                msgs,
+                tools=SOM_TOOL_SCHEMAS,
+                vlm_url=vlm_url,
+                vlm_model=vlm_model,
+                vlm_provider=vlm_provider,
+                timeout=90,
+            )
+            native_calls = resp.get("tool_calls") or []
+            raw_text = str(resp.get("text", "")).strip()
+            if native_calls:
+                tc = native_calls[0]
+                decision = _normalize_som_action(
+                    str(tc.get("name", "")),
+                    dict(tc.get("args") or {}),
+                    valid_item_ids=valid_item_ids,
+                    available_box_ids=available_box_ids,
+                    default_thought=raw_text,
+                )
+                summary = json.dumps(decision, ensure_ascii=False)
+                print(f"[VLM SoM応答(tool)] {summary}")
+                msgs.append({"role": "assistant", "text": summary})
+                return decision
+            print(f"[VLM SoM応答(text)] {raw_text}")
+            decision = parse_som_decision(
+                raw_text,
+                valid_item_ids=valid_item_ids,
+                available_box_ids=available_box_ids,
+            )
+            msgs.append({"role": "assistant", "text": raw_text})
+            return decision
+
+        raw_text = post_vlm_messages(
+            msgs,
+            vlm_url=vlm_url,
+            vlm_model=vlm_model,
+            vlm_provider=vlm_provider,
+            timeout=90,
+        )
+        print(f"[VLM SoM応答] {raw_text}")
+        decision = parse_som_decision(
+            raw_text,
+            valid_item_ids=valid_item_ids,
+            available_box_ids=available_box_ids,
+        )
+        msgs.append({"role": "assistant", "text": raw_text})
+        return decision
+    except Exception:
+        if msgs and msgs[-1].get("role") == "user":
+            msgs.pop()
+        if added_system and msgs and msgs[-1].get("role") == "system":
+            msgs.pop()
+        raise
 
 
 def ask_local_vlm_plan_step(

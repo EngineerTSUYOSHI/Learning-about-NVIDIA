@@ -369,13 +369,9 @@ def main(argv: list[str] | None = None) -> int:
             def _on_limit_reached_prompt(info: dict) -> str:
                 kind = info.get("kind", "limit")
                 reason = info.get("reason", "")
-                placed = info.get("placed") or {}
-                remaining = info.get("remaining") or {}
-                unexpected = info.get("unexpected") or {}
-                print(
-                    f"\n[継続判断] ({kind}) {reason}\n"
-                    f"  現在の投入状況: placed={placed}, 不足={remaining}, 誤投入={unexpected}"
-                )
+                completed = info.get("completed", 0)
+                retries = info.get("retries", 0)
+                print(f"\n[継続判断] ({kind}) {reason} (完了={completed}, リトライ={retries})")
                 while True:
                     ans = _prompt_while_rendering(
                         raw_env,
@@ -396,20 +392,18 @@ def main(argv: list[str] | None = None) -> int:
 
             limit_cb = None if args.instruction else _on_limit_reached_prompt
 
-            if args.pure_llm or args.tool_calling:
-                from isaaclab_tutorial.planning import RobotSkills, UnifiedToolAgent
+            # 1. Pure LLM モード（RL モデルなし：直接 EEF / グリッパー制御）
+            if args.pure_llm or (args.tool_calling and not args.checkpoint):
+                from isaaclab_tutorial.planning import PureLLMToolAgent, RobotSkills
 
-                use_rl_tools = bool(args.tool_calling and args.checkpoint)
-                mode_label = "ToolCalling+RL" if use_rl_tools else "PureLLM"
                 skills = RobotSkills(vec_env, raw_env, policy)
-                agent = UnifiedToolAgent(
+                agent = PureLLMToolAgent(
                     skills,
                     vlm_url=args.vlm_url,
                     vlm_model=args.vlm_model,
                     vlm_provider=args.vlm_provider,
                     mock_vlm=args.mock_vlm,
                     max_turns=args.max_llm_turns,
-                    enable_rl_tools=use_rl_tools,
                     on_limit_reached=limit_cb,
                 )
                 for ep in range(args.episodes):
@@ -423,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             user_in = _prompt_while_rendering(
                                 raw_env,
-                                f"\n[{mode_label} {ep + 1}/{args.episodes}] 指示を入力してください（例: 赤いボールを2個、青いボールを2個箱に入れて、qで終了）> ",
+                                f"\n[PureLLM {ep + 1}/{args.episodes}] 指示を入力してください（qで終了）> ",
                             )
                             if user_in is None:
                                 return 0
@@ -434,15 +428,11 @@ def main(argv: list[str] | None = None) -> int:
                                 return 0
                             instruction = user_in
 
-                        print(
-                            f"\n=== エピソード {ep + 1}/{args.episodes} {mode_label} 開始 "
-                            f"(provider={args.vlm_provider}, model={args.vlm_model}, rl_tools={use_rl_tools}) ==="
-                        )
+                        print(f"\n=== エピソード {ep + 1}/{args.episodes} PureLLM 開始 (model={args.vlm_model}) ===")
                         result = agent.run_instruction(instruction)
                         print(
                             f"=== エピソード {ep + 1} 結果: status={result.status} "
-                            f"(turns={result.turns}, tool_calls={result.tool_calls}, "
-                            f"完了={result.completed_placements}, 理由={result.reason}) ==="
+                            f"(turns={result.turns}, tool_calls={result.tool_calls}, 理由={result.reason}) ==="
                         )
                         if result.status == "stopped":
                             return 0
@@ -452,17 +442,19 @@ def main(argv: list[str] | None = None) -> int:
                         break
                 return 0
 
-            if args.closed_loop:
-                from isaaclab_tutorial.planning import ClosedLoopVLMPlanner, RobotSkills
+            # 2. 主軸 VLM+RL モード（--closed_loop / --tool_calling --checkpoint 共通: Set-of-Mark + 1ターン1VLM）
+            if args.closed_loop or args.tool_calling:
+                from isaaclab_tutorial.planning import RobotSkills, SimpleRobotAgent
 
                 skills = RobotSkills(vec_env, raw_env, policy)
-                planner = ClosedLoopVLMPlanner(
+                agent = SimpleRobotAgent(
                     skills,
                     vlm_url=args.vlm_url,
                     vlm_model=args.vlm_model,
                     vlm_provider=args.vlm_provider,
                     mock_vlm=args.mock_vlm,
                     max_retries=args.max_retries,
+                    max_turns=args.max_llm_turns,
                     simulate_drop_once=args.simulate_drop,
                     on_limit_reached=limit_cb,
                 )
@@ -471,14 +463,13 @@ def main(argv: list[str] | None = None) -> int:
                     _render_initial_frames(raw_env, num_frames=5)
                     if not raw_env.sim.is_running():
                         break
-
                     while True:
                         if args.instruction:
                             instruction = args.instruction
                         else:
                             user_in = _prompt_while_rendering(
                                 raw_env,
-                                f"\n[クローズドループ {ep + 1}/{args.episodes}] 指示を自由に入力してください（例: 赤い箱にいれて / 赤を2個、青を2個入れて、qで終了）> ",
+                                f"\n[VLM+RL {ep + 1}/{args.episodes}] 指示を入力してください（例: 赤を2個、青を2個入れて、qで終了）> ",
                             )
                             if user_in is None:
                                 return 0
@@ -489,11 +480,15 @@ def main(argv: list[str] | None = None) -> int:
                                 return 0
                             instruction = user_in
 
-                        print(f"\n=== エピソード {ep + 1}/{args.episodes} クローズドループ開始 (指示: {instruction}) ===")
-                        result = planner.run_instruction(instruction)
+                        print(
+                            f"\n=== エピソード {ep + 1}/{args.episodes} VLM+RL (Set-of-Mark) 開始 "
+                            f"(provider={args.vlm_provider}, model={args.vlm_model}, 指示={instruction}) ==="
+                        )
+                        result = agent.run_instruction(instruction)
                         print(
                             f"=== エピソード {ep + 1} 結果: status={result.status} "
-                            f"(完了={result.completed_placements}, リトライ={result.retries}, 理由={result.reason}) ==="
+                            f"(turns={result.turns}, 完了={result.completed_placements}, "
+                            f"リトライ={result.retries}, 理由={result.reason}) ==="
                         )
                         if result.status == "stopped":
                             return 0

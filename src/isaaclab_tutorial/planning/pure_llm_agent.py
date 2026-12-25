@@ -1,13 +1,11 @@
-"""統一 Function-Calling ロボットエージェント（外部 LLM / ローカル LLM 共通・RL あり／なし切替対応）。
+"""Pure LLM ツール呼び出しロボットエージェント（RL モデルなし・比較検証用）。
 
-外部 LLM（Gemini / OpenAI 互換）でもローカル LLM（Ollama: gemma4 等）でも同一の
-マルチターン Function Calling（ツール呼び出し）ループでロボットを制御する。
+RL を使わず、LLM が俯瞰＋手首カメラ画像と手先座標を見ながら
+``move_to_pixel`` / ``move_eef`` / ``move_eef_delta`` / ``set_gripper`` / ``go_home`` / ``look_around`` / ``terminate``
+を呼び出して直接制御するシンプルなマルチターンループ。
 
-強化ポイント:
-  - 開始時の指示バリデーション＋色・種別別目標個数の独立管理（``GoalTracker``）
-  - ``place_in_box`` / ``pick_and_place_rl`` 後のホーム退避＋俯瞰カメラによる箱内個数 VLM 視覚確認
-  - 満杯ガード・未把持ガード・対象箱一致ガード・連続エラー即打ち切り
-  - リトライ／ターン上限・VLM エラー時の ``on_limit_reached`` 継続判断コールバック
+※主軸の VLM + RL 制御（``--closed_loop`` / ``--tool_calling --checkpoint ...``）は
+  実機互換 Set-of-Mark 方式の ``SimpleRobotAgent``（``closed_loop_planner.py``）へ一本化済み。
 """
 
 from __future__ import annotations
@@ -21,19 +19,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from isaaclab_tutorial.perception import (
-    SLOT_OFFSETS,
-    SLOT_OFFSETS_BY_SHAPE,
-    ask_vlm_count_objects_in_box,
-    ask_vlm_parse_instruction_goal,
     get_overhead_camera_params,
     post_vlm_messages,
     post_vlm_tool_turn,
 )
-from isaaclab_tutorial.tasks.place_vial.mdp.task import BOX_HEIGHT, BOX_SIZE, discover_scene_boxes
+from isaaclab_tutorial.tasks.place_vial.mdp.task import discover_scene_boxes
 
-from .goal_tracker import GoalTracker
-from .skills import RobotSkills, SkillStatus
-from .vlm_state_machine import resolve_active_box
+from .skills import RobotSkills
 
 BASE_TOOLS: tuple[str, ...] = (
     "move_eef",
@@ -61,12 +53,12 @@ def build_tool_schemas(*, enable_rl_tools: bool = False) -> list[dict[str, objec
     schemas: list[dict[str, object]] = [
         {
             "name": "look_around",
-            "description": "Move the robot arm aside to inspect blind spots under/behind the arm with the overhead camera.",
+            "description": "Move the robot arm aside to inspect blind spots under/behind the arm.",
             "parameters": {"type": "object", "properties": {}},
         },
         {
             "name": "go_home",
-            "description": "Return the robot arm to the home pose and open the gripper to clear the camera view.",
+            "description": "Return the robot arm to the home pose and open the gripper.",
             "parameters": {"type": "object", "properties": {}},
         },
         {
@@ -75,9 +67,9 @@ def build_tool_schemas(*, enable_rl_tools: bool = False) -> list[dict[str, objec
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "u_norm": {"type": "number", "description": "Horizontal pixel coordinate in Image 1 (0..1000, left to right)."},
-                    "v_norm": {"type": "number", "description": "Vertical pixel coordinate in Image 1 (0..1000, top to bottom)."},
-                    "z": {"type": "number", "description": "Target height in meters (0.055..0.24)."},
+                    "u_norm": {"type": "number"},
+                    "v_norm": {"type": "number"},
+                    "z": {"type": "number"},
                 },
                 "required": ["u_norm", "v_norm", "z"],
             },
@@ -88,9 +80,9 @@ def build_tool_schemas(*, enable_rl_tools: bool = False) -> list[dict[str, objec
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "x": {"type": "number", "description": "X position in meters (0.14..0.44)."},
-                    "y": {"type": "number", "description": "Y position in meters (-0.26..0.26)."},
-                    "z": {"type": "number", "description": "Z height in meters (0.055..0.24)."},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "z": {"type": "number"},
                 },
                 "required": ["x", "y", "z"],
             },
@@ -101,9 +93,9 @@ def build_tool_schemas(*, enable_rl_tools: bool = False) -> list[dict[str, objec
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "dx": {"type": "number", "description": "Delta X in meters (-0.08..0.08)."},
-                    "dy": {"type": "number", "description": "Delta Y in meters (-0.08..0.08)."},
-                    "dz": {"type": "number", "description": "Delta Z in meters (-0.08..0.08)."},
+                    "dx": {"type": "number"},
+                    "dy": {"type": "number"},
+                    "dz": {"type": "number"},
                 },
             },
         },
@@ -113,19 +105,19 @@ def build_tool_schemas(*, enable_rl_tools: bool = False) -> list[dict[str, objec
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "state": {"type": "string", "enum": ["open", "close"], "description": "Desired gripper state."},
+                    "state": {"type": "string", "enum": ["open", "close"]},
                 },
                 "required": ["state"],
             },
         },
         {
             "name": "terminate",
-            "description": "Finish the task when all requested color/type counts are completely satisfied (status='done') or the instruction is impossible/nonsensical (status='rejected').",
+            "description": "Finish when all requested objects are placed (status='done') or the instruction is impossible/nonsensical (status='rejected').",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "status": {"type": "string", "enum": ["done", "rejected"], "description": "Completion status."},
-                    "reason": {"type": "string", "description": "Short Japanese summary of why the task ended."},
+                    "status": {"type": "string", "enum": ["done", "rejected"]},
+                    "reason": {"type": "string"},
                 },
                 "required": ["status", "reason"],
             },
@@ -136,55 +128,31 @@ def build_tool_schemas(*, enable_rl_tools: bool = False) -> list[dict[str, objec
         rl_schemas: list[dict[str, object]] = [
             {
                 "name": "rl_pick",
-                "description": (
-                    "Approach the target object at Image 1 normalized coordinates (u_norm, v_norm in 0..1000), "
-                    "grasp and lift it with the trained RL policy, and visually verify via wrist/overhead camera "
-                    "that the grasped object matches expected_label (if mismatch, automatically releases it back on the table)."
-                ),
+                "description": "Grasp and lift the object at Image 1 normalized coordinates (u_norm, v_norm) with RL.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "u_norm": {"type": "number", "description": "Object center X in Image 1 (0..1000, left to right)."},
-                        "v_norm": {"type": "number", "description": "Object center Y in Image 1 (0..1000, top to bottom)."},
-                        "expected_label": {
-                            "type": "string",
-                            "description": "Expected color/part category of the object to grasp (e.g. 'red', 'blue', 'yellow', 'bolt', 'nut', 'peg').",
-                        },
-                    },
+                    "properties": {"u_norm": {"type": "number"}, "v_norm": {"type": "number"}},
                     "required": ["u_norm", "v_norm"],
                 },
             },
             {
                 "name": "place_in_box",
-                "description": (
-                    "Transport the currently held object safely above the specified box, lower it into a free slot, "
-                    "release it, retract, and return placement verification."
-                ),
+                "description": "Place the currently held object into box_id.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "box_id": {"type": "string", "description": "Target box entity ID (e.g. 'box', 'box_red')."},
-                    },
+                    "properties": {"box_id": {"type": "string"}},
                     "required": ["box_id"],
                 },
             },
             {
                 "name": "pick_and_place_rl",
-                "description": (
-                    "Hybrid skill: approach (u_norm, v_norm in Image 1), grasp and lift with RL policy, "
-                    "visually verify the grasped color/type matches expected_label (if wrong, puts it back on the table instead of placing), "
-                    "then transport and place into box_id with automatic free-slot selection and verification."
-                ),
+                "description": "Grasp the object at (u_norm, v_norm) with RL and place it into box_id.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "u_norm": {"type": "number", "description": "Target object center X in Image 1 (0..1000)."},
-                        "v_norm": {"type": "number", "description": "Target object center Y in Image 1 (0..1000)."},
-                        "box_id": {"type": "string", "description": "Target box entity ID (e.g. 'box', 'box_red')."},
-                        "expected_label": {
-                            "type": "string",
-                            "description": "Expected color/part category (e.g. 'red', 'blue', 'yellow', 'bolt', 'nut', 'peg').",
-                        },
+                        "u_norm": {"type": "number"},
+                        "v_norm": {"type": "number"},
+                        "box_id": {"type": "string"},
                     },
                     "required": ["u_norm", "v_norm", "box_id"],
                 },
@@ -197,9 +165,9 @@ def build_tool_schemas(*, enable_rl_tools: bool = False) -> list[dict[str, objec
 
 @dataclass
 class PureLLMAgentResult:
-    """Function-Calling エージェントの 1 指示あたりの実行結果。"""
+    """Pure LLM ツールエージェントの 1 指示あたりの実行結果。"""
 
-    status: str  # "done" | "rejected" | "max_turns" | "vlm_error" | "failed" | "reprompt" | "stopped"
+    status: str  # "done" | "rejected" | "max_turns" | "vlm_error" | "reprompt" | "stopped"
     reason: str
     turns: int = 0
     tool_calls: int = 0
@@ -226,17 +194,6 @@ def pixel_norm_to_local_xy(
     dx_cam = (u - 0.5 * img_w) / fx * dz
     dy_cam = (v - 0.5 * img_h) / fx * dz
     return (cam_pos[0] - dy_cam, cam_pos[1] - dx_cam)
-
-
-def _extract_uv_from_args(args: dict[str, Any]) -> tuple[float, float]:
-    """ツール引数から正規化ピクセル ``(u_norm, v_norm)`` を取り出す（``bbox_2d`` 形式にも対応）。"""
-    if "u_norm" in args and "v_norm" in args:
-        return float(args["u_norm"]), float(args["v_norm"])
-    bbox = args.get("bbox_2d")
-    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-        ymin, xmin, ymax, xmax = [float(v) for v in bbox]
-        return 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
-    raise ValueError(f"座標引数 (u_norm, v_norm) または bbox_2d が見つかりません: {args!r}")
 
 
 def parse_tool_call_response(
@@ -276,11 +233,7 @@ def parse_tool_call_response(
 
 
 class PureLLMToolAgent:
-    """外部 LLM・ローカル LLM 共通の統一 Function-Calling ロボットエージェント。
-
-    ``enable_rl_tools=False`` で Pure LLM（RL なし）、``enable_rl_tools=True`` で
-    VLM + RL ハイブリッド Function Calling モードとして動作する。
-    """
+    """RL なしで手先移動・グリッパー開閉を直接指示するシンプル Pure LLM エージェント。"""
 
     def __init__(
         self,
@@ -294,8 +247,6 @@ class PureLLMToolAgent:
         enable_rl_tools: bool = False,
         use_native_tools: bool = True,
         max_image_turns: int = 1,
-        validate_goal_with_vlm: bool = True,
-        verify_box_with_vlm: bool = True,
         max_consecutive_errors: int = 2,
         on_limit_reached: Callable[[dict[str, Any]], str] | None = None,
     ) -> None:
@@ -304,116 +255,14 @@ class PureLLMToolAgent:
         self.vlm_model = vlm_model
         self.vlm_provider = vlm_provider
         self.mock_vlm = mock_vlm
-        self.max_turns = max_turns
+        self.max_turns = max(1, int(max_turns))
         self.enable_rl_tools = enable_rl_tools
         self.use_native_tools = use_native_tools
-        self.max_image_turns = max_image_turns
-        self.validate_goal_with_vlm = validate_goal_with_vlm
-        self.verify_box_with_vlm = verify_box_with_vlm
+        self.max_image_turns = max(1, int(max_image_turns))
         self.max_consecutive_errors = max(1, int(max_consecutive_errors))
         self.on_limit_reached = on_limit_reached
 
-    def _allowed_tools(self) -> tuple[str, ...]:
-        return VALID_TOOLS if self.enable_rl_tools else BASE_TOOLS
-
-    def _collect_available_boxes(self) -> list[tuple[str, str]]:
-        box_names = discover_scene_boxes(self.skills.raw_env)
-        boxes: list[tuple[str, str]] = []
-        for name in box_names:
-            boxes.append((name, "tabletop box" if name == "box" else name.removeprefix("box_")))
-        return boxes
-
-    def _safe_inventory_outside(self) -> dict[str, int]:
-        fn = getattr(self.skills, "inventory_outside_boxes", None)
-        if callable(fn):
-            return dict(fn())
-        counts: dict[str, int] = {}
-        part_map = getattr(getattr(self.skills.raw_env, "cfg", None), "_so101_part_type_by_entity", {}) or {}
-        for name, _ in self.skills.list_remaining_objects_outside_boxes():
-            cat = str(part_map.get(name, name)).strip().lower()
-            counts[cat] = counts.get(cat, 0) + 1
-        return counts
-
-    def _safe_counts_in_box(self, box_name: str | None) -> dict[str, int] | None:
-        if not box_name:
-            return None
-        fn = getattr(self.skills, "counts_in_box_by_category", None)
-        if callable(fn):
-            return dict(fn(box_name))
-        return None
-
-    def _safe_object_category(self, entity_name: str) -> str:
-        fn = getattr(self.skills, "get_object_category", None)
-        if callable(fn):
-            return str(fn(entity_name))
-        part_map = getattr(getattr(self.skills.raw_env, "cfg", None), "_so101_part_type_by_entity", {}) or {}
-        return str(part_map.get(entity_name, entity_name)).strip().lower()
-
-    def _box_remaining_capacities(self) -> dict[str, int]:
-        caps: dict[str, int] = {}
-        for bid, _ in self._collect_available_boxes():
-            cap = int(self.skills.get_box_capacity(bid))
-            used = int(self.skills.count_objects_in_box(bid))
-            caps[bid] = max(0, cap - used)
-        return caps
-
-    def _build_scene_context(self) -> str:
-        """シナリオに供給トレーや部品山積み情報がある場合に VLM 向け説明文を生成する。"""
-        scenario = getattr(getattr(self.skills.raw_env, "cfg", None), "_scenario", None)
-        trays = getattr(scenario, "trays", None) or ()
-        part_piles = getattr(scenario, "part_piles", None) or ()
-        if not trays or not part_piles:
-            return ""
-        tray_by_id = {t.id: t for t in trays}
-        lines = ["Supply trays with piled parts on the table (pick parts from these trays and place into the target box):"]
-        for pile in part_piles:
-            t = tray_by_id.get(pile.tray_id)
-            t_desc = f"{t.color} tray '{t.id}' at (x={t.pos[0]:.2f}, y={t.pos[1]:.2f})" if t else pile.tray_id
-            lines.append(f"  - {pile.label_ja} ({pile.id}, {pile.count} pcs): inside {t_desc}")
-        return "\n".join(lines)
-
-    def _resolve_slot_offset(self, target_box: str) -> tuple[float, float]:
-        """対象箱の空きスロットオフセット ``(dx, dy)`` を解決する。"""
-        env = self.skills.raw_env
-        env._so101_target_box = target_box
-        box_name, box_color_key, _, (box_shape, _, _, _), _ = resolve_active_box(env, env.scene.env_origins)
-        has_initial_balls = f"{box_name}_ball_0" in env.scene.keys()  # noqa: SIM118
-        if not has_initial_balls:
-            if len(self.skills.list_tabletop_objects()) > 1:
-                slot_table = SLOT_OFFSETS_BY_SHAPE.get(box_shape, SLOT_OFFSETS)
-                return self.skills.find_free_slot_offset(box_name, tuple(slot_table.values()))
-            return (0.0, 0.0)
-        if hasattr(env, "_so101_multibox_empty_slots") and (
-            box_name in env._so101_multibox_empty_slots
-            or (box_color_key is not None and box_color_key in env._so101_multibox_empty_slots)
-        ):
-            s_key = box_name if box_name in env._so101_multibox_empty_slots else box_color_key
-            default_t = env._so101_multibox_empty_slots[s_key][0]
-            return (float(default_t[0]), float(default_t[1]))
-        if hasattr(env, "_so101_empty_slot_offset"):
-            default_t = env._so101_empty_slot_offset[0]
-            return (float(default_t[0]), float(default_t[1]))
-        return (0.0, 0.0)
-
-    def _resolve_box_id(self, raw_box: str | None) -> str:
-        available = discover_scene_boxes(self.skills.raw_env)
-        if not available:
-            return raw_box or "box"
-        if not raw_box:
-            return available[0]
-        low = str(raw_box).strip().lower()
-        for bid in available:
-            if low in (bid.lower(), bid.lower().removeprefix("box_")):
-                return bid
-        return available[0]
-
-    def _encode_rgb(
-        self,
-        rgb_tensor,
-        *,
-        draw_grid: bool = False,
-        draw_crosshair: bool = False,
-    ) -> tuple[str, int, int]:
+    def _encode_rgb(self, rgb_tensor, *, draw_grid: bool = False, draw_crosshair: bool = False) -> tuple[str, int, int]:
         import numpy as np
         from PIL import Image, ImageDraw
 
@@ -424,174 +273,36 @@ class PureLLMToolAgent:
         w, h = pil_img.size
         if draw_grid:
             draw = ImageDraw.Draw(pil_img)
-            for val in range(100, 1000, 100):
-                px = int(round(val / 1000.0 * w))
-                py = int(round(val / 1000.0 * h))
+            for tick in (200, 400, 500, 600, 800):
+                px = int(round(tick / 1000.0 * w))
+                py = int(round(tick / 1000.0 * h))
                 draw.line([(px, 0), (px, h)], fill=(255, 255, 0), width=1)
                 draw.line([(0, py), (w, py)], fill=(255, 255, 0), width=1)
-                draw.text((px + 2, 2), str(val), fill=(255, 255, 0))
-                draw.text((2, py + 2), str(val), fill=(255, 255, 0))
+                draw.text((min(px + 2, w - 28), 4), str(tick), fill=(255, 255, 0))
+                draw.text((4, min(py + 2, h - 14)), str(tick), fill=(255, 255, 0))
         if draw_crosshair:
             draw = ImageDraw.Draw(pil_img)
-            cx, cy = int(round(w * 0.59)), int(round(h * 0.68))
-            draw.line([(cx, 0), (cx, h)], fill=(255, 60, 60), width=1)
-            draw.line([(0, cy), (w, cy)], fill=(255, 60, 60), width=1)
-            r = 16
-            draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(255, 60, 60), width=2)
+            cx, cy = w // 2, h // 2
+            draw.line([(cx - 18, cy), (cx + 18, cy)], fill=(255, 60, 60), width=2)
+            draw.line([(cx, cy - 18), (cx, cy + 18)], fill=(255, 60, 60), width=2)
         buf = io.BytesIO()
         pil_img.save(buf, format="PNG")
         return base64.b64encode(buf.getvalue()).decode("ascii"), w, h
 
-    def _build_initial_manual(self, instruction: str, box_info: list[str], has_wrist_view: bool) -> str:
-        """システムプロンプトとして先頭に固定するロボット操作マニュアル。"""
-        wrist_manual = (
-            "- Image 2 (Wrist camera): mounted on the gripper looking down at the jaws and tabletop. "
-            "A RED CROSSHAIR marks the exact center between the gripper jaws.\n"
-            "  - In Image 2: ABOVE crosshair -> (+dx); BELOW -> (-dx); LEFT -> (+dy); RIGHT -> (-dy).\n"
-            if has_wrist_view
-            else ""
-        )
-        scene_ctx = self._build_scene_context()
-        scene_ctx_block = f"{scene_ctx}\n" if scene_ctx else ""
-
-        if self.enable_rl_tools:
-            return (
-                "=== ROBOT OPERATION MANUAL (SO-101 HYBRID FUNCTION CALLING + RL) ===\n"
-                "You control an SO-101 robot arm using Function Calling tools.\n"
-                "1. Camera Views:\n"
-                "- Image 1 (Overhead camera): top-down view with yellow 0..1000 coordinate grid "
-                "(u_norm left->right, v_norm top->bottom). Always read object (u_norm, v_norm) from Image 1.\n"
-                f"{wrist_manual}"
-                f"2. Known Target Boxes on Table: {', '.join(box_info)}\n"
-                f"{scene_ctx_block}"
-                "3. Strict Rules:\n"
-                "   - If the instruction is nonsensical, gibberish, unrelated to table manipulation, or asks for a non-existent color/part/box, "
-                "IMMEDIATELY call `terminate(status='rejected', reason='<Japanese reason>')` without moving the robot.\n"
-                "   - For picking and placing an object, prefer calling `pick_and_place_rl(u_norm, v_norm, box_id, expected_label)` "
-                "(or `rl_pick(u_norm, v_norm, expected_label)` followed by `place_in_box(box_id)`). ALWAYS fill `expected_label` with the color/part you intend to grasp so post-grasp visual verification can catch wrong grasps.\n"
-                "   - Track color/type counts independently using the provided Goal Progress. Never call `terminate(status='done')` if any requested color/part count is still short.\n"
-                "   - If the target might be hidden under the robot arm, call `look_around()` first.\n"
-                "   - When ALL requested color/type counts are satisfied, call `terminate(status='done', reason='<Japanese summary>')`.\n"
-                f'4. Original user instruction (ALWAYS obey this goal): "{instruction}"\n'
-                "Call the appropriate tool(s) via function calling (or if responding in text, output JSON only: "
-                '{"thought": "<short Japanese>", "calls": [{"tool": "<name>", "args": {...}}]}).'
-            )
-
+    def _build_system_prompt(self, instruction: str, box_info: list[str], has_wrist: bool) -> str:
+        wrist_note = "Image 2 is the wrist camera (red crosshair = gripper center).\n" if has_wrist else ""
         return (
-            "=== ROBOT OPERATION MANUAL (SO-101 6-DOF ARM, NO RL/VLA) ===\n"
-            "1. Coordinate System (meters, robot-base frame):\n"
-            "   - +X: forward away from robot base (UP in Image 1)\n"
-            "   - -X: backward toward robot base (DOWN in Image 1)\n"
-            "   - +Y: robot's left (LEFT in Image 1)\n"
-            "   - -Y: robot's right (RIGHT in Image 1)\n"
-            "   - +Z: upward, -Z: downward (tabletop surface z=0.035m)\n"
-            "2. Physical Dimensions:\n"
-            "   - Target ball diameter: ~0.05m (ball center z=0.060m, top z=0.085m)\n"
-            "   - Safe hover height above ball: z=0.12m; grasping height (jaws around ball center): z=0.055m\n"
-            "   - Safe transport height above boxes: z=0.16m; box release height: z=0.10m\n"
-            "   - Workspace bounds: x in [0.14, 0.44], y in [-0.26, 0.26], z in [0.038, 0.28]\n"
-            "3. Camera Views:\n"
-            "- Image 1 (Overhead camera): top-down view with yellow 0..1000 coordinate grid (u_norm left->right, v_norm top->bottom).\n"
-            f"{wrist_manual}"
-            f"4. Known Boxes on Table: {', '.join(box_info)}\n"
-            f"{scene_ctx_block}"
-            "5. Step-by-Step Procedure:\n"
-            "   - If the instruction is nonsensical or impossible on this table, IMMEDIATELY call terminate(status='rejected', reason='<Japanese>').\n"
-            "   Step A: Read (u_norm, v_norm) of the target ball OUTSIDE the box from Image 1 yellow grid, open gripper, move_to_pixel(z=0.12).\n"
-            "   Step B: Look at Image 2 (red crosshair) & compare with previous turn. Use move_eef_delta(dx, dy, 0) to center the ball in the red circle.\n"
-            "   Step C: Once centered, descend to z=0.055 (keeping the same x, y), call set_gripper('close'), then lift to z=0.16.\n"
-            "   Step D: Check tool result 'holding': if holding=false, DO NOT repeat the same coordinates—open gripper, lift or go_home, check where the ball shifted, and adjust.\n"
-            "   Step E: If holding=true, move above an empty slot in the target box (z=0.16), lower to z=0.10, set_gripper('open'), go_home, visually verify, then call terminate(status='done').\n\n"
-            f'User instruction (ALWAYS obey this goal): "{instruction}"\n'
-            "Call the appropriate tool(s) via function calling (or if responding in text, output JSON only: "
-            '{"thought": "<short Japanese reasoning>", "calls": [{"tool": "<name>", "args": {...}}]}).'
+            "You control an SO-101 robot arm directly via tools (NO RL policy).\n"
+            f"Destination boxes: {', '.join(box_info) or 'box'}.\n"
+            f"Image 1 is the top-down overhead camera with 0..1000 yellow grid.\n{wrist_note}"
+            f'User instruction: "{instruction}"\n'
+            "Rules:\n"
+            "1. If the instruction is nonsensical or impossible, IMMEDIATELY call terminate(status='rejected', reason='<Japanese>').\n"
+            "2. Otherwise move above the target (move_to_pixel z=0.12), refine with move_eef_delta, descend (z=0.055), "
+            "set_gripper('close'), lift (z=0.16), move over the box, release, go_home, verify visually, then call terminate(status='done').\n"
+            "Respond via tool call or JSON: "
+            '{"thought": "<Japanese>", "calls": [{"tool": "<name>", "args": {...}}]}'
         )
-
-    def _build_turn_update(
-        self,
-        turn: int,
-        turn_budget: int,
-        instruction: str,
-        eef_xyz: tuple[float, float, float],
-        gripper_open: bool,
-        last_results: list[dict[str, Any]],
-        completed_placements: int = 0,
-        goal_progress_text: str = "",
-    ) -> str:
-        res_text = json.dumps(last_results, ensure_ascii=False) if last_results else "[]"
-        prog_line = f"{goal_progress_text}\n" if goal_progress_text else ""
-        extra_line = f"Completed placements so far: {completed_placements}\n" if self.enable_rl_tools else ""
-        return (
-            f"[Turn {turn}/{turn_budget} Observation]\n"
-            f'User instruction (goal): "{instruction}"\n'
-            f"{prog_line}"
-            f"{extra_line}"
-            f"Current EEF [m]: x={eef_xyz[0]:.3f}, y={eef_xyz[1]:.3f}, z={eef_xyz[2]:.3f}, "
-            f"gripper={'open' if gripper_open else 'closed'}\n"
-            f"Previous turn tool results: {res_text}\n"
-            "Compare the latest camera image(s) with previous turns and call the next tool(s)."
-        )
-
-    def _mock_decide(self, turn: int) -> dict[str, Any]:
-        """``--mock_vlm`` 明示指定時のみの決定論的ツールシーケンス（オフライン検証用）。"""
-        env = self.skills.raw_env
-        origins = env.scene.env_origins[0]
-        remaining = self.skills.list_remaining_objects_outside_boxes()
-        box_names = discover_scene_boxes(env)
-        target_box = box_names[0] if box_names else "box"
-
-        if self.enable_rl_tools:
-            if turn == 1 and remaining:
-                cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
-                obj_name, (ox, oy) = remaining[0]
-                dz = max(cam_pos[2] - 0.06, 0.1)
-                fx = (focal_length / horizontal_aperture) * 640
-                u_norm = (0.5 * 640 + (cam_pos[1] - oy) * fx / dz) / 640 * 1000.0
-                v_norm = (0.5 * 480 + (cam_pos[0] - ox) * fx / dz) / 480 * 1000.0
-                return {
-                    "thought": "モック(RL Hybrid): pick_and_place_rl で対象を把持して箱へ投入します。",
-                    "calls": [
-                        {
-                            "tool": "pick_and_place_rl",
-                            "args": {
-                                "u_norm": round(u_norm, 1),
-                                "v_norm": round(v_norm, 1),
-                                "box_id": target_box,
-                                "expected_label": self._safe_object_category(obj_name),
-                            },
-                        }
-                    ],
-                }
-            return {
-                "thought": "モック(RL Hybrid): 完了",
-                "calls": [{"tool": "terminate", "args": {"status": "done", "reason": "モックRLツール実行完了"}}],
-            }
-
-        b_pos = env.scene[target_box].data.root_pos_w.torch[0] - origins
-        bx, by = float(b_pos[0]), float(b_pos[1])
-
-        if turn == 1 and remaining:
-            _, (ox, oy) = remaining[0]
-            return {
-                "thought": "モック: 対象物の真上へ移動して開いた爪で降下・把持します。",
-                "calls": [
-                    {"tool": "set_gripper", "args": {"state": "open"}},
-                    {"tool": "move_eef", "args": {"x": ox, "y": oy, "z": 0.13}},
-                    {"tool": "move_eef", "args": {"x": ox, "y": oy, "z": 0.060}},
-                    {"tool": "set_gripper", "args": {"state": "close"}},
-                ],
-            }
-        if turn == 2:
-            return {
-                "thought": "モック: 持ち上げて箱上へ運搬しリリースします。",
-                "calls": [
-                    {"tool": "move_eef", "args": {"x": bx, "y": by, "z": 0.16}},
-                    {"tool": "move_eef", "args": {"x": bx, "y": by, "z": 0.10}},
-                    {"tool": "set_gripper", "args": {"state": "open"}},
-                    {"tool": "go_home", "args": {}},
-                ],
-            }
-        return {"thought": "モック完了", "calls": [{"tool": "terminate", "args": {"status": "done", "reason": "モックツール実行完了"}}]}
 
     def _decide_next_calls(
         self,
@@ -599,9 +310,7 @@ class PureLLMToolAgent:
         schemas: list[dict[str, object]],
         turn: int,
     ) -> dict[str, Any]:
-        """ネイティブ Function Calling を優先実行し、テキスト応答時は JSON パースへフォールバックする。"""
-        mode_tag = "ToolAgent+RL" if self.enable_rl_tools else "PureLLM"
-        allowed = self._allowed_tools()
+        allowed = BASE_TOOLS
         if self.use_native_tools:
             resp = post_vlm_tool_turn(
                 conversation,
@@ -614,17 +323,17 @@ class PureLLMToolAgent:
             native_calls = resp.get("tool_calls") or []
             raw_text = str(resp.get("text", "")).strip()
             if native_calls:
-                calls: list[dict[str, Any]] = []
+                calls = []
                 for tc in native_calls:
                     tname = str(tc.get("name", "")).strip().lower()
                     if tname not in allowed:
-                        raise ValueError(f"不明または未許可のツール名です: {tname!r} (許可: {allowed})")
+                        raise ValueError(f"未許可ツール: {tname!r}")
                     calls.append({"tool": tname, "args": dict(tc.get("args") or {})})
                 summary = json.dumps({"thought": raw_text, "calls": calls}, ensure_ascii=False)
-                print(f"[{mode_tag} NativeTool応答 turn={turn}] {summary}")
+                print(f"[PureLLM NativeTool turn={turn}] {summary}")
                 conversation.append({"role": "assistant", "text": summary})
                 return {"thought": raw_text, "calls": calls}
-            print(f"[{mode_tag} 応答 turn={turn}] {raw_text}")
+            print(f"[PureLLM 応答 turn={turn}] {raw_text}")
             conversation.append({"role": "assistant", "text": raw_text})
             return parse_tool_call_response(raw_text, allowed_tools=allowed)
 
@@ -635,382 +344,137 @@ class PureLLMToolAgent:
             vlm_provider=self.vlm_provider,
             timeout=120,
         )
-        print(f"[{mode_tag} 応答 turn={turn}] {raw_text}")
+        print(f"[PureLLM 応答 turn={turn}] {raw_text}")
         conversation.append({"role": "assistant", "text": raw_text})
         return parse_tool_call_response(raw_text, allowed_tools=allowed)
 
-    def _ask_limit_action(
-        self,
-        *,
-        kind: str,
-        reason: str,
-        turns: int,
-        completed: int,
-        goal: GoalTracker,
-    ) -> str:
+    def _ask_limit_action(self, *, kind: str, reason: str, turns: int, completed: int) -> str:
         if self.on_limit_reached is None:
             return "abort"
-        current_in_box = self._safe_counts_in_box(goal.target_box)
-        ev = goal.evaluate(current_in_box)
-        choice = self.on_limit_reached(
-            {
-                "kind": kind,
-                "reason": reason,
-                "turns": turns,
-                "completed": completed,
-                "target_counts": dict(goal.target_counts),
-                "placed": dict(ev["placed"]),  # type: ignore[arg-type]
-                "remaining": dict(ev["remaining"]),  # type: ignore[arg-type]
-                "unexpected": dict(ev["unexpected"]),  # type: ignore[arg-type]
-            }
-        )
+        choice = self.on_limit_reached({"kind": kind, "reason": reason, "turns": turns, "completed": completed})
         return str(choice or "abort").strip().lower()
 
-    def _count_box_objects_visually(
-        self,
-        rgb: Any,
-        target_box: str,
-        goal: GoalTracker,
-    ) -> dict[str, object]:
-        """投入・ホーム退避後の俯瞰カメラ画像（＋箱クロップ）から VLM で箱内の色・種別別個数を数える。"""
-        env = self.skills.raw_env
-        cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
-        box_local_xy: tuple[float, float] | None = None
-        box_shape = "square"
-        box_size_x = BOX_SIZE
-        box_size_y = BOX_SIZE
-        box_height = BOX_HEIGHT
-        try:
-            scene = env.scene
-            if target_box in scene:
-                ent = scene[target_box]
-                origins = scene.env_origins[0]
-                pos = ent.data.root_pos_w.torch[0] - origins
-                box_local_xy = (float(pos[0]), float(pos[1]))
-                spawn = getattr(getattr(ent, "cfg", None), "spawn", None)
-                if spawn is not None:
-                    box_shape = str(getattr(spawn, "shape", "square"))
-                    base_sz = float(getattr(spawn, "size", BOX_SIZE))
-                    box_size_x = float(getattr(spawn, "size_x", None) or base_sz)
-                    box_size_y = float(getattr(spawn, "size_y", None) or base_sz)
-                    box_height = float(getattr(spawn, "height", BOX_HEIGHT))
-        except Exception:
-            box_local_xy = None
-
-        known_cats = sorted(
-            {
-                str(c).strip().lower()
-                for c in (
-                    list(self._safe_inventory_outside().keys())
-                    + list((self._safe_counts_in_box(target_box) or {}).keys())
-                    + list(goal.target_counts.keys())
-                )
-                if c and str(c).strip()
-            }
-        )
-        return ask_vlm_count_objects_in_box(
-            rgb,
-            box_id=target_box,
-            box_local_xy=box_local_xy,
-            cam_pos=cam_pos,
-            focal_length=focal_length,
-            horizontal_aperture=horizontal_aperture,
-            box_shape=box_shape,
-            box_size_x=box_size_x,
-            box_size_y=box_size_y,
-            box_height=box_height,
-            known_categories=known_cats or None,
-            vlm_url=self.vlm_url,
-            vlm_model=self.vlm_model,
-            vlm_provider=self.vlm_provider,
-        )
-
-    def run_instruction(self, instruction: str) -> PureLLMAgentResult:
-        """自然文指示を統一 Function-Calling ループで実行する。"""
-        history: list[dict[str, Any]] = []
-        total_tool_calls = 0
-        completed_placements = 0
-        last_picked_object: str | None = None
-        consecutive_errors = 0
-        done_pushbacks = 0
-        latest_visual_box_counts: dict[str, int] | None = None
+    def _mock_decide(self, turn: int) -> dict[str, Any]:
         env = self.skills.raw_env
         origins = env.scene.env_origins[0]
-        mode_tag = "ToolAgent+RL" if self.enable_rl_tools else "PureLLM"
-        schemas = build_tool_schemas(enable_rl_tools=self.enable_rl_tools)
-        available_boxes = self._collect_available_boxes()
-        goal = GoalTracker()
+        box_names = discover_scene_boxes(env)
+        bx, by = 0.35, -0.15
+        if box_names and box_names[0] in env.scene:
+            bp = env.scene[box_names[0]].data.root_pos_w.torch[0] - origins
+            bx, by = float(bp[0]), float(bp[1])
+        if turn == 1:
+            return {
+                "thought": "モック: 接近して把持",
+                "calls": [
+                    {"tool": "set_gripper", "args": {"state": "open"}},
+                    {"tool": "move_eef", "args": {"x": 0.25, "y": 0.08, "z": 0.13}},
+                    {"tool": "move_eef", "args": {"x": 0.25, "y": 0.08, "z": 0.06}},
+                    {"tool": "set_gripper", "args": {"state": "close"}},
+                ],
+            }
+        if turn == 2:
+            return {
+                "thought": "モック: 箱上へ運んで解放",
+                "calls": [
+                    {"tool": "move_eef", "args": {"x": bx, "y": by, "z": 0.16}},
+                    {"tool": "move_eef", "args": {"x": bx, "y": by, "z": 0.10}},
+                    {"tool": "set_gripper", "args": {"state": "open"}},
+                    {"tool": "go_home", "args": {}},
+                ],
+            }
+        return {"thought": "モック完了", "calls": [{"tool": "terminate", "args": {"status": "done", "reason": "モック完了"}}]}
+
+    def run_instruction(self, instruction: str) -> PureLLMAgentResult:
+        """自然文指示を Pure LLM マルチターンツール呼び出しで実行する。"""
+        history: list[dict[str, Any]] = []
+        total_tool_calls = 0
+        consecutive_errors = 0
+        env = self.skills.raw_env
+        origins = env.scene.env_origins[0]
+        schemas = build_tool_schemas(enable_rl_tools=False)
+        cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
 
         home_st = self.skills.go_home()
         if not home_st.ok:
             return PureLLMAgentResult(status="stopped", reason=home_st.reason, history=history)
 
-        # 0. 初回指示バリデーション＆色・種別別目標個数の構造化（意味不明・不可能指示を即 reject）
-        if not self.mock_vlm and self.validate_goal_with_vlm:
-            parsed_goal: dict[str, object] | None = None
-            while parsed_goal is None:
-                rgb_init = self.skills.observe()
-                try:
-                    parsed_goal = ask_vlm_parse_instruction_goal(
-                        rgb_init,
-                        instruction=instruction,
-                        available_boxes=available_boxes,
-                        available_inventory=self._safe_inventory_outside(),
-                        box_capacity_by_id=self._box_remaining_capacities(),
-                        vlm_url=self.vlm_url,
-                        vlm_model=self.vlm_model,
-                        vlm_provider=self.vlm_provider,
-                        scene_context=self._build_scene_context() or None,
-                    )
-                except Exception as err:
-                    msg = f"指示解析の VLM 呼び出しに失敗しました（モック自動切替なし）: {err}"
-                    print(f"[{mode_tag} エラー] {msg}")
-                    history.append({"event": "goal_parse_vlm_error", "error": str(err)})
-                    choice = self._ask_limit_action(
-                        kind="vlm_error", reason=msg, turns=0, completed=0, goal=goal
-                    )
-                    if choice == "continue":
-                        # 検証を飛ばさずに目標解析を再試行する
-                        continue
-                    if choice == "reprompt":
-                        return PureLLMAgentResult(status="reprompt", reason=msg, history=history)
-                    if choice == "quit":
-                        return PureLLMAgentResult(status="stopped", reason=msg, history=history)
-                    return PureLLMAgentResult(status="vlm_error", reason=msg, history=history)
-
-            history.append({"event": "goal_parsed", "goal": parsed_goal})
-            if not parsed_goal["executable"]:
-                return PureLLMAgentResult(
-                    status="rejected",
-                    reason=str(parsed_goal["reason"]),
-                    turns=0,
-                    tool_calls=0,
-                    completed_placements=0,
-                    history=history,
-                )
-            tbox = str(parsed_goal["target_box"]) if parsed_goal.get("target_box") else None
-            goal = GoalTracker(
-                target_box=tbox,
-                target_counts=dict(parsed_goal.get("target_counts") or {}),  # type: ignore[arg-type]
-                any_count=int(parsed_goal["any_count"]) if parsed_goal.get("any_count") else None,
-                baseline_counts=self._safe_counts_in_box(tbox) or {},
-            )
-            print(f"[{mode_tag} 目標確定] box={goal.target_box} {goal.format_progress_text(self._safe_counts_in_box(goal.target_box))}")
-
-        def _current_box_counts(box_name: str | None) -> dict[str, int] | None:
-            if not self.mock_vlm and self.verify_box_with_vlm and latest_visual_box_counts is not None:
-                return dict(latest_visual_box_counts)
-            return self._safe_counts_in_box(box_name)
-
-        cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(env)
         conversation: list[dict[str, object]] = []
         last_turn_results: list[dict[str, Any]] = []
-
         turn = 0
-        turn_budget = max(1, int(self.max_turns))
+        turn_budget = self.max_turns
 
         while True:
             if turn >= turn_budget:
                 msg = f"最大ターン数（{turn_budget}）に達しました。"
-                choice = self._ask_limit_action(
-                    kind="turn_limit", reason=msg, turns=turn, completed=completed_placements, goal=goal
-                )
+                choice = self._ask_limit_action(kind="turn_limit", reason=msg, turns=turn, completed=0)
                 if choice == "continue":
                     turn_budget += max(4, self.max_turns // 2)
                 elif choice == "reprompt":
-                    return PureLLMAgentResult(
-                        status="reprompt",
-                        reason=msg,
-                        turns=turn,
-                        tool_calls=total_tool_calls,
-                        completed_placements=completed_placements,
-                        history=history,
-                    )
+                    return PureLLMAgentResult("reprompt", msg, turn, total_tool_calls, 0, history)
                 elif choice == "quit":
-                    return PureLLMAgentResult(
-                        status="stopped",
-                        reason="ユーザー終了",
-                        turns=turn,
-                        tool_calls=total_tool_calls,
-                        completed_placements=completed_placements,
-                        history=history,
-                    )
+                    return PureLLMAgentResult("stopped", "ユーザー終了", turn, total_tool_calls, 0, history)
                 else:
-                    return PureLLMAgentResult(
-                        status="max_turns",
-                        reason=msg,
-                        turns=turn,
-                        tool_calls=total_tool_calls,
-                        completed_placements=completed_placements,
-                        history=history,
-                    )
+                    return PureLLMAgentResult("max_turns", msg, turn, total_tool_calls, 0, history)
 
             turn += 1
             rgb = self.skills.observe()
             img_b64, img_w, img_h = self._encode_rgb(rgb, draw_grid=True)
-            images_b64: list[str] = [img_b64]
+            images_b64 = [img_b64]
             observe_wrist = getattr(self.skills, "observe_wrist", None)
             wrist_rgb = observe_wrist() if callable(observe_wrist) else None
-            has_wrist = wrist_rgb is not None
             if wrist_rgb is not None:
                 wrist_b64, _, _ = self._encode_rgb(wrist_rgb, draw_crosshair=True)
                 images_b64.append(wrist_b64)
             eef_xyz = self.skills.get_eef_pos()
             gripper_open = bool(getattr(env, "_so101_vlm_gripper_open", [True])[0])
 
-            box_info: list[str] = []
+            box_info = []
             for bname in discover_scene_boxes(env):
-                bp = env.scene[bname].data.root_pos_w.torch[0] - origins
-                box_info.append(f"{bname}@(x={float(bp[0]):.2f},y={float(bp[1]):.2f})")
-
-            progress_text = goal.format_progress_text(_current_box_counts(goal.target_box))
+                if bname in env.scene:
+                    bp = env.scene[bname].data.root_pos_w.torch[0] - origins
+                    box_info.append(f"{bname}@(x={float(bp[0]):.2f},y={float(bp[1]):.2f})")
 
             if self.mock_vlm:
                 decision = self._mock_decide(turn)
             else:
                 if not conversation:
                     conversation.append(
-                        {"role": "system", "text": self._build_initial_manual(instruction, box_info, has_wrist)}
+                        {"role": "system", "text": self._build_system_prompt(instruction, box_info, wrist_rgb is not None)}
                     )
-                user_text = self._build_turn_update(
-                    turn,
-                    turn_budget,
-                    instruction,
-                    eef_xyz,
-                    gripper_open,
-                    last_turn_results,
-                    completed_placements=completed_placements,
-                    goal_progress_text=progress_text,
+                user_text = (
+                    f"[Turn {turn}/{turn_budget}] Instruction: \"{instruction}\"\n"
+                    f"EEF [m]: x={eef_xyz[0]:.3f}, y={eef_xyz[1]:.3f}, z={eef_xyz[2]:.3f}, "
+                    f"gripper={'open' if gripper_open else 'closed'}\n"
+                    f"Last results: {json.dumps(last_turn_results, ensure_ascii=False)}"
                 )
                 conversation.append({"role": "user", "text": user_text, "images": images_b64})
                 user_indices = [i for i, m in enumerate(conversation) if m.get("role") == "user"]
-                keep_n = max(1, int(self.max_image_turns))
-                for old_idx in user_indices[:-keep_n]:
+                for old_idx in user_indices[: -self.max_image_turns]:
                     conversation[old_idx] = {"role": "user", "text": conversation[old_idx]["text"], "images": []}
                 try:
                     decision = self._decide_next_calls(conversation, schemas, turn)
+                    consecutive_errors = 0
                 except Exception as err:
                     if conversation and conversation[-1].get("role") == "user":
                         conversation.pop()
                     consecutive_errors += 1
                     history.append({"turn": turn, "event": "llm_error", "error": str(err)})
                     last_turn_results = [{"event": "llm_error", "error": str(err)}]
-                    print(f"[{mode_tag} エラー turn={turn} ({consecutive_errors}/{self.max_consecutive_errors})] {err}")
                     if consecutive_errors >= self.max_consecutive_errors:
-                        msg = f"LLM 応答エラーが {consecutive_errors} 回連続したため中断しました: {err}"
-                        choice = self._ask_limit_action(
-                            kind="vlm_error", reason=msg, turns=turn, completed=completed_placements, goal=goal
-                        )
+                        msg = f"LLM 応答エラーが {consecutive_errors} 回連続しました: {err}"
+                        choice = self._ask_limit_action(kind="vlm_error", reason=msg, turns=turn, completed=0)
                         if choice == "continue":
                             consecutive_errors = 0
                             turn_budget += 4
                             continue
                         if choice == "reprompt":
-                            return PureLLMAgentResult(
-                                status="reprompt",
-                                reason=msg,
-                                turns=turn,
-                                tool_calls=total_tool_calls,
-                                completed_placements=completed_placements,
-                                history=history,
-                            )
+                            return PureLLMAgentResult("reprompt", msg, turn, total_tool_calls, 0, history)
                         if choice == "quit":
-                            return PureLLMAgentResult(
-                                status="stopped",
-                                reason="ユーザー終了",
-                                turns=turn,
-                                tool_calls=total_tool_calls,
-                                completed_placements=completed_placements,
-                                history=history,
-                            )
-                        return PureLLMAgentResult(
-                            status="vlm_error",
-                            reason=msg,
-                            turns=turn,
-                            tool_calls=total_tool_calls,
-                            completed_placements=completed_placements,
-                            history=history,
-                        )
+                            return PureLLMAgentResult("stopped", "ユーザー終了", turn, total_tool_calls, 0, history)
+                        return PureLLMAgentResult("vlm_error", msg, turn, total_tool_calls, 0, history)
                     continue
 
-            print(f"[{mode_tag} 思考 turn={turn}] {decision.get('thought', '')}")
             last_turn_results = []
-            turn_had_vlm_error = False
-
-            def _finalize_placement(place_st: SkillStatus, target_obj: str, box_id: str) -> SkillStatus:
-                nonlocal completed_placements, last_picked_object, latest_visual_box_counts
-                nonlocal turn_had_vlm_error, consecutive_errors
-
-                eval_box = goal.target_box or box_id
-                in_box = self.skills.is_object_in_box(target_obj, box_id)
-                cat = self._safe_object_category(target_obj)
-                last_picked_object = None
-                home_after = self.skills.go_home()
-                if not home_after.ok:
-                    return SkillStatus(ok=False, reason=home_after.reason, steps=place_st.steps)
-
-                if not self.mock_vlm and self.verify_box_with_vlm:
-                    rgb_after = self.skills.observe()
-                    prev_total = (
-                        sum(latest_visual_box_counts.values())
-                        if latest_visual_box_counts is not None
-                        else sum(goal.baseline_counts.values())
-                    )
-                    try:
-                        box_check = self._count_box_objects_visually(rgb_after, eval_box, goal)
-                    except Exception as err:
-                        turn_had_vlm_error = True
-                        consecutive_errors += 1
-                        return SkillStatus(
-                            ok=False,
-                            reason="box_verify_vlm_error",
-                            steps=place_st.steps,
-                            details={"box_id": box_id, "error": str(err)},
-                        )
-                    visual_counts: dict[str, int] = dict(box_check["counts"])  # type: ignore[arg-type]
-                    visual_total = int(box_check["total"])  # type: ignore[arg-type]
-                    latest_visual_box_counts = visual_counts
-                    placed_detected = (visual_total > prev_total) or in_box
-                    if placed_detected:
-                        completed_placements += 1
-                        if not goal.target_box or box_id == goal.target_box:
-                            goal.record_placement(cat)
-                    else:
-                        place_st.ok = False
-                        place_st.reason = "not_verified_in_box"
-                    ev_now = goal.evaluate(visual_counts)
-                    prog_now = goal.format_progress_text(visual_counts)
-                    print(f"[{mode_tag} 箱内確認] box={eval_box} counts={visual_counts} | {prog_now}")
-                    place_st.details = {
-                        **place_st.details,
-                        "box_id": box_id,
-                        "object": target_obj,
-                        "category": cat,
-                        "verified_in_box": placed_detected,
-                        "completed_placements": completed_placements,
-                        "box_visual_check": box_check,
-                        "goal_progress": prog_now,
-                        "goal_satisfied": bool(ev_now["satisfied"]),
-                    }
-                    return place_st
-
-                if in_box:
-                    completed_placements += 1
-                    if not goal.target_box or box_id == goal.target_box:
-                        goal.record_placement(cat)
-                else:
-                    place_st.ok = False
-                    place_st.reason = "not_verified_in_box"
-                place_st.details = {
-                    **place_st.details,
-                    "box_id": box_id,
-                    "object": target_obj,
-                    "category": cat,
-                    "verified_in_box": in_box,
-                    "completed_placements": completed_placements,
-                }
-                return place_st
-
             for call in decision["calls"]:
                 tool = call["tool"]
                 args = call.get("args") or {}
@@ -1018,123 +482,18 @@ class PureLLMToolAgent:
 
                 if tool in ("terminate", "done", "reject"):
                     if tool == "terminate":
-                        raw_status = str(args.get("status", "done")).strip().lower()
-                        final_status = "rejected" if raw_status in ("reject", "rejected") else "done"
+                        raw_st = str(args.get("status", "done")).strip().lower()
+                        final_status = "rejected" if raw_st in ("reject", "rejected") else "done"
                     else:
                         final_status = "rejected" if tool == "reject" else "done"
-                    default_reason = "実行不可" if final_status == "rejected" else "完了"
-                    reason = str(args.get("reason", decision.get("thought") or default_reason))
-
-                    if final_status == "done" and goal.has_structured_goal:
-                        ev = goal.evaluate(_current_box_counts(goal.target_box))
-                        if not ev["satisfied"]:
-                            if done_pushbacks < 1 and self.skills.list_remaining_objects_outside_boxes():
-                                done_pushbacks += 1
-                                entry = {
-                                    "turn": turn,
-                                    "tool": tool,
-                                    "ok": False,
-                                    "reason": "goal_not_satisfied_yet",
-                                    "details": {"remaining": ev["remaining"], "unexpected": ev["unexpected"]},
-                                }
-                                history.append(entry)
-                                last_turn_results.append(entry)
-                                print(f"[{mode_tag} 完了ガード] 目標未達のため継続を要求: {ev}")
-                                break
-                            final_status = "failed"
-                            reason = f"目標未達のまま終了判断されました（不足: {ev['remaining']}, 誤投入: {ev['unexpected']}）。"
-
+                    reason = str(args.get("reason", decision.get("thought") or ("実行不可" if final_status == "rejected" else "完了")))
                     history.append({"turn": turn, "tool": tool, "status": final_status, "reason": reason})
-                    return PureLLMAgentResult(
-                        status=final_status,
-                        reason=reason,
-                        turns=turn,
-                        tool_calls=total_tool_calls,
-                        completed_placements=completed_placements,
-                        history=history,
-                    )
+                    return PureLLMAgentResult(final_status, reason, turn, total_tool_calls, 0, history)
 
-                if tool == "rl_pick" and self.enable_rl_tools:
-                    u_norm, v_norm = _extract_uv_from_args(args)
-                    tx, ty = pixel_norm_to_local_xy(
-                        u_norm,
-                        v_norm,
-                        0.06,
-                        cam_pos=cam_pos,
-                        focal_length=focal_length,
-                        horizontal_aperture=horizontal_aperture,
-                        img_w=img_w,
-                        img_h=img_h,
-                    )
-                    st = self.skills.pick((tx, ty))
-                    if st.ok:
-                        last_picked_object = str(st.details.get("object", "ball"))
-                elif tool == "place_in_box" and self.enable_rl_tools:
-                    box_id = self._resolve_box_id(args.get("box_id") or args.get("target_box"))
-                    hold_fn = getattr(self.skills, "is_holding_any_object", None)
-                    currently_holding = bool(hold_fn()) if callable(hold_fn) else (last_picked_object is not None)
-                    if goal.target_box and box_id != goal.target_box:
-                        st = SkillStatus(
-                            ok=False,
-                            reason="wrong_target_box",
-                            details={"requested_box": box_id, "expected_box": goal.target_box},
-                        )
-                    elif not currently_holding and last_picked_object is None:
-                        st = SkillStatus(ok=False, reason="not_holding_any_object", details={"box_id": box_id})
-                    elif self.skills.count_objects_in_box(box_id) >= self.skills.get_box_capacity(box_id):
-                        st = SkillStatus(ok=False, reason="box_is_full", details={"box_id": box_id})
-                    else:
-                        slot_offset = self._resolve_slot_offset(box_id)
-                        st = self.skills.place(box_id, slot_offset)
-                        if st.ok:
-                            target_obj = last_picked_object or "ball"
-                            st = _finalize_placement(st, target_obj, box_id)
-                elif tool == "pick_and_place_rl" and self.enable_rl_tools:
-                    box_id = self._resolve_box_id(args.get("box_id") or args.get("target_box"))
-                    if goal.target_box and box_id != goal.target_box:
-                        st = SkillStatus(
-                            ok=False,
-                            reason="wrong_target_box",
-                            details={"requested_box": box_id, "expected_box": goal.target_box},
-                        )
-                    elif self.skills.count_objects_in_box(box_id) >= self.skills.get_box_capacity(box_id):
-                        st = SkillStatus(ok=False, reason="box_is_full", details={"box_id": box_id})
-                    else:
-                        u_norm, v_norm = _extract_uv_from_args(args)
-                        tx, ty = pixel_norm_to_local_xy(
-                            u_norm,
-                            v_norm,
-                            0.06,
-                            cam_pos=cam_pos,
-                            focal_length=focal_length,
-                            horizontal_aperture=horizontal_aperture,
-                            img_w=img_w,
-                            img_h=img_h,
-                        )
-                        pick_st = self.skills.pick((tx, ty))
-                        if not pick_st.ok:
-                            st = pick_st
-                            if st.reason != "sim_stopped":
-                                self.skills.go_home()
-                        else:
-                            picked_obj = str(pick_st.details.get("object", "ball"))
-                            last_picked_object = picked_obj
-                            slot_offset = self._resolve_slot_offset(box_id)
-                            place_st = self.skills.place(box_id, slot_offset)
-                            if not place_st.ok:
-                                st = place_st
-                                if st.reason != "sim_stopped":
-                                    self.skills.go_home()
-                            else:
-                                st = _finalize_placement(place_st, picked_obj, box_id)
-                elif tool == "move_eef":
+                if tool == "move_eef":
                     st = self.skills.move_eef(float(args["x"]), float(args["y"]), float(args["z"]))
                 elif tool == "move_eef_delta":
-                    st = self.skills.move_eef_delta(
-                        float(args.get("dx", 0.0)),
-                        float(args.get("dy", 0.0)),
-                        float(args.get("dz", 0.0)),
-                    )
+                    st = self.skills.move_eef_delta(float(args.get("dx", 0.0)), float(args.get("dy", 0.0)), float(args.get("dz", 0.0)))
                 elif tool == "move_to_pixel":
                     z = float(args.get("z", 0.12))
                     tx, ty = pixel_norm_to_local_xy(
@@ -1149,8 +508,7 @@ class PureLLMToolAgent:
                     )
                     st = self.skills.move_eef(tx, ty, z)
                 elif tool == "set_gripper":
-                    state = str(args.get("state", "open")).strip().lower()
-                    st = self.skills.set_gripper(open_gripper=(state != "close"))
+                    st = self.skills.set_gripper(open_gripper=(str(args.get("state", "open")).strip().lower() != "close"))
                 elif tool == "go_home":
                     st = self.skills.go_home()
                 elif tool == "look_around":
@@ -1162,53 +520,7 @@ class PureLLMToolAgent:
                 history.append(entry)
                 last_turn_results.append(entry)
                 if st.reason == "sim_stopped":
-                    return PureLLMAgentResult(
-                        status="stopped",
-                        reason="sim_stopped",
-                        turns=turn,
-                        tool_calls=total_tool_calls,
-                        completed_placements=completed_placements,
-                        history=history,
-                    )
-                if st.reason == "box_verify_vlm_error" and consecutive_errors >= self.max_consecutive_errors:
-                    msg = f"投入後の俯瞰箱内確認で VLM エラーが {consecutive_errors} 回連続したため中断しました: {st.details.get('error', '')}"
-                    print(f"[{mode_tag} エラー] {msg}")
-                    choice = self._ask_limit_action(
-                        kind="vlm_error", reason=msg, turns=turn, completed=completed_placements, goal=goal
-                    )
-                    if choice == "continue":
-                        consecutive_errors = 0
-                        turn_budget += 4
-                        break
-                    if choice == "reprompt":
-                        return PureLLMAgentResult(
-                            status="reprompt",
-                            reason=msg,
-                            turns=turn,
-                            tool_calls=total_tool_calls,
-                            completed_placements=completed_placements,
-                            history=history,
-                        )
-                    if choice == "quit":
-                        return PureLLMAgentResult(
-                            status="stopped",
-                            reason="ユーザー終了",
-                            turns=turn,
-                            tool_calls=total_tool_calls,
-                            completed_placements=completed_placements,
-                            history=history,
-                        )
-                    return PureLLMAgentResult(
-                        status="vlm_error",
-                        reason=msg,
-                        turns=turn,
-                        tool_calls=total_tool_calls,
-                        completed_placements=completed_placements,
-                        history=history,
-                    )
-
-            if not turn_had_vlm_error:
-                consecutive_errors = 0
+                    return PureLLMAgentResult("stopped", "sim_stopped", turn, total_tool_calls, 0, history)
 
 
 UnifiedToolAgent = PureLLMToolAgent
