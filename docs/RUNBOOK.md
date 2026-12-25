@@ -227,6 +227,8 @@ uv run python scripts/vlm_pick_and_place.py \
 
 - **`--checkpoint` を指定した場合（RL ハイブリッド）**: 共通ツール（`look_around` / `go_home` / `move_to_pixel` / `move_eef` / `move_eef_delta` / `set_gripper` / `terminate`）に加え、**RL ツール（`rl_pick` / `place_in_box` / `pick_and_place_rl`）**が開放されます。
 - **`--checkpoint` を省略した場合（Pure LLM / RL なし）**: RL ツールを除いた共通ツールのみで動作します。
+- **色・個数の独立管理＆把持後視覚確認（実機想定）**: 指示開始時に色/部品別の目標個数と実行可否を検証（意味不明・不可能指示は即再入力）し、把持直後に手首＋俯瞰カメラを VLM で視覚確認して誤把持なら箱に入れず机へ戻します。
+- **モック自動切替なし＆上限時の継続判断**: `--mock_vlm` 明示時以外はモックへ自動切替せず、リトライ/ターン上限や VLM エラー時は `[c]継続 / [r]盤面そのまま再指示 / [n]リセット / [q]終了` を対話選択できます。
 - **終了判定**: VLM が目標達成または実行不可と判断したタイミングで `terminate(status="done" | "rejected", reason=...)` を呼び出して終了します。
 
 ```bash

@@ -89,15 +89,24 @@ class RobotSkills:
         parts = sorted(k for k in keys if k.startswith("part_"))
         return names + extras + parts
 
-    def find_nearest_tabletop_object(self, target_xy: tuple[float, float]) -> tuple[str, float]:
+    def find_nearest_tabletop_object(
+        self,
+        target_xy: tuple[float, float],
+        *,
+        exclude_in_box: bool = True,
+    ) -> tuple[str, float]:
         """指定したローカル XY に最も近い机上オブジェクト名と距離 [m] を返す。
 
-        山積み（多段に重なった部品群）では、最近傍から 2.5cm 以内の候補のうち
-        **最も高い位置（山の上層）にある部品** を優先して選ぶ。
+        ``exclude_in_box=True``（既定）のときは既にいずれかの箱に入っている物体を候補から除外し、
+        投入済みオブジェクトの誤再把持を防ぐ。山積み（多段に重なった部品群）では、最近傍から
+        2.5cm 以内の候補のうち **最も高い位置（山の上層）にある部品** を優先して選ぶ。
         """
         origins = self.raw_env.scene.env_origins[0]
+        box_names = discover_scene_boxes(self.raw_env) if exclude_in_box else []
         candidates: list[tuple[str, float, float]] = []
         for name in self.list_tabletop_objects():
+            if exclude_in_box and any(self.is_object_in_box(name, bname) for bname in box_names):
+                continue
             pos = self.raw_env.scene[name].data.root_pos_w.torch[0] - origins
             px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
             if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
@@ -111,6 +120,62 @@ class RobotSkills:
         # 最も上にある（Z が最大の）部品を優先
         best_name, best_dist, _ = max(near_top, key=lambda c: c[2])
         return best_name, best_dist
+
+    def get_object_category(self, entity_name: str) -> str:
+        """エンティティ名から色・部品種別の正規カテゴリキーを返す（未登録時はエンティティ名）。"""
+        cfg = getattr(self.raw_env, "cfg", None)
+        meta_map = getattr(cfg, "_so101_object_meta_by_entity", None)
+        if isinstance(meta_map, dict) and entity_name in meta_map:
+            cat = str(meta_map[entity_name].get("category", "")).strip().lower()
+            if cat:
+                return cat
+        part_map = getattr(cfg, "_so101_part_type_by_entity", None)
+        if isinstance(part_map, dict) and entity_name in part_map:
+            return str(part_map[entity_name]).strip().lower()
+        return str(entity_name).strip().lower()
+
+    def inventory_outside_boxes(self) -> dict[str, int]:
+        """まだどの箱にも入っていない机上オブジェクトをカテゴリ別に集計して返す。"""
+        counts: dict[str, int] = {}
+        for obj_name, _ in self.list_remaining_objects_outside_boxes():
+            cat = self.get_object_category(obj_name)
+            counts[cat] = counts.get(cat, 0) + 1
+        return counts
+
+    def counts_in_box_by_category(self, box_name: str) -> dict[str, int]:
+        """指定箱の内部に入っている投入対象オブジェクトをカテゴリ別に集計して返す。"""
+        counts: dict[str, int] = {}
+        for obj_name in self.list_tabletop_objects():
+            if self.is_object_in_box(obj_name, box_name):
+                cat = self.get_object_category(obj_name)
+                counts[cat] = counts.get(cat, 0) + 1
+        return counts
+
+    def identify_actually_held_object(self, max_dist_m: float = 0.055) -> str | None:
+        """現在グリッパー爪中心に最も近く、かつ机上から浮いている実エンティティ名を返す。"""
+        from isaaclab_tutorial.tasks.place_vial.mdp.task import grasp_center_w
+
+        origins = self.raw_env.scene.env_origins[0]
+        tcp_local = grasp_center_w(self.raw_env)[0] - origins
+        tx, ty, tz = float(tcp_local[0].item()), float(tcp_local[1].item()), float(tcp_local[2].item())
+        best_name: str | None = None
+        best_dist = float("inf")
+        for name in self.list_tabletop_objects():
+            pos = self.raw_env.scene[name].data.root_pos_w.torch[0] - origins
+            px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+            if pz <= 0.045:
+                continue
+            d = math.sqrt((px - tx) ** 2 + (py - ty) ** 2 + (pz - tz) ** 2)
+            if d < best_dist and d <= max_dist_m:
+                best_dist = d
+                best_name = name
+        return best_name
+
+    def is_holding_any_object(self) -> bool:
+        """いずれかの机上オブジェクトを現在グリッパーで把持して浮かせているかを返す。"""
+        if bool(ball_is_holding(self.raw_env)[0].item()):
+            return True
+        return self.identify_actually_held_object() is not None
 
     def is_object_in_box(self, object_name: str, box_name: str) -> bool:
         """指定オブジェクトが指定箱の内部に入っているかを物理座標で判定する。"""
@@ -158,7 +223,7 @@ class RobotSkills:
         return 4
 
     def find_free_slot_offset(self, box_name: str, slot_offsets: tuple[tuple[float, float], ...]) -> tuple[float, float]:
-        """空トレイ／複数投入時に、すでに物体があるスロットを避けて空いているスロットの ``(dx, dy)`` を返す。"""
+        """空トレイ／複数投入時に、すでに物体があるスロットを避けて最も空いているスロットの ``(dx, dy)`` を返す。"""
         origins = self.raw_env.scene.env_origins[0]
         box_xy = (self.raw_env.scene[box_name].data.root_pos_w.torch[0] - origins)[:2]
         occupied_xy: list[tuple[float, float]] = []
@@ -169,7 +234,14 @@ class RobotSkills:
         for dx, dy in slot_offsets:
             if all(math.hypot(dx - ox, dy - oy) > 0.032 for ox, oy in occupied_xy):
                 return (dx, dy)
-        return slot_offsets[0]
+        # 全スロットが占有済み（5個目以降の小型部品投入など）の場合は占有数が最小のスロットへ分散する
+        def _slot_score(slot: tuple[float, float]) -> tuple[int, float]:
+            dx, dy = slot
+            nearby = sum(1 for ox, oy in occupied_xy if math.hypot(dx - ox, dy - oy) <= 0.032)
+            nearest_d = min((math.hypot(dx - ox, dy - oy) for ox, oy in occupied_xy), default=1.0)
+            return (nearby, -nearest_d)
+
+        return min(slot_offsets, key=_slot_score)
 
     def look_around(self, max_steps: int = 60) -> SkillStatus:
         """アームを横へ大きく退避させ、アーム直下の死角を俯瞰カメラから確認できるようにする。"""
@@ -239,7 +311,7 @@ class RobotSkills:
         grasp_timeout: int = 210,
         lift_timeout: int = 100,
         drop_grace_steps: int = 12,
-        max_snap_dist: float = 0.085,
+        max_snap_dist: float = 0.060,
         simulate_drop_once: bool = False,
     ) -> SkillStatus:
         """指定座標の対象オブジェクトへ接近（Phase 0）→ RL 把持（Phase 1）→ 垂直持ち上げ（Phase 2）を行う。
@@ -400,6 +472,25 @@ class RobotSkills:
                     return SkillStatus(ok=True, reason="placed", steps=steps)
 
         return SkillStatus(ok=False, reason="place_timeout", steps=steps)
+
+    def release_at_table(self, drop_xy: tuple[float, float] | None = None) -> SkillStatus:
+        """誤把持検知時に、箱へ運ばず机上（元位置付近または現在 XY）へ降ろして解放・退避する。"""
+        ex, ey, _ = self.get_eef_pos()
+        tx, ty = (float(drop_xy[0]), float(drop_xy[1])) if drop_xy is not None else (ex, ey)
+        total_steps = 0
+        st1 = self.move_eef(tx, ty, 0.095, max_steps=65, refine_iters=2)
+        total_steps += st1.steps
+        if not st1.ok:
+            return SkillStatus(ok=False, reason=st1.reason, steps=total_steps)
+        st2 = self.set_gripper(open_gripper=True, hold_steps=20)
+        total_steps += st2.steps
+        if not st2.ok:
+            return SkillStatus(ok=False, reason=st2.reason, steps=total_steps)
+        st3 = self.move_eef(tx, ty, 0.16, max_steps=50, refine_iters=1)
+        total_steps += st3.steps
+        if not st3.ok:
+            return SkillStatus(ok=False, reason=st3.reason, steps=total_steps)
+        return SkillStatus(ok=True, reason="released_at_table", steps=total_steps, details={"drop_xy": (tx, ty)})
 
     # ------------------------------------------------------------------
     # Pure LLM ツール呼び出し用プリミティブ（RL モデル非依存）

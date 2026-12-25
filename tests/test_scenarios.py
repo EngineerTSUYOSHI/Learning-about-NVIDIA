@@ -300,6 +300,9 @@ def test_nine_color_balls_scenario_structure_and_env_build():
         assert hasattr(cfg.scene, f"extra_obj_{idx}")
     assert hasattr(cfg.scene, "overhead_camera")
     assert hasattr(cfg.scene, "wrist_camera")
+    assert Counter(cfg._so101_part_type_by_entity.values()) == {"red": 3, "blue": 3, "yellow": 3}
+    assert len(cfg._so101_object_meta_by_entity) == 9
+    assert cfg._so101_object_meta_by_entity["ball"]["category"] == "red"
 
 
 def test_parts_kitting_scenario_structure_and_env_build():

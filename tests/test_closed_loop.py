@@ -241,7 +241,12 @@ def test_closed_loop_look_around_reobserves_without_go_home():
     assert res_look["action"] == "look_around"
 
     skills = _FakeSkills(box_names=("box",))
-    planner = ClosedLoopVLMPlanner(skills, mock_vlm=False)  # type: ignore[arg-type]
+    planner = ClosedLoopVLMPlanner(
+        skills,
+        mock_vlm=False,
+        validate_goal_with_vlm=False,
+        verify_grasp_with_vlm=False,
+    )  # type: ignore[arg-type]
     decisions = [
         {"action": "look_around", "target_box": None, "target_xy": None, "reason": "アーム下を確認"},
         {"action": "pick_and_place", "target_box": "box", "target_xy": (0.24, 0.01), "reason": "発見"},
@@ -473,7 +478,14 @@ def test_closed_loop_planner_uses_wrist_camera_and_multiturn_context_for_four_ba
             "reason": f"{idx + 1}個目の指定色ボール",
         }
 
-    planner = ClosedLoopVLMPlanner(skills, vlm_provider="gemini", mock_vlm=False, max_placements=4)  # type: ignore[arg-type]
+    planner = ClosedLoopVLMPlanner(
+        skills,
+        vlm_provider="gemini",
+        mock_vlm=False,
+        max_placements=4,
+        validate_goal_with_vlm=False,
+        verify_grasp_with_vlm=False,
+    )  # type: ignore[arg-type]
     with (
         patch(
             "isaaclab_tutorial.planning.closed_loop_planner.get_overhead_camera_params",
@@ -497,8 +509,8 @@ def test_closed_loop_planner_uses_wrist_camera_and_multiturn_context_for_four_ba
     # 同一 conversation オブジェクトが全ターンで引き継がれていること
     assert len({c["conv_id"] for c in captured_calls}) == 1
     assert captured_calls[0]["turn_feedback"] is None
-    assert "Total completed placements: 1" in str(captured_calls[1]["turn_feedback"])
-    assert "Total completed placements: 3" in str(captured_calls[3]["turn_feedback"])
+    assert "Total placements=1" in str(captured_calls[1]["turn_feedback"])
+    assert "Total placements=3" in str(captured_calls[3]["turn_feedback"])
 
 
 def test_unified_tool_agent_rl_hybrid_and_schema_gating():
@@ -520,16 +532,23 @@ def test_unified_tool_agent_rl_hybrid_and_schema_gating():
 
     turns = [
         {"text": "まずアーム下を確認", "tool_calls": [{"name": "look_around", "args": {}}]},
-        {"text": "1個目をRLで把持", "tool_calls": [{"name": "rl_pick", "args": {"u_norm": 500, "v_norm": 500}}]},
+        {"text": "1個目をRLで把持", "tool_calls": [{"name": "rl_pick", "args": {"u_norm": 500, "v_norm": 500, "expected_label": "red"}}]},
         {"text": "箱へ投入", "tool_calls": [{"name": "place_in_box", "args": {"box_id": "box"}}]},
         {
             "text": "2個目を一気通貫で投入",
-            "tool_calls": [{"name": "pick_and_place_rl", "args": {"u_norm": 500, "v_norm": 500, "box_id": "box"}}],
+            "tool_calls": [{"name": "pick_and_place_rl", "args": {"u_norm": 500, "v_norm": 500, "box_id": "box", "expected_label": "red"}}],
         },
         {"text": "完了したので終了", "tool_calls": [{"name": "terminate", "args": {"status": "done", "reason": "2個投入完了"}}]},
     ]
 
-    agent = UnifiedToolAgent(skills, vlm_model="gemma4:26b", enable_rl_tools=True, max_turns=8)  # type: ignore[arg-type]
+    agent = UnifiedToolAgent(
+        skills,
+        vlm_model="gemma4:26b",
+        enable_rl_tools=True,
+        max_turns=8,
+        validate_goal_with_vlm=False,
+        verify_grasp_with_vlm=False,
+    )  # type: ignore[arg-type]
     with (
         patch(
             "isaaclab_tutorial.planning.pure_llm_agent.get_overhead_camera_params",
@@ -546,3 +565,272 @@ def test_unified_tool_agent_rl_hybrid_and_schema_gating():
     assert skills.look_around_calls == 1
     assert len(skills.pick_calls) == 2
     assert len(skills.place_calls) == 2
+
+
+def test_goal_tracker_rejects_wrong_color_even_when_total_matches():
+    from isaaclab_tutorial.planning import GoalTracker
+
+    tracker = GoalTracker(target_box="box", target_counts={"red": 2, "blue": 2})
+    # 赤2・青1・黄1（合計4個だが青が不足、黄が誤投入）→ 完了扱いにならないこと
+    ev = tracker.evaluate({"red": 2, "blue": 1, "yellow": 1})
+    assert ev["satisfied"] is False
+    assert ev["remaining"] == {"blue": 1}
+    assert ev["unexpected"] == {"yellow": 1}
+    assert tracker.next_needed_label({"red": 2, "blue": 1, "yellow": 1}) == "blue"
+    prog = tracker.format_progress_text({"red": 2, "blue": 1, "yellow": 1})
+    assert "red=2/2 (DONE)" in prog
+    assert "blue=1/2 (need 1 more)" in prog
+    assert "yellow=1" in prog
+
+    # 青がもう1個入って赤2・青2になれば完了
+    ev_ok = tracker.evaluate({"red": 2, "blue": 2, "yellow": 1})
+    assert ev_ok["satisfied"] is True
+
+
+def test_instruction_goal_parser_rejects_nonsense_unknown_color_and_overstock():
+    from isaaclab_tutorial.perception import parse_instruction_goal_response
+
+    inv = {"red": 3, "blue": 3, "yellow": 3}
+    caps = {"box": 4}
+
+    # 1. 意味不明指示
+    bad = parse_instruction_goal_response(
+        '{"executable": false, "target_box": null, "items": [], "reason": "意味不明な指示です"}',
+        available_box_ids=["box"],
+        available_inventory=inv,
+        box_capacity_by_id=caps,
+    )
+    assert bad["executable"] is False
+
+    # 2. 存在しない色
+    purple = parse_instruction_goal_response(
+        '{"executable": true, "target_box": "box", "items": [{"label": "purple", "count": 1}], "reason": "紫"}',
+        available_box_ids=["box"],
+        available_inventory=inv,
+        box_capacity_by_id=caps,
+    )
+    assert purple["executable"] is False
+    assert "存在しません" in str(purple["reason"])
+
+    # 3. 在庫超過（赤3個しかないのに赤4個）
+    over_stock = parse_instruction_goal_response(
+        '{"executable": true, "target_box": "box", "items": [{"label": "red", "count": 4}], "reason": "赤4個"}',
+        available_box_ids=["box"],
+        available_inventory=inv,
+        box_capacity_by_id=caps,
+    )
+    assert over_stock["executable"] is False
+    assert "3 個しかない" in str(over_stock["reason"])
+
+    # 4. 箱容量超過（上限4個なのに赤3+青2=5個）
+    over_cap = parse_instruction_goal_response(
+        '{"executable": true, "target_box": "box", "items": [{"label": "red", "count": 3}, {"label": "blue", "count": 2}], "reason": "計5個"}',
+        available_box_ids=["box"],
+        available_inventory=inv,
+        box_capacity_by_id=caps,
+    )
+    assert over_cap["executable"] is False
+    assert "収容上限は 4 個" in str(over_cap["reason"])
+
+    # 5. 正常（赤2・青2 = 計4個）
+    ok = parse_instruction_goal_response(
+        '{"executable": true, "target_box": "box", "items": [{"label": "赤", "count": 2}, {"label": "青", "count": 2}], "reason": "赤2青2"}',
+        available_box_ids=["box"],
+        available_inventory=inv,
+        box_capacity_by_id=caps,
+    )
+    assert ok["executable"] is True
+    assert ok["target_counts"] == {"red": 2, "blue": 2}
+
+
+def test_closed_loop_post_grasp_visual_verify_releases_wrong_object_and_retries():
+    skills = _FakeSkills(
+        box_names=("box",),
+        objects=[("ball", (0.21, 0.15)), ("extra_obj_1", (0.28, 0.07))],
+    )
+    skills.raw_env.cfg = SimpleNamespace(_so101_part_type_by_entity={"ball": "yellow", "extra_obj_1": "red"})
+    released_at: list[tuple[float, float] | None] = []
+
+    def _release_at_table(drop_xy=None):
+        released_at.append(drop_xy)
+        return SkillStatus(ok=True, reason="released_at_table")
+
+    skills.release_at_table = _release_at_table  # type: ignore[attr-defined]
+    skills.observe_wrist = lambda: torch.zeros((1, 240, 320, 3), dtype=torch.uint8)  # type: ignore[attr-defined]
+    skills.get_object_category = lambda n: {"ball": "yellow", "extra_obj_1": "red"}.get(n, n)  # type: ignore[attr-defined]
+    skills.inventory_outside_boxes = lambda: {"yellow": 1, "red": 1}  # type: ignore[attr-defined]
+    skills.counts_in_box_by_category = lambda b: {"red": 1} if "extra_obj_1" in skills.placed_objects else {}  # type: ignore[attr-defined]
+    skills.pick_outcomes = [
+        SkillStatus(ok=True, reason="picked", details={"object": "ball"}),
+        SkillStatus(ok=True, reason="picked", details={"object": "extra_obj_1"}),
+    ]
+
+    parsed_goal = {
+        "executable": True,
+        "needs_look_around": False,
+        "target_box": "box",
+        "target_counts": {"red": 1},
+        "any_count": None,
+        "reason": "赤1個",
+    }
+    plan_steps = [
+        {"action": "pick_and_place", "target_box": "box", "target_xy": (0.21, 0.15), "target_label": "red", "reason": "赤を狙う"},
+        {"action": "pick_and_place", "target_box": "box", "target_xy": (0.28, 0.07), "target_label": "red", "reason": "今度こそ赤"},
+    ]
+    verify_steps = [
+        {"holding": True, "match": False, "observed": "yellow", "reason": "黄色を掴んでしまった"},
+        {"holding": True, "match": True, "observed": "red", "reason": "赤で一致"},
+    ]
+
+    planner = ClosedLoopVLMPlanner(skills, mock_vlm=False, max_retries=2)  # type: ignore[arg-type]
+    with (
+        patch("isaaclab_tutorial.planning.closed_loop_planner.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.resolve_active_box", return_value=("box", None, torch.zeros((1, 3)), ("square", 0.12, 0.12, 0.05), [])),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_parse_instruction_goal", return_value=parsed_goal),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_local_vlm_plan_step", side_effect=plan_steps),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_verify_held_object", side_effect=verify_steps),
+        patch.object(planner, "_resolve_slot_offset", return_value=(0.027, 0.027)),
+    ):
+        res = planner.run_instruction("赤いボールを1個箱に入れて")
+
+    assert res.status == "done"
+    assert res.retries == 1
+    assert len(released_at) == 1  # 1回目の誤把持は箱へ運ばず机へ戻した
+    assert len(skills.place_calls) == 1  # 正しい赤だけを1回箱へ投入
+
+
+def test_closed_loop_no_silent_mock_fallback_and_retry_continuation_prompt():
+    # 1. モック自動切替しないこと（VLM失敗で vlm_error 終了、pick は一切呼ばれない）
+    skills_err = _FakeSkills(box_names=("box",))
+    planner_err = ClosedLoopVLMPlanner(skills_err, mock_vlm=False, validate_goal_with_vlm=False)  # type: ignore[arg-type]
+    with (
+        patch("isaaclab_tutorial.planning.closed_loop_planner.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.resolve_active_box", return_value=("box", None, torch.zeros((1, 3)), ("square", 0.12, 0.12, 0.05), [])),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_local_vlm_plan_step", side_effect=RuntimeError("offline")),
+    ):
+        res_err = planner_err.run_instruction("ああああ")
+    assert res_err.status == "vlm_error"
+    assert len(skills_err.pick_calls) == 0
+
+    # 2. リトライ上限到達時に on_limit_reached が 'continue' を返せば継続して成功すること
+    skills_cont = _FakeSkills(
+        box_names=("box",),
+        pick_outcomes=[
+            SkillStatus(ok=False, reason="grasp_timeout"),
+            SkillStatus(ok=False, reason="grasp_timeout"),
+            SkillStatus(ok=True, reason="picked", details={"object": "ball"}),
+        ],
+    )
+    prompt_calls: list[dict] = []
+
+    def _continue_once(info: dict) -> str:
+        prompt_calls.append(info)
+        return "continue"
+
+    planner_cont = ClosedLoopVLMPlanner(
+        skills_cont,
+        mock_vlm=True,
+        max_retries=1,
+        on_limit_reached=_continue_once,
+    )  # type: ignore[arg-type]
+    with patch.object(planner_cont, "_resolve_slot_offset", return_value=(0.0, 0.0)):
+        res_cont = planner_cont.run_instruction("箱に入れて")
+    assert res_cont.status == "done"
+    assert len(prompt_calls) == 1
+    assert prompt_calls[0]["kind"] == "retry_limit"
+    assert len(skills_cont.pick_calls) == 3
+
+
+def test_unified_tool_agent_consecutive_error_cutoff_and_wrong_grasp_recovery():
+    from isaaclab_tutorial.planning import UnifiedToolAgent
+
+    skills = _FakeSkills(box_names=("box",), objects=[("ball", (0.21, 0.15))])
+    skills.raw_env.scene["box"] = SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[0.35, -0.15, 0.035]]))))
+    skills.get_eef_pos = lambda: (0.20, 0.0, 0.15)  # type: ignore[attr-defined]
+    skills.observe_wrist = lambda: torch.zeros((1, 240, 320, 3), dtype=torch.uint8)  # type: ignore[attr-defined]
+
+    # 連続2回の非JSONテキスト応答で12ターン空転せず即停止すること
+    agent = UnifiedToolAgent(
+        skills,
+        vlm_model="gemma4:26b",
+        enable_rl_tools=True,
+        max_turns=12,
+        validate_goal_with_vlm=False,
+        max_consecutive_errors=2,
+    )  # type: ignore[arg-type]
+    with (
+        patch("isaaclab_tutorial.planning.pure_llm_agent.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.post_vlm_tool_turn", return_value={"text": "わかりません", "tool_calls": []}),
+    ):
+        res = agent.run_instruction("ああああ")
+    assert res.status == "vlm_error"
+    assert res.turns == 2
+
+    # 誤把持時に place されず机上戻し＋wrong_object_grasped が返り、満杯ガードも効くこと
+    released = []
+    skills.release_at_table = lambda xy=None: (released.append(xy), SkillStatus(ok=True, reason="released_at_table"))[1]  # type: ignore[attr-defined]
+    agent2 = UnifiedToolAgent(
+        skills,
+        vlm_model="gemma4:26b",
+        enable_rl_tools=True,
+        max_turns=4,
+        validate_goal_with_vlm=False,
+        verify_grasp_with_vlm=True,
+    )  # type: ignore[arg-type]
+    turns = [
+        {
+            "text": "赤を掴む",
+            "tool_calls": [{"name": "pick_and_place_rl", "args": {"u_norm": 500, "v_norm": 500, "box_id": "box", "expected_label": "red"}}],
+        },
+        {"text": "中止", "tool_calls": [{"name": "terminate", "args": {"status": "rejected", "reason": "赤が取れない"}}]},
+    ]
+    with (
+        patch("isaaclab_tutorial.planning.pure_llm_agent.get_overhead_camera_params", return_value=((0.28, 0.0, 0.65), 18.0, 20.955)),
+        patch("isaaclab_tutorial.planning.pure_llm_agent.post_vlm_tool_turn", side_effect=turns),
+        patch(
+            "isaaclab_tutorial.planning.pure_llm_agent.ask_vlm_verify_held_object",
+            return_value={"holding": True, "match": False, "observed": "blue", "reason": "青を掴んだ"},
+        ),
+    ):
+        res2 = agent2.run_instruction("赤いボールを入れて")
+    assert res2.status == "rejected"
+    assert len(released) == 1
+    assert len(skills.place_calls) == 0
+    assert res2.history[0]["reason"] == "wrong_object_grasped"
+
+
+def test_skills_exclude_in_box_and_balance_slots():
+    from isaaclab_tutorial.planning import RobotSkills
+
+    skills = object.__new__(RobotSkills)
+
+    class _FakeScene(dict):
+        env_origins = torch.zeros((1, 3))
+
+    def _ent(x: float, y: float, z: float = 0.06):
+        return SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=torch.tensor([[x, y, z]]))))
+
+    # ball は箱内 (0.35, -0.15)、extra_obj_1 は箱外 (0.28, 0.07)
+    scene = _FakeScene(
+        {
+            "box": _ent(0.35, -0.15, 0.035),
+            "ball": _ent(0.35, -0.15, 0.06),
+            "extra_obj_1": _ent(0.28, 0.07, 0.06),
+            "extra_obj_2": _ent(0.35 + 0.027, -0.15 + 0.027, 0.06),
+            "extra_obj_3": _ent(0.35 + 0.027, -0.15 - 0.027, 0.06),
+            "extra_obj_4": _ent(0.35 - 0.027, -0.15 + 0.027, 0.06),
+            "extra_obj_5": _ent(0.35 - 0.027, -0.15 - 0.027, 0.06),
+            "extra_obj_6": _ent(0.35 + 0.027, -0.15 + 0.027, 0.08),
+        }
+    )
+    skills.raw_env = SimpleNamespace(scene=scene, cfg=SimpleNamespace())
+    skills.is_object_in_box = lambda name, box: name != "extra_obj_1"  # type: ignore[method-assign]
+
+    # 箱付近を指しても、箱内オブジェクトを除外して箱外の extra_obj_1 のみが対象になること
+    name, _ = RobotSkills.find_nearest_tabletop_object(skills, (0.34, -0.14), exclude_in_box=True)
+    assert name == "extra_obj_1"
+
+    # 全4スロット占有済みで (+0.027, +0.027) に2個あるとき、占有数最小のスロットへ分散されること
+    slots = ((0.027, 0.027), (0.027, -0.027), (-0.027, 0.027), (-0.027, -0.027))
+    chosen = RobotSkills.find_free_slot_offset(skills, "box", slots)
+    assert chosen != (0.027, 0.027)

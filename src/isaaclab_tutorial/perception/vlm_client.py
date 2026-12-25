@@ -899,10 +899,14 @@ def parse_plan_step_response(
                 if abs(obj_x - bx) < 0.5 * bsx + 0.01 and abs(obj_y - by) < 0.5 * bsy + 0.01:
                     raise ValueError(f"VLMが箱内のオブジェクトを誤検出しました: ({obj_x:.3f}, {obj_y:.3f})")
 
+    raw_label = data.get("target_label") or data.get("target_color") or data.get("target_part")
+    target_label = str(raw_label).strip().lower() if raw_label not in (None, "", "null") else None
+
     return {
         "action": "pick_and_place",
         "target_box": target_box,
         "target_xy": (obj_x, obj_y),
+        "target_label": target_label,
         "reason": reason,
     }
 
@@ -920,6 +924,319 @@ def _encode_rgb_tensor_png_b64(rgb_tensor: torch.Tensor) -> tuple[str, int, int]
     buf = io.BytesIO()
     Image.fromarray(img_np).save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii"), img_w, img_h
+
+
+_LABEL_ALIAS_MAP: dict[str, tuple[str, ...]] = {
+    "red": ("red", "赤", "赤い", "あか", "アカ"),
+    "blue": ("blue", "青", "青い", "あお", "アオ"),
+    "yellow": ("yellow", "黄", "黄色", "黄色い", "きいろ", "キイロ"),
+    "green": ("green", "緑", "みどり", "ミドリ"),
+    "orange": ("orange", "オレンジ", "橙"),
+    "purple": ("purple", "紫", "むらさき"),
+    "bolt": ("bolt", "ボルト", "screw", "ねじ", "ネジ"),
+    "nut": ("nut", "ナット"),
+    "peg": ("peg", "ペグ", "pin", "ピン", "棒"),
+    "screw": ("screw", "ねじ", "ネジ", "bolt", "ボルト"),
+    "ball": ("ball", "ボール", "球"),
+    "cube": ("cube", "立方体", "四角", "ブロック", "箱型"),
+    "cylinder": ("cylinder", "円柱", "筒"),
+    "cone": ("cone", "円錐"),
+    "triangular_pyramid": ("triangular_pyramid", "三角錐", "三角"),
+}
+
+
+def normalize_object_label(raw: str | None, available_categories: list[str] | tuple[str, ...] = ()) -> str | None:
+    """VLM やユーザー応答の色・種別表現をシーンの正規カテゴリキーへ正規化する。"""
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s or s in ("null", "none", "any", "anything", "どれでも", "何でも", "なんでも"):
+        return None
+    avail_low = {c.lower(): c for c in available_categories}
+    if s in avail_low:
+        return avail_low[s]
+    # まず候補カテゴリに合致するエイリアスを優先探索
+    for cat_low, orig_cat in avail_low.items():
+        aliases = _LABEL_ALIAS_MAP.get(cat_low, (cat_low,))
+        if any(a in s for a in aliases):
+            return orig_cat
+    # 候補外の色/種別も正規名に揃える（存在しない色チェックに使えるようにする）
+    for canonical, aliases in _LABEL_ALIAS_MAP.items():
+        if any(a in s for a in aliases):
+            return canonical
+    return s
+
+
+def parse_instruction_goal_response(
+    content: str,
+    *,
+    available_box_ids: list[str],
+    available_inventory: dict[str, int],
+    box_capacity_by_id: dict[str, int] | None = None,
+) -> dict[str, object]:
+    """指示解析 VLM 応答 JSON をパースし、実行可否と色・種別ごとの目標個数 ``target_counts`` を返す。"""
+    json_match = re.search(r"\{.*\}", content, re.DOTALL)
+    if not json_match:
+        raise ValueError(f"指示解析VLM応答からJSONを取得できませんでした: {content!r}")
+    data = json.loads(json_match.group(0))
+    executable = bool(data.get("executable", False))
+    needs_look_around = bool(data.get("needs_look_around", False))
+    reason = str(data.get("reason", "")).strip() or "理由未記載"
+
+    if not executable:
+        return {
+            "executable": False,
+            "needs_look_around": needs_look_around,
+            "target_box": None,
+            "target_counts": {},
+            "any_count": None,
+            "reason": reason,
+        }
+
+    raw_box = data.get("target_box")
+    target_box: str | None = None
+    if raw_box not in (None, "", "null"):
+        rb = str(raw_box).strip().lower()
+        for bid in available_box_ids:
+            if rb in (bid.lower(), bid.lower().removeprefix("box_")):
+                target_box = bid
+                break
+        if target_box is None:
+            return {
+                "executable": False,
+                "needs_look_around": False,
+                "target_box": None,
+                "target_counts": {},
+                "any_count": None,
+                "reason": f"指定された箱（{raw_box}）はシーンに存在しません（候補: {', '.join(available_box_ids)}）。",
+            }
+    elif len(available_box_ids) == 1:
+        target_box = available_box_ids[0]
+    else:
+        return {
+            "executable": False,
+            "needs_look_around": False,
+            "target_box": None,
+            "target_counts": {},
+            "any_count": None,
+            "reason": f"投入先の箱が特定できませんでした（候補: {', '.join(available_box_ids)}）。",
+        }
+
+    avail_keys = list(available_inventory.keys())
+    target_counts: dict[str, int] = {}
+    any_count: int | None = None
+
+    raw_items = data.get("items")
+    if isinstance(raw_items, list):
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            raw_lbl = item.get("label") or item.get("color") or item.get("part")
+            cnt_val = item.get("count", 1)
+            try:
+                cnt = int(cnt_val)
+            except (TypeError, ValueError):
+                cnt = 0
+            if cnt <= 0:
+                continue
+            norm = normalize_object_label(str(raw_lbl) if raw_lbl is not None else None, avail_keys)
+            if norm is None:
+                any_count = (any_count or 0) + cnt
+            else:
+                if avail_keys and norm not in available_inventory:
+                    return {
+                        "executable": False,
+                        "needs_look_around": needs_look_around,
+                        "target_box": target_box,
+                        "target_counts": {},
+                        "any_count": None,
+                        "reason": f"指定された対象「{raw_lbl}」は机上に存在しません（利用可能: {', '.join(avail_keys)}）。",
+                    }
+                target_counts[norm] = target_counts.get(norm, 0) + cnt
+
+    if not target_counts and any_count is None:
+        raw_any = data.get("any_count")
+        if raw_any not in (None, "", "null"):
+            try:
+                val = int(raw_any)
+                if val > 0:
+                    any_count = val
+            except (TypeError, ValueError):
+                pass
+
+    # 在庫チェック
+    for key, req in target_counts.items():
+        stock = available_inventory.get(key, 0)
+        if req > stock and not needs_look_around:
+            return {
+                "executable": False,
+                "needs_look_around": False,
+                "target_box": target_box,
+                "target_counts": {},
+                "any_count": None,
+                "reason": f"「{key}」は机上に {stock} 個しかないため、{req} 個入れることはできません。",
+            }
+
+    total_req = sum(target_counts.values()) + (any_count or 0)
+    if total_req <= 0 and not needs_look_around:
+        return {
+            "executable": False,
+            "needs_look_around": False,
+            "target_box": target_box,
+            "target_counts": {},
+            "any_count": None,
+            "reason": "投入する対象または個数が指示から特定できませんでした。もう一度具体的に指示してください。",
+        }
+
+    if box_capacity_by_id and target_box in box_capacity_by_id:
+        cap = box_capacity_by_id[target_box]
+        if total_req > cap:
+            return {
+                "executable": False,
+                "needs_look_around": False,
+                "target_box": target_box,
+                "target_counts": {},
+                "any_count": None,
+                "reason": f"箱（{target_box}）の収容上限は {cap} 個のため、合計 {total_req} 個は入りません。",
+            }
+
+    return {
+        "executable": True,
+        "needs_look_around": needs_look_around,
+        "target_box": target_box,
+        "target_counts": target_counts,
+        "any_count": any_count,
+        "reason": reason,
+    }
+
+
+def ask_vlm_parse_instruction_goal(
+    rgb_tensor: torch.Tensor,
+    *,
+    instruction: str,
+    available_boxes: list[tuple[str, str]],
+    available_inventory: dict[str, int],
+    box_capacity_by_id: dict[str, int] | None = None,
+    vlm_url: str = DEFAULT_OLLAMA_URL,
+    vlm_model: str = "gemma4:12b",
+    vlm_provider: str | None = None,
+    scene_context: str | None = None,
+) -> dict[str, object]:
+    """指示開始時に 1 回 VLM へ問い合わせ、実行可否と色・種別ごとの目標個数を構造化する。"""
+    img_b64, _, _ = _encode_rgb_tensor_png_b64(rgb_tensor)
+    box_desc = ", ".join(f"{bid}({color})" for bid, color in available_boxes)
+    available_ids = [bid for bid, _ in available_boxes]
+    inv_desc = ", ".join(f"{k}={v}" for k, v in sorted(available_inventory.items())) if available_inventory else "none"
+    cap_desc = (
+        ", ".join(f"{bid}:max={cap}" for bid, cap in box_capacity_by_id.items())
+        if box_capacity_by_id
+        else "unknown"
+    )
+    scene_ctx_line = f"{scene_context}\n" if scene_context else ""
+
+    prompt = (
+        "You are a strict instruction validator and goal parser for an SO-101 robot pick-and-place task.\n"
+        f"Available destination boxes: {box_desc} (remaining capacities: {cap_desc}).\n"
+        f"Available pickable object categories outside boxes (category=count): {inv_desc}.\n"
+        f"{scene_ctx_line}"
+        f'User instruction: "{instruction}"\n\n'
+        "Rules:\n"
+        "1. If the instruction is nonsensical, gibberish, unrelated to moving objects into a box, ambiguous, "
+        "asks for a color/part/box that does NOT exist, or requests more items than available or box capacity, "
+        "set executable=false with a polite Japanese reason.\n"
+        "2. If the user asks to check under/behind the robot arm, set needs_look_around=true.\n"
+        "3. Otherwise, set executable=true, choose target_box from "
+        f"{available_ids}, and list every requested object category and count in 'items' using ONLY exact category keys "
+        f"from {list(available_inventory.keys())} (or label='any' if the user did not specify color/type).\n"
+        "   - Example: '赤いボールを2個、青いボールを2個入れて' -> "
+        '{"executable": true, "needs_look_around": false, "target_box": "box", '
+        '"items": [{"label": "red", "count": 2}, {"label": "blue", "count": 2}], "reason": "赤2個・青2個をboxへ投入"}\n'
+        "   - Example: '全部箱に入れて' -> include all available categories up to box capacity.\n"
+        "   - Example: 'あああ' or 'コーヒーを淹れて' or '紫のボールを入れて' -> "
+        '{"executable": false, "needs_look_around": false, "target_box": null, "items": [], "reason": "指示内容が実行できません。"}\n'
+        "Respond ONLY with JSON."
+    )
+    content = post_vlm_chat(
+        prompt,
+        img_b64,
+        vlm_url=vlm_url,
+        vlm_model=vlm_model,
+        vlm_provider=vlm_provider,
+        timeout=90,
+    )
+    print(f"[VLM指示解析応答] {content}")
+    return parse_instruction_goal_response(
+        content,
+        available_box_ids=available_ids,
+        available_inventory=available_inventory,
+        box_capacity_by_id=box_capacity_by_id,
+    )
+
+
+def parse_grasp_verification_response(content: str) -> dict[str, object]:
+    """把持後視覚確認 VLM 応答 JSON をパースし ``holding`` / ``match`` / ``observed`` / ``reason`` を返す。"""
+    json_match = re.search(r"\{.*\}", content, re.DOTALL)
+    if not json_match:
+        raise ValueError(f"把持確認VLM応答からJSONを取得できませんでした: {content!r}")
+    data = json.loads(json_match.group(0))
+    holding = bool(data.get("holding", True))
+    match = bool(data.get("match", False)) and holding
+    observed = str(data.get("observed", "unknown")).strip() or "unknown"
+    reason = str(data.get("reason", "")).strip() or "理由未記載"
+    return {
+        "holding": holding,
+        "match": match,
+        "observed": observed,
+        "reason": reason,
+    }
+
+
+def ask_vlm_verify_held_object(
+    *,
+    expected_label: str,
+    wrist_rgb_tensor: torch.Tensor | None = None,
+    overhead_rgb_tensor: torch.Tensor | None = None,
+    vlm_url: str = DEFAULT_OLLAMA_URL,
+    vlm_model: str = "gemma4:12b",
+    vlm_provider: str | None = None,
+) -> dict[str, object]:
+    """把持・持ち上げ直後のカメラ画像（手首カメラ優先＋俯瞰カメラ）を VLM に送り、期待対象を掴んでいるか視覚確認する（実機想定・案B）。"""
+    images: list[str] = []
+    cam_desc_parts: list[str] = []
+    if wrist_rgb_tensor is not None:
+        wb64, _, _ = _encode_rgb_tensor_png_b64(wrist_rgb_tensor)
+        images.append(wb64)
+        cam_desc_parts.append(f"Image {len(images)} is the wrist/gripper close-up camera showing what is held between the jaws")
+    if overhead_rgb_tensor is not None:
+        ob64, _, _ = _encode_rgb_tensor_png_b64(overhead_rgb_tensor)
+        images.append(ob64)
+        cam_desc_parts.append(f"Image {len(images)} is the top-down overhead camera showing the lifted arm and table")
+    if not images:
+        raise ValueError("把持確認用のカメラ画像がありません（wrist_rgb_tensor または overhead_rgb_tensor が必要です）。")
+
+    prompt = (
+        "The robot arm just finished grasping and lifting an object BEFORE transporting it to the box.\n"
+        + "; ".join(cam_desc_parts)
+        + ".\n"
+        f'Expected grasped object (color/type): "{expected_label}".\n'
+        "Carefully inspect what is currently held inside the gripper jaws (NOT objects still resting on the table):\n"
+        "1. Is the gripper actually holding an object? (holding: true/false)\n"
+        "2. Does the color/shape/part type of the held object STRICTLY match the expected object? (match: true/false)\n"
+        "   - Be strict about color (e.g., red vs yellow vs blue) and part type (bolt vs nut vs peg).\n"
+        "   - If the held object is a DIFFERENT color/type or empty, set match=false.\n"
+        "Respond ONLY with JSON: "
+        '{"holding": true | false, "match": true | false, "observed": "<color/part name>", "reason": "<short Japanese explanation>"}'
+    )
+    content = post_vlm_chat(
+        prompt,
+        images,
+        vlm_url=vlm_url,
+        vlm_model=vlm_model,
+        vlm_provider=vlm_provider,
+        timeout=90,
+    )
+    print(f"[VLM把持確認応答] {content}")
+    return parse_grasp_verification_response(content)
 
 
 def ask_local_vlm_plan_step(
@@ -941,6 +1258,7 @@ def ask_local_vlm_plan_step(
     turn_feedback: str | None = None,
     max_image_turns: int = 1,
     scene_context: str | None = None,
+    goal_progress_text: str | None = None,
 ) -> dict[str, object]:
     """俯瞰（＋任意で指先）画像・会話履歴・ユーザー指示から次の 1 ステップを VLM に判断させる。
 
@@ -974,29 +1292,34 @@ def ask_local_vlm_plan_step(
         f"{scene_ctx_line}"
         f'Original user instruction (ALWAYS obey this goal): "{instruction}"\n'
         "Rules for deciding the next single action:\n"
-        "1. Remember previous turns and what colors/parts and how many items have already been placed.\n"
-        "2. If the user mentions an object under/behind the robot arm, OR if the requested object might be hidden "
+        "1. If the instruction is nonsensical, gibberish, unrelated to table pick-and-place, or requests a box/color/part "
+        "that does NOT exist on the table (and completed_count == 0), IMMEDIATELY return action='reject' with a polite Japanese reason.\n"
+        "2. Track color/type counts independently using the provided Goal Progress and conversation history. "
+        "Do NOT assume the task is done just because total count matches if the colors/types do not match.\n"
+        "3. If the user mentions an object under/behind the robot arm, OR if the requested object might be hidden "
         "under the robot arm, return action='look_around' with a short Japanese reason so the arm moves aside to check.\n"
-        "3. If the user requests a box or object that clearly does NOT exist on the table "
-        "(and completed_count == 0), return action='reject' with a polite Japanese reason.\n"
-        "4. If the user's goal is already satisfied (e.g. requested count/colors are already inside the box, "
-        "or no matching target object remains OUTSIDE the boxes), return action='done' with a short Japanese reason.\n"
+        "4. If all requested color/type quotas in the user's goal are satisfied (or no matching target object remains OUTSIDE the boxes), "
+        "return action='done' with a short Japanese reason.\n"
         "5. Otherwise, return action='pick_and_place', set target_box to one of "
-        f"{available_ids}, and set bbox_2d to [ymin, xmin, ymax, xmax] (0-1000 normalized in Image 1) "
+        f"{available_ids}, set target_label to the exact color/type of the object you are picking (e.g. 'red', 'blue', 'yellow', 'bolt', 'nut', 'peg'), "
+        "and set bbox_2d to [ymin, xmin, ymax, xmax] (0-1000 normalized in Image 1) "
         "of the ONE target object lying OUTSIDE all boxes that should be picked next "
         "(do NOT select objects already inside boxes or the robot arm).\n"
         "Respond ONLY with JSON: "
         '{"action": "pick_and_place" | "look_around" | "done" | "reject", "target_box": "<id or null>", '
+        '"target_label": "<color or part key or null>", '
         '"bbox_2d": [ymin, xmin, ymax, xmax] or null, "reason": "<short Japanese explanation>"}'
     )
 
     fb_line = f"Previous step outcome: {turn_feedback}\n" if turn_feedback else ""
+    progress_line = f"{goal_progress_text}\n" if goal_progress_text else ""
     user_prompt = (
         f'User instruction (goal): "{instruction}"\n'
+        f"{progress_line}"
         f"{fb_line}"
         f"Already completed placements in this instruction: {completed_count}.\n"
         f"{camera_note}"
-        "Based on the conversation history and the latest camera image(s), decide the next single action "
+        "Based on the conversation history, goal progress, and the latest camera image(s), decide the next single action "
         "and respond ONLY with JSON."
     )
 

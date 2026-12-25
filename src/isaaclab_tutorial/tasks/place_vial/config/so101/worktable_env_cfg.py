@@ -294,7 +294,56 @@ def build_worktable_env_cfg(
     pile_specs: list[tuple[tuple[str, ...], tuple[float, float], float, float, float]] = []
     part_type_by_entity: dict[str, str] = {}
     part_radius_by_entity: dict[str, float] = {}
+    object_meta_by_entity: dict[str, dict[str, str]] = {}
     has_part_piles = bool(scenario.part_piles)
+
+    _COLOR_JA = {
+        "red": "赤",
+        "blue": "青",
+        "yellow": "黄",
+        "green": "緑",
+        "orange": "オレンジ",
+        "purple": "紫",
+        "gray": "グレー",
+        "grey": "グレー",
+        "white": "白",
+        "black": "黒",
+    }
+    _SHAPE_JA = {
+        "ball": "ボール",
+        "cube": "立方体",
+        "cylinder": "円柱",
+        "cone": "円錐",
+        "triangular_pyramid": "三角錐",
+        "nut": "ナット",
+        "screw": "ねじ",
+        "bolt": "ボルト",
+        "peg": "ペグ",
+    }
+
+    def _obj_category_and_meta(obj: Any) -> tuple[str, dict[str, str]]:
+        color_str = obj.color.strip().lower() if isinstance(obj.color, str) else ""
+        shape_str = str(obj.shape).strip().lower()
+        distinct_shapes = {str(o.shape).strip().lower() for o in scenario.objects}
+        distinct_colors = {o.color.strip().lower() for o in scenario.objects if isinstance(o.color, str)}
+        if len(distinct_shapes) == 1 and len(distinct_colors) > 1 and color_str:
+            category = color_str
+        elif len(distinct_shapes) > 1 and len(distinct_colors) <= 1:
+            category = shape_str
+        elif len(distinct_shapes) > 1 and color_str:
+            category = f"{color_str}_{shape_str}"
+        else:
+            category = shape_str if shape_str not in ("ball", "custom_usd") else (color_str or shape_str)
+        c_ja = _COLOR_JA.get(color_str, color_str)
+        s_ja = _SHAPE_JA.get(shape_str, shape_str)
+        label_ja = f"{c_ja}の{s_ja}" if (c_ja and s_ja) else (s_ja or c_ja or obj.id)
+        return category, {
+            "id": str(obj.id),
+            "color": color_str,
+            "shape": shape_str,
+            "category": category,
+            "label_ja": label_ja,
+        }
 
     if scenario.objects:
         primary_obj = scenario.objects[0]
@@ -318,8 +367,10 @@ def build_worktable_env_cfg(
                 rot=(0.0, 0.0, 0.0, 1.0),
             ),
         )
-        part_type_by_entity["ball"] = primary_obj.id
+        p_cat, p_meta = _obj_category_and_meta(primary_obj)
+        part_type_by_entity["ball"] = p_cat
         part_radius_by_entity["ball"] = primary_radius
+        object_meta_by_entity["ball"] = p_meta
 
         # 2. 追加の机上オブジェクト（複数色ボール・異形状混在シナリオ用）
         for idx, obj in enumerate(scenario.objects[1:], start=1):
@@ -340,8 +391,10 @@ def build_worktable_env_cfg(
                 ),
             )
             extra_specs.append((entity_name, obj.pos_center, obj.pos_noise, float(z_offset)))
-            part_type_by_entity[entity_name] = obj.id
+            o_cat, o_meta = _obj_category_and_meta(obj)
+            part_type_by_entity[entity_name] = o_cat
             part_radius_by_entity[entity_name] = 0.5 * float(obj.diameter)
+            object_meta_by_entity[entity_name] = o_meta
     else:
         primary_obj = None
         primary_radius = float(scenario.part_piles[0].grasp_radius)
@@ -378,6 +431,14 @@ def build_worktable_env_cfg(
             pile_entity_names.append(entity_name)
             part_type_by_entity[entity_name] = pile.id
             part_radius_by_entity[entity_name] = float(pile.grasp_radius)
+            pile_color = pile.color.strip().lower() if isinstance(pile.color, str) else ""
+            object_meta_by_entity[entity_name] = {
+                "id": entity_name,
+                "color": pile_color,
+                "shape": str(pile.id),
+                "category": str(pile.id),
+                "label_ja": str(pile.label_ja or _SHAPE_JA.get(str(pile.id), str(pile.id))),
+            }
         pile_specs.append((tuple(pile_entity_names), pile.center_xy, pile.pile_radius, pile.layer_height, base_z))
 
     if extra_prim_paths:
@@ -549,6 +610,7 @@ def build_worktable_env_cfg(
     env_cfg._so101_default_object_radius = primary_radius  # type: ignore[attr-defined]
     env_cfg._so101_part_type_by_entity = part_type_by_entity  # type: ignore[attr-defined]
     env_cfg._so101_part_radius_by_entity = part_radius_by_entity  # type: ignore[attr-defined]
+    env_cfg._so101_object_meta_by_entity = object_meta_by_entity  # type: ignore[attr-defined]
     env_cfg._scenario = scenario  # type: ignore[attr-defined]
     return env_cfg
 

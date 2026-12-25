@@ -319,7 +319,9 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         if args.video:
-            video_log_dir = args.video_folder or os.path.dirname(os.path.abspath(args.checkpoint))
+            video_log_dir = args.video_folder or (
+                os.path.dirname(os.path.abspath(args.checkpoint)) if args.checkpoint else "outputs/vlm_videos"
+            )
             apply_video_recording(
                 env_cfg,
                 log_dir=video_log_dir,
@@ -362,11 +364,37 @@ def main(argv: list[str] | None = None) -> int:
                         vlm_model=args.vlm_model,
                     )
                 except Exception as err:
-                    print(f"[VLM箱選択エラー] VLM呼び出し失敗のためフォールバック判定を使用します: {err}")
-                    try:
-                        return resolve_target_box_color(instruction), "フォールバック判定"
-                    except ValueError:
-                        return None, f"VLM接続に失敗し、指示から箱を特定できませんでした: {err}"
+                    return None, f"VLM 呼び出しに失敗しました（モック自動切替無効）: {err}"
+
+            def _on_limit_reached_prompt(info: dict) -> str:
+                kind = info.get("kind", "limit")
+                reason = info.get("reason", "")
+                placed = info.get("placed") or {}
+                remaining = info.get("remaining") or {}
+                unexpected = info.get("unexpected") or {}
+                print(
+                    f"\n[継続判断] ({kind}) {reason}\n"
+                    f"  現在の投入状況: placed={placed}, 不足={remaining}, 誤投入={unexpected}"
+                )
+                while True:
+                    ans = _prompt_while_rendering(
+                        raw_env,
+                        "操作を選んでください ([c]継続 / [r]盤面そのまま再指示 / [n]リセットして次へ / [q]終了) > ",
+                    )
+                    if ans is None:
+                        return "quit"
+                    low = ans.strip().lower()
+                    if low in ("c", "continue", "y", "yes", "継続"):
+                        return "continue"
+                    if low in ("r", "reprompt", "retry", "再指示", "再入力"):
+                        return "reprompt"
+                    if low in ("n", "next", "reset", "リセット"):
+                        return "reset"
+                    if low in ("q", "quit", "exit", "終了"):
+                        return "quit"
+                    print("c / r / n / q のいずれかを入力してください。")
+
+            limit_cb = None if args.instruction else _on_limit_reached_prompt
 
             if args.pure_llm or args.tool_calling:
                 from isaaclab_tutorial.planning import RobotSkills, UnifiedToolAgent
@@ -382,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
                     mock_vlm=args.mock_vlm,
                     max_turns=args.max_llm_turns,
                     enable_rl_tools=use_rl_tools,
+                    on_limit_reached=limit_cb,
                 )
                 for ep in range(args.episodes):
                     skills.reset_episode()
@@ -415,11 +444,11 @@ def main(argv: list[str] | None = None) -> int:
                             f"(turns={result.turns}, tool_calls={result.tool_calls}, "
                             f"完了={result.completed_placements}, 理由={result.reason}) ==="
                         )
-                        if result.status == "rejected" and not args.instruction:
-                            print(f"[再指示のお願い] {result.reason}")
-                            continue
                         if result.status == "stopped":
                             return 0
+                        if result.status in ("rejected", "reprompt", "vlm_error") and not args.instruction:
+                            print(f"[再指示のお願い] {result.reason}")
+                            continue
                         break
                 return 0
 
@@ -435,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
                     mock_vlm=args.mock_vlm,
                     max_retries=args.max_retries,
                     simulate_drop_once=args.simulate_drop,
+                    on_limit_reached=limit_cb,
                 )
                 for ep in range(args.episodes):
                     skills.reset_episode()
@@ -448,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             user_in = _prompt_while_rendering(
                                 raw_env,
-                                f"\n[クローズドループ {ep + 1}/{args.episodes}] 指示を自由に入力してください（例: 赤い箱にいれて / 全部箱に入れて、qで終了）> ",
+                                f"\n[クローズドループ {ep + 1}/{args.episodes}] 指示を自由に入力してください（例: 赤い箱にいれて / 赤を2個、青を2個入れて、qで終了）> ",
                             )
                             if user_in is None:
                                 return 0
@@ -465,11 +495,11 @@ def main(argv: list[str] | None = None) -> int:
                             f"=== エピソード {ep + 1} 結果: status={result.status} "
                             f"(完了={result.completed_placements}, リトライ={result.retries}, 理由={result.reason}) ==="
                         )
-                        if result.status == "rejected" and not args.instruction:
-                            print(f"[再指示のお願い] {result.reason}")
-                            continue
                         if result.status == "stopped":
                             return 0
+                        if result.status in ("rejected", "reprompt", "vlm_error") and not args.instruction:
+                            print(f"[再指示のお願い] {result.reason}")
+                            continue
                         break
                 return 0
 

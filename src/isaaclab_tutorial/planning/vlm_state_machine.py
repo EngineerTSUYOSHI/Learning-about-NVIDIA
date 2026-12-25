@@ -199,10 +199,9 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                     f"(正解: ({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f}), 誤差: {err_cm:.1f}cm)"
                 )
             except Exception as err:
-                print(
-                    f"[VLM判定] ボール位置推定に失敗したため環境のボール実座標を使用します "
-                    f"(pos=({float(default_ball_xy[0, 0]):.3f}, {float(default_ball_xy[0, 1]):.3f})): {err}"
-                )
+                raise RuntimeError(
+                    f"[VLM判定エラー] ボール位置推定に失敗しました（モック自動切替無効、モック実行には --mock_vlm / SO101_VLM_MODE=mock を指定）: {err}"
+                ) from err
 
             # ② 指示箱の空きスロット判定（箱内既存ボールがある場合はVLM判定、空トレイなら中央(0,0)へ投入）
             has_initial_balls = f"{box_name}_ball_0" in env.scene.keys()  # noqa: SIM118
@@ -234,10 +233,9 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
                         f"(正解: ({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f}))"
                     )
                 except Exception as err:
-                    print(
-                        f"[VLM判定] 対象箱={target_tag} ローカルVLM未接続のため環境の空きスロット座標を使用します "
-                        f"(offset=({float(default_offset[0, 0]):+.3f}, {float(default_offset[0, 1]):+.3f})): {err}"
-                    )
+                    raise RuntimeError(
+                        f"[VLM判定エラー] 対象箱={target_tag} の空きスロット判定に失敗しました（モック自動切替無効）: {err}"
+                    ) from err
         else:
             print(
                 f"[VLM判定] 対象箱={target_tag} ボール位置・空きスロット座標を記憶(モック): "
