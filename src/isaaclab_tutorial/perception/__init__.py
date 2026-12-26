@@ -2,9 +2,13 @@
 
 from .camera_geometry import crop_and_annotate_box_image, crop_box_image, get_overhead_camera_params
 from .table_detector import (
+    CHROMATIC_COLOR_NAMES,
+    KNOWN_COLOR_NAMES,
     BoxSpec,
     DetectedCandidate,
     annotate_candidates_image,
+    classify_rgb_color,
+    describe_candidates,
     detect_tabletop_candidates,
     find_empty_slot_from_image,
     local_xy_to_pixel,
@@ -22,6 +26,7 @@ from .vlm_client import (
     ask_local_vlm_target_box,
     ask_vlm_som_step,
     normalize_object_label,
+    parse_color_goal_counts,
     parse_empty_slot_response,
     parse_plan_step_response,
     parse_som_decision,
@@ -35,6 +40,11 @@ from .vlm_client import (
 __all__ = [
     "BOX_COLOR_LABELS_JA",
     "BoxSpec",
+    "CHROMATIC_COLOR_NAMES",
+    "KNOWN_COLOR_NAMES",
+    "classify_rgb_color",
+    "describe_candidates",
+    "parse_color_goal_counts",
     "DetectedCandidate",
     "SLOT_OFFSETS",
     "SLOT_OFFSETS_BY_SHAPE",

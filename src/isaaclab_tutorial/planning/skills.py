@@ -307,7 +307,7 @@ class RobotSkills:
         self,
         target_xy: tuple[float, float],
         *,
-        approach_timeout: int = 100,
+        approach_timeout: int = 130,
         grasp_timeout: int = 210,
         lift_timeout: int = 100,
         drop_grace_steps: int = 12,

@@ -1,35 +1,47 @@
 """実機互換のシンプル VLM+RL ロボットエージェント（Set-of-Mark ＋ 1 ターン 1 VLM 呼び出し）。
 
-上位の知覚・計画・箱空きスロット選定は **100% 俯瞰カメラ RGB 画像＋カメラキャリブレーション**
+上位の知覚・計画・箱空きスロット選定・色別進捗管理は **100% 俯瞰カメラ RGB 画像＋カメラキャリブレーション**
 のみで完結し、シミュレータの真値座標（``root_pos_w``）には一切依存しない。
 
 1 ターンの流れ:
-  1. ``go_home()`` でアームを退避し、遮蔽ゼロの俯瞰 RGB 画像を取得
-  2. ``detect_tabletop_candidates()`` で箱外の候補物体を検出し ``[1] [2] [3]...`` 番号を描画
-  3. 番号付き俯瞰画像＋箱拡大画像を VLM へ **1 回だけ** 送り、3 択（``pick_and_place(item_id, box_id)`` /
-     ``look_around()`` / ``finish(status, reason)``）を決定（モック自動切替なし）
-  4. ``pick(target_xy)`` → 画像ベース ``find_empty_slot_from_image()`` → ``place(box_id, slot_offset)`` → ``go_home()``
+  1. ``look_around()`` 姿勢（アームを横へたたんで俯瞰カメラの視界外へ退避）で遮蔽ゼロの俯瞰 RGB 画像を取得
+  2. ``detect_tabletop_candidates()`` で箱外の候補物体を検出し、色名を推定して ``[1] [2] [3]...`` 番号を物体の上に描画
+  3. 番号付き俯瞰画像＋箱拡大画像＋「候補の色一覧」「色別の進捗」を VLM へ **1 回だけ** 送り、
+     ``pick_and_place(item_id, box_id, target_color, goal_counts)`` / ``finish(status, reason)`` を決定（モック自動切替なし）
+  4. Python 側ガード（純 RGB）:
+     - **色ガード**: VLM が選んだ番号の RGB 色が目標色と違えば、同じ色の候補へ自動補正（無ければ VLM へ差し戻し）
+     - **早期終了ガード**: 必要な色が残っていて、その色の候補が机上に見えているのに done / rejected を返したら差し戻し
+     - **目標達成判定**: 色別の目標数をすべて投入した時点で VLM を呼ばずに完了
+  5. ``pick(target_xy)`` → 画像ベース ``find_empty_slot_from_image()`` → ``place(box_id, slot_offset)``
+  6. 終了時のみ ``go_home()``
 """
 
 from __future__ import annotations
 
+import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from isaaclab_tutorial.perception import (
+    KNOWN_COLOR_NAMES,
     BoxSpec,
     DetectedCandidate,
     annotate_candidates_image,
     ask_vlm_som_step,
     crop_box_image,
+    describe_candidates,
     detect_tabletop_candidates,
     find_empty_slot_from_image,
     get_overhead_camera_params,
+    parse_color_goal_counts,
 )
 from isaaclab_tutorial.tasks.place_vial.mdp.task import BOX_HEIGHT, BOX_SIZE, discover_scene_boxes
 
-from .skills import RobotSkills
+from .skills import RobotSkills, SkillStatus
+
+DEFAULT_DEBUG_IMAGE_PATH = "outputs/vlm_debug_latest.png"
 
 
 @dataclass
@@ -42,6 +54,7 @@ class PlannerResult:
     retries: int = 0
     turns: int = 0
     history: list[dict[str, Any]] = field(default_factory=list)
+    placed_by_color: dict[str, int] = field(default_factory=dict)
 
 
 class SimpleRobotAgent:
@@ -62,8 +75,10 @@ class SimpleRobotAgent:
         use_native_tools: bool = True,
         max_image_turns: int = 1,
         max_consecutive_vlm_errors: int = 2,
+        max_exit_pushbacks: int = 2,
         box_specs: list[BoxSpec] | None = None,
         on_limit_reached: Callable[[dict[str, Any]], str] | None = None,
+        debug_image_path: str | None = None,
     ) -> None:
         self.skills = skills
         self.vlm_url = vlm_url
@@ -77,9 +92,16 @@ class SimpleRobotAgent:
         self.use_native_tools = use_native_tools
         self.max_image_turns = max(1, int(max_image_turns))
         self.max_consecutive_vlm_errors = max(1, int(max_consecutive_vlm_errors))
+        self.max_exit_pushbacks = max(0, int(max_exit_pushbacks))
         self._explicit_box_specs = list(box_specs) if box_specs is not None else None
         self.on_limit_reached = on_limit_reached
+        if debug_image_path is None:
+            debug_image_path = os.environ.get("SO101_VLM_DEBUG_IMAGE", DEFAULT_DEBUG_IMAGE_PATH)
+        self.debug_image_path = debug_image_path if str(debug_image_path).strip().lower() not in ("", "0", "none", "off") else None
 
+    # ------------------------------------------------------------------
+    # 補助
+    # ------------------------------------------------------------------
     def _resolve_box_specs(self) -> list[BoxSpec]:
         """箱の位置・形状仕様を取得する（実機では ``box_specs`` 引数で固定キャリブ値を渡す）。"""
         if self._explicit_box_specs is not None:
@@ -135,25 +157,76 @@ class SimpleRobotAgent:
         )
         return str(choice or "abort").strip().lower()
 
+    def _clear_view(self) -> SkillStatus:
+        """アームを俯瞰カメラの視界外（``look_around`` 姿勢）へ退避する。
+
+        ホーム姿勢ではオレンジ色のアームが手前列のボールの真上に覆いかぶさり、
+        遮蔽＋赤/橙色の誤検出の原因になるため、観察は常にこの退避姿勢で行う。
+        """
+        look = getattr(self.skills, "look_around", None)
+        if callable(look):
+            return look()
+        return self.skills.go_home()
+
+    def _save_debug_image(self, pil_img) -> None:
+        if not self.debug_image_path or pil_img is None:
+            return
+        try:
+            d = os.path.dirname(self.debug_image_path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            pil_img.save(self.debug_image_path)
+        except Exception as err:  # 読み取り専用環境などでも本処理は止めない
+            print(f"[Agent] デバッグ画像を保存できませんでした: {err}")
+
+    @staticmethod
+    def _remaining_needed(goal_counts: dict[str, int], placed_by_color: dict[str, int]) -> dict[str, int]:
+        return {c: n - placed_by_color.get(c, 0) for c, n in goal_counts.items() if n - placed_by_color.get(c, 0) > 0}
+
+    @staticmethod
+    def _progress_text(goal_counts: dict[str, int], placed_by_color: dict[str, int], remaining: dict[str, int], completed: int) -> str:
+        if goal_counts:
+            still = remaining if remaining else "nothing"
+            return (
+                f"requested total per color={goal_counts}; already placed (colors measured by camera)={placed_by_color}; "
+                f"STILL NEEDED={still}"
+            )
+        return f"already placed (colors measured by camera)={placed_by_color}; total placed={completed}"
+
     def _mock_decide(
         self,
         candidates: list[DetectedCandidate],
         boxes: list[BoxSpec],
         completed: int,
+        remaining: dict[str, int] | None = None,
     ) -> dict[str, object]:
         """``--mock_vlm`` 明示指定時のみの決定論モック（本番では呼ばれない）。"""
         if completed >= self.max_placements or not candidates:
             return {"action": "done", "item_id": None, "box_id": None, "reason": f"モック完了（{completed}個）"}
         preferred = [c for c in candidates if not c.recently_failed] or candidates
+        if remaining:
+            preferred = [c for c in preferred if c.color_name in remaining] or preferred
         chosen = preferred[0]
         target_box = boxes[0].box_id if boxes else "box"
         return {
             "action": "pick_and_place",
             "item_id": chosen.item_id,
             "box_id": target_box,
+            "target_color": chosen.color_name if chosen.color_name in KNOWN_COLOR_NAMES else None,
+            "goal_counts": {},
             "reason": f"モック選択: [{chosen.item_id}] -> {target_box}",
         }
 
+    def _finish(self, status: str, reason: str, completed: int, retries: int, turn: int, history, placed) -> PlannerResult:
+        """終了時のみホーム姿勢へ戻して結果を返す。"""
+        home = self.skills.go_home()
+        if not home.ok and home.reason == "sim_stopped":
+            return PlannerResult("stopped", "sim_stopped", completed, retries, turn, history, dict(placed))
+        return PlannerResult(status, reason, completed, retries, turn, history, dict(placed))
+
+    # ------------------------------------------------------------------
+    # メインループ
+    # ------------------------------------------------------------------
     def run_instruction(self, instruction: str) -> PlannerResult:
         """ユーザー指示を Set-of-Mark ＋ 1 ターン 1 VLM 呼び出しループで実行する。"""
         boxes = self._resolve_box_specs()
@@ -166,8 +239,15 @@ class SimpleRobotAgent:
         retries = 0
         retry_budget = self.max_retries
         consecutive_vlm_errors = 0
-        looked_around = False
-        skip_next_go_home = False
+        exit_pushbacks = 0
+        need_clear_view = True
+        last_box_id: str | None = None
+
+        # 色別の目標数（指示文から決定論的に抽出。無ければ VLM の goal_counts を初回採用）と投入済み数（RGB 色）
+        goal_counts: dict[str, int] = parse_color_goal_counts(instruction)
+        placed_by_color: dict[str, int] = {}
+        if goal_counts:
+            print(f"[Agent 目標] 指示文から色別目標を抽出: {goal_counts}")
 
         failed_xy: list[tuple[float, float]] = []
         turn_logs: list[str] = []
@@ -176,7 +256,10 @@ class SimpleRobotAgent:
         last_feedback: str | None = None
 
         turn = 0
-        turn_budget = max(self.max_turns, self.max_placements + self.max_retries + 4)
+        turn_budget = max(self.max_turns, self.max_placements + self.max_retries + 4, sum(goal_counts.values()) + self.max_retries + 4)
+
+        def _result(status: str, reason: str) -> PlannerResult:
+            return PlannerResult(status, reason, completed, retries, turn, history, dict(placed_by_color))
 
         while True:
             if turn >= turn_budget:
@@ -187,22 +270,22 @@ class SimpleRobotAgent:
                 if choice == "continue":
                     turn_budget += max(4, self.max_turns // 2)
                 elif choice == "reprompt":
-                    return PlannerResult("reprompt", msg, completed, retries, turn, history)
+                    return _result("reprompt", msg)
                 elif choice == "quit":
-                    return PlannerResult("stopped", "ユーザー終了", completed, retries, turn, history)
+                    return _result("stopped", "ユーザー終了")
                 else:
-                    return PlannerResult("max_turns", msg, completed, retries, turn, history)
+                    return _result("max_turns", msg)
 
-            if not skip_next_go_home:
-                home_res = self.skills.go_home()
-                if not home_res.ok:
-                    return PlannerResult("stopped", home_res.reason, completed, retries, turn, history)
-            skip_next_go_home = False
+            if need_clear_view:
+                clear_res = self._clear_view()
+                if not clear_res.ok:
+                    return _result("stopped", clear_res.reason)
+            need_clear_view = False
 
             turn += 1
             rgb = self.skills.observe()
 
-            # 1. 純 RGB 画像から箱外の候補物体を検出し [1][2][3]... 番号付け（Sim 真値座標ゼロ）
+            # 1. 純 RGB 画像から箱外の候補物体を検出し、色名＋ [1][2][3]... 番号付け（Sim 真値座標ゼロ）
             candidates = detect_tabletop_candidates(
                 rgb,
                 boxes=boxes,
@@ -229,10 +312,17 @@ class SimpleRobotAgent:
             cand_by_id = {c.item_id: c for c in candidates}
             valid_ids = [c.item_id for c in candidates]
             failed_ids = [c.item_id for c in candidates if c.recently_failed]
+            cand_desc = describe_candidates(candidates)
+            print(
+                f"[RGB検出] turn={turn} 候補 {len(candidates)}個: "
+                + ", ".join(f"[{c.item_id}]={c.color_name}@({c.local_xy[0]:.2f},{c.local_xy[1]:.2f})" for c in candidates)
+            )
 
-            # 2. VLM へ番号付き俯瞰画像＋箱拡大画像を 1 回だけ送って次の行動を決定
+            remaining = self._remaining_needed(goal_counts, placed_by_color)
+
+            # 2. VLM へ番号付き俯瞰画像＋箱拡大画像＋候補の色一覧＋色別進捗を 1 回だけ送って次の行動を決定
             if self.mock_vlm:
-                decision = self._mock_decide(candidates, boxes, completed)
+                decision = self._mock_decide(candidates, boxes, completed, remaining)
             else:
                 annotated_pil = annotate_candidates_image(
                     rgb,
@@ -243,6 +333,7 @@ class SimpleRobotAgent:
                     focal_length=focal_length,
                     horizontal_aperture=horizontal_aperture,
                 )
+                self._save_debug_image(annotated_pil)
                 box_crops = [
                     (
                         b.box_id,
@@ -276,6 +367,8 @@ class SimpleRobotAgent:
                         vlm_provider=self.vlm_provider,
                         use_native_tools=self.use_native_tools,
                         max_image_turns=self.max_image_turns,
+                        candidate_descriptions=cand_desc,
+                        goal_progress_text=self._progress_text(goal_counts, placed_by_color, remaining, completed),
                     )
                     consecutive_vlm_errors = 0
                 except Exception as err:
@@ -293,46 +386,123 @@ class SimpleRobotAgent:
                             turn_budget += 4
                             continue
                         if choice == "reprompt":
-                            return PlannerResult("reprompt", msg, completed, retries, turn, history)
+                            return _result("reprompt", msg)
                         if choice == "quit":
-                            return PlannerResult("stopped", "ユーザー終了", completed, retries, turn, history)
-                        return PlannerResult("vlm_error", msg, completed, retries, turn, history)
+                            return _result("stopped", "ユーザー終了")
+                        return _result("vlm_error", msg)
                     continue
 
             action = str(decision["action"])
             reason = str(decision.get("reason", ""))
-            history.append({"turn": turn, "candidates": valid_ids, "decision": decision})
-            print(f"[Agent] turn={turn} action={action} item_id={decision.get('item_id')} box={decision.get('box_id')} reason={reason}")
+            history.append({"turn": turn, "candidates": cand_desc, "decision": decision})
+            print(
+                f"[Agent] turn={turn} action={action} item_id={decision.get('item_id')} box={decision.get('box_id')} "
+                f"target_color={decision.get('target_color')} reason={reason}"
+            )
 
-            if action in ("done", "rejected"):
-                return PlannerResult(action, reason, completed, retries, turn, history)
+            # 指示文から目標数を取れなかった場合のみ、VLM の goal_counts を一度だけ採用する
+            vlm_goal = decision.get("goal_counts") or {}
+            if not goal_counts and isinstance(vlm_goal, dict) and vlm_goal and all(0 < int(v) <= 30 for v in vlm_goal.values()):
+                goal_counts = {str(k): int(v) for k, v in vlm_goal.items()}
+                turn_budget = max(turn_budget, turn + sum(goal_counts.values()) + self.max_retries + 3)
+                print(f"[Agent 目標] VLM の goal_counts を採用: {goal_counts}")
+            remaining = self._remaining_needed(goal_counts, placed_by_color)
 
             if action == "look_around":
-                if not looked_around:
-                    looked_around = True
-                    look_res = self.skills.look_around()
-                    if not look_res.ok:
-                        return PlannerResult("stopped", look_res.reason, completed, retries, turn, history)
-                    turn_logs.append("look_around() -> OK")
-                    last_feedback = "Moved arm aside to check blind spot. Inspect the updated image."
-                    skip_next_go_home = True
-                    continue
-                last_feedback = "Already looked around once. Either pick a candidate ID from Image 1 or call finish."
+                # 観察は常にアーム退避姿勢で行っているため、追加移動はせず再判断を促す
+                last_feedback = (
+                    "The arm is already parked outside the camera view for every observation; all visible objects are numbered. "
+                    "Pick a numbered candidate or call finish."
+                )
                 continue
 
-            # 3. pick_and_place(item_id, box_id) 実行
+            # 3. 早期終了ガード（純 RGB）: 必要な色が残っていて、その色の候補が机上に見えているなら終了させない
+            if action in ("done", "rejected"):
+                matching = {
+                    c: [cand.item_id for cand in candidates if cand.color_name == c] for c in remaining
+                }
+                matching = {c: ids for c, ids in matching.items() if ids}
+                if matching:
+                    if exit_pushbacks < self.max_exit_pushbacks:
+                        exit_pushbacks += 1
+                        last_feedback = (
+                            f"Goal NOT met yet. STILL NEEDED={remaining}. Matching candidates are visible on the table: "
+                            + ", ".join(f"{c}={ids}" for c, ids in matching.items())
+                            + ". Call pick_and_place with one of these numbers."
+                        )
+                        turn_logs.append(f"finish({action}) -> BLOCKED (still needed {remaining})")
+                        print(f"[Agent 終了差し戻し {exit_pushbacks}/{self.max_exit_pushbacks}] 未達 {remaining} / 机上の該当候補 {matching}")
+                        continue
+                    # 差し戻しても終了しようとする場合は、該当色の候補が明確なので Python 側で継続する
+                    auto_box = last_box_id or (boxes[0].box_id if len(boxes) == 1 else None)
+                    if auto_box is None:
+                        return self._finish(action, reason, completed, retries, turn, history, placed_by_color)
+                    auto_color = next(iter(matching))
+                    auto_pool = [cand_by_id[i] for i in matching[auto_color]]
+                    auto_cand = next((c for c in auto_pool if not c.recently_failed), auto_pool[0])
+                    print(f"[Agent 自動継続] VLM が未達のまま終了しようとしたため {auto_color} の候補 [{auto_cand.item_id}] を投入します")
+                    decision = {
+                        "action": "pick_and_place",
+                        "item_id": auto_cand.item_id,
+                        "box_id": auto_box,
+                        "target_color": auto_color,
+                        "goal_counts": {},
+                        "reason": f"未達 {remaining} のため自動継続",
+                    }
+                    action = "pick_and_place"
+                else:
+                    if action == "rejected" and completed >= 1:
+                        action = "done"
+                        reason = f"{reason}（{completed}個投入済みのため完了扱い）"
+                    if remaining:
+                        reason = f"{reason}（未達: {remaining}、机上に該当色の候補なし）"
+                    return self._finish(action, reason, completed, retries, turn, history, placed_by_color)
+
+            # 4. pick_and_place(item_id, box_id) 実行前の色ガード（純 RGB）
             item_id = int(decision["item_id"])  # type: ignore[arg-type]
             box_id = str(decision["box_id"])
             cand = cand_by_id[item_id]
-            target_xy = cand.local_xy
 
+            expected = decision.get("target_color")
+            expected = str(expected) if expected in KNOWN_COLOR_NAMES else None
+            known_remaining = {c for c in remaining if c in KNOWN_COLOR_NAMES}
+            if known_remaining:
+                allowed = {expected} if expected in known_remaining else known_remaining
+            elif expected and not goal_counts:
+                allowed = {expected}
+            else:
+                allowed = set()
+
+            if allowed and cand.color_name in KNOWN_COLOR_NAMES and cand.color_name not in allowed:
+                alts = [c for c in candidates if c.color_name in allowed]
+                if alts:
+                    alts.sort(key=lambda c: (c.recently_failed, math.hypot(c.u_px - cand.u_px, c.v_px - cand.v_px)))
+                    fixed = alts[0]
+                    print(
+                        f"[Agent 色補正] VLM 選択 [{cand.item_id}]={cand.color_name} は目標色 {sorted(allowed)} と不一致 "
+                        f"-> [{fixed.item_id}]={fixed.color_name} に補正"
+                    )
+                    turn_logs.append(f"color guard: [{cand.item_id}]={cand.color_name} -> [{fixed.item_id}]={fixed.color_name}")
+                    cand = fixed
+                    item_id = fixed.item_id
+                else:
+                    last_feedback = (
+                        f"Candidate [{cand.item_id}] is {cand.color_name}, but the needed color is {sorted(allowed)} and "
+                        "no such candidate is visible. Call finish if nothing matching remains."
+                    )
+                    turn_logs.append(f"pick_and_place(item_id={item_id}) -> REJECTED by color guard ({cand.color_name})")
+                    print(f"[Agent 色ガード] [{cand.item_id}]={cand.color_name} は目標色 {sorted(allowed)} ではないため実行しません")
+                    continue
+
+            target_xy = cand.local_xy
             inject_drop = self._simulate_drop_remaining
             self._simulate_drop_remaining = False
             pick_res = self.skills.pick(target_xy, simulate_drop_once=inject_drop)
-            history.append({"turn": turn, "pick": pick_res.__dict__, "item_id": item_id})
+            history.append({"turn": turn, "pick": pick_res.__dict__, "item_id": item_id, "color": cand.color_name})
+            need_clear_view = True
             if not pick_res.ok:
                 if pick_res.reason == "sim_stopped":
-                    return PlannerResult("stopped", "sim_stopped", completed, retries, turn, history)
+                    return _result("stopped", "sim_stopped")
                 retries += 1
                 failed_xy.append(target_xy)
                 turn_logs.append(f"pick_and_place(item_id={item_id}, box_id='{box_id}') -> PICK FAILED ({pick_res.reason})")
@@ -354,13 +524,13 @@ class SimpleRobotAgent:
                         turn_budget += max(2, self.max_retries + 1)
                         continue
                     if choice == "reprompt":
-                        return PlannerResult("reprompt", f"リトライ上限到達 ({pick_res.reason})", completed, retries, turn, history)
+                        return _result("reprompt", f"リトライ上限到達 ({pick_res.reason})")
                     if choice == "quit":
-                        return PlannerResult("stopped", "ユーザー終了", completed, retries, turn, history)
-                    return PlannerResult("failed", f"リトライ上限超過 ({pick_res.reason})", completed, retries, turn, history)
+                        return _result("stopped", "ユーザー終了")
+                    return _result("failed", f"リトライ上限超過 ({pick_res.reason})")
                 continue
 
-            # 4. 純 RGB 画像から対象箱の最も空いているスロットを自動選択（Sim 真値ゼロ・VLM 呼び出しゼロ）
+            # 5. 純 RGB 画像から対象箱の最も空いているスロットを自動選択（Sim 真値ゼロ・VLM 呼び出しゼロ）
             target_box_spec = box_map[box_id]
             slot_key, slot_offset, slot_occ = find_empty_slot_from_image(
                 rgb,
@@ -375,7 +545,7 @@ class SimpleRobotAgent:
             history.append({"turn": turn, "place": place_res.__dict__, "box_id": box_id, "slot": slot_key})
             if not place_res.ok:
                 if place_res.reason == "sim_stopped":
-                    return PlannerResult("stopped", "sim_stopped", completed, retries, turn, history)
+                    return _result("stopped", "sim_stopped")
                 retries += 1
                 turn_logs.append(f"pick_and_place(item_id={item_id}, box_id='{box_id}') -> PLACE FAILED ({place_res.reason})")
                 last_feedback = f"Place into '{box_id}' failed ({place_res.reason}). Re-observe and retry."
@@ -392,21 +562,35 @@ class SimpleRobotAgent:
                         turn_budget += max(2, self.max_retries + 1)
                         continue
                     if choice == "reprompt":
-                        return PlannerResult("reprompt", f"リトライ上限到達 ({place_res.reason})", completed, retries, turn, history)
+                        return _result("reprompt", f"リトライ上限到達 ({place_res.reason})")
                     if choice == "quit":
-                        return PlannerResult("stopped", "ユーザー終了", completed, retries, turn, history)
-                    return PlannerResult("failed", f"リトライ上限超過 ({place_res.reason})", completed, retries, turn, history)
+                        return _result("stopped", "ユーザー終了")
+                    return _result("failed", f"リトライ上限超過 ({place_res.reason})")
                 continue
 
-            # 5. 投入完了 -> アームをホーム退避（次ターンの遮蔽ゼロ観察へそのまま引き継ぐ）
+            # 6. 投入完了 -> RGB 色で色別進捗を更新し、目標達成なら VLM を呼ばずに完了
             completed += 1
+            exit_pushbacks = 0
+            last_box_id = box_id
+            placed_by_color[cand.color_name] = placed_by_color.get(cand.color_name, 0) + 1
             failed_xy.clear()
-            turn_logs.append(f"pick_and_place(item_id={item_id}, box_id='{box_id}') -> PLACED OK (total={completed})")
-            last_feedback = f"Placed item [{item_id}] into '{box_id}' (slot={slot_key}). Inspect the updated box image."
-            home_after = self.skills.go_home()
-            if not home_after.ok:
-                return PlannerResult("stopped", home_after.reason, completed, retries, turn, history)
-            skip_next_go_home = True
+            remaining = self._remaining_needed(goal_counts, placed_by_color)
+            turn_logs.append(
+                f"pick_and_place(item_id={item_id}, color={cand.color_name}, box_id='{box_id}') -> PLACED OK "
+                f"(total={completed}, by_color={placed_by_color})"
+            )
+            last_feedback = f"Placed item [{item_id}] ({cand.color_name}) into '{box_id}' (slot={slot_key})."
+            print(f"[Agent 進捗] 投入 {completed}個 色別={placed_by_color} 目標={goal_counts or '指定なし'} 残り={remaining or 'なし'}")
+            if goal_counts and not remaining:
+                return self._finish(
+                    "done",
+                    f"色別目標をすべて投入しました（目標 {goal_counts} / 投入 {placed_by_color}）",
+                    completed,
+                    retries,
+                    turn,
+                    history,
+                    placed_by_color,
+                )
 
 
 # 後方互換エイリアス

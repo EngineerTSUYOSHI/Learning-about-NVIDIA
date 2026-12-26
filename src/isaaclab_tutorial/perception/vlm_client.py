@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import unicodedata
 import urllib.request
 
 import torch
@@ -933,6 +934,10 @@ _LABEL_ALIAS_MAP: dict[str, tuple[str, ...]] = {
     "green": ("green", "緑", "みどり", "ミドリ"),
     "orange": ("orange", "オレンジ", "橙"),
     "purple": ("purple", "紫", "むらさき"),
+    "cyan": ("cyan", "水色", "シアン"),
+    "white": ("white", "白", "しろ"),
+    "black": ("black", "黒", "くろ"),
+    "silver": ("silver", "銀", "シルバー", "gray", "grey", "灰色", "グレー"),
     "bolt": ("bolt", "ボルト", "screw", "ねじ", "ネジ"),
     "nut": ("nut", "ナット"),
     "peg": ("peg", "ペグ", "pin", "ピン", "棒"),
@@ -967,6 +972,77 @@ def normalize_object_label(raw: str | None, available_categories: list[str] | tu
     return s
 
 
+GOAL_COLOR_KEYS: tuple[str, ...] = ("red", "blue", "yellow", "green", "orange", "purple", "cyan", "white", "black", "silver")
+_KANJI_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_KANA_NUM = {"ひと": 1, "ふた": 2, "みっ": 3, "よっ": 4, "いつ": 5}
+_COUNT_RE = re.compile(
+    r"(?:(?P<d>\d+)|(?P<k>[一二三四五六七八九十]))\s*(?:個|つ|コ|こ|球|pcs?\b)"
+    r"|(?P<kana>ひと|ふた|みっ|よっ|いつ)つ"
+)
+
+
+def _count_from_match(m: re.Match) -> int:
+    if m.group("d"):
+        return int(m.group("d"))
+    if m.group("k"):
+        return _KANJI_NUM[m.group("k")]
+    return _KANA_NUM[m.group("kana")]
+
+
+def parse_color_goal_counts(instruction: str) -> dict[str, int]:
+    """ユーザー指示から色ごとの目標個数を決定論的に抽出する（例: ``{"red": 2, "blue": 2}``）。
+
+    - 「赤いボールを2個と青いボールを2個」「赤を4つ」「赤と青を2個ずつ」「4 red balls」に対応。
+    - 「赤以外」「赤を除いて」など否定表現を含む場合は誤解釈を避けるため ``{}`` を返す（VLM の goal_counts に任せる）。
+    """
+    if not instruction:
+        return {}
+    s = unicodedata.normalize("NFKC", str(instruction))
+    low = s.lower()
+    if any(neg in low for neg in ("以外", "除", "じゃない", "ではない", "except", "other than", "not ")):
+        return {}
+
+    mentions: list[tuple[int, int, str]] = []
+    for color in GOAL_COLOR_KEYS:
+        for alias in _LABEL_ALIAS_MAP.get(color, (color,)):
+            for m in re.finditer(re.escape(alias.lower()), low):
+                mentions.append((m.start(), m.end(), color))
+    mentions.sort(key=lambda t: (t[0], -(t[1] - t[0])))
+    filtered: list[tuple[int, int, str]] = []
+    for st, en, col in mentions:
+        if filtered and st < filtered[-1][1]:
+            continue
+        # 「赤い箱」「赤色の箱」「red box」のような箱の色指定は個数目標に含めない
+        if re.match(r"\s*(?:い|色|色の|の|い色の)?\s*(?:箱|ボックス|トレー|box|tray)", low[en:]):
+            continue
+        filtered.append((st, en, col))
+
+    counts: dict[str, int] = {}
+    pending: list[str] = []
+    for i, (_st, en, col) in enumerate(filtered):
+        seg_end = filtered[i + 1][0] if i + 1 < len(filtered) else len(low)
+        seg = low[en:seg_end]
+        m = _COUNT_RE.search(seg)
+        if m and "ずつ" not in seg[m.end() : m.end() + 3]:
+            counts[col] = counts.get(col, 0) + _count_from_match(m)
+        elif col not in counts and col not in pending:
+            pending.append(col)
+    zutsu = re.search(
+        r"(?:(?P<d>\d+)|(?P<k>[一二三四五六七八九十]))\s*(?:個|つ|コ|こ)?\s*ずつ|(?P<kana>ひと|ふた|みっ|よっ|いつ)つ\s*ずつ", low
+    )
+    if zutsu:
+        n = _count_from_match(zutsu)
+        for col in pending:
+            counts[col] = n
+        # 「赤と青を2個ずつ」で最後の色に付いた数値も「ずつ」扱いにする
+        for _st, _en, col in filtered:
+            counts.setdefault(col, n)
+    # 英語表現 "2 red balls"
+    for m in re.finditer(r"(\d+)\s+(red|blue|yellow|green|orange|purple|cyan|white|black|silver)\b", low):
+        counts[m.group(2)] = counts.get(m.group(2), 0) + int(m.group(1))
+    return {k: v for k, v in counts.items() if v > 0}
+
+
 def _parse_bool(value: object, *, default: bool = False) -> bool:
     """JSON 由来の真偽値を厳密に bool 化する（文字列 ``'false'`` を ``True`` と誤解釈しない）。"""
     if isinstance(value, bool):
@@ -995,34 +1071,39 @@ SOM_TOOL_SCHEMAS: list[dict[str, object]] = [
             "properties": {
                 "item_id": {
                     "type": "integer",
-                    "description": "Number label [1], [2], [3]... drawn on the target object in Image 1.",
+                    "description": "Number label [1], [2], [3]... drawn ON the target object in Image 1.",
                 },
                 "box_id": {
                     "type": "string",
                     "description": "Target box ID (e.g. 'box', 'box_red', 'box_blue').",
+                },
+                "target_color": {
+                    "type": "string",
+                    "description": (
+                        "Color/type of the object you are picking NOW, matching the user instruction "
+                        "(e.g. 'red', 'blue', 'yellow', 'bolt', or 'any')."
+                    ),
+                },
+                "goal_counts": {
+                    "type": "object",
+                    "description": (
+                        "Total number of objects per color/type requested by the WHOLE user instruction "
+                        "(e.g. {\"red\": 2, \"blue\": 2}). Omit if no count was specified."
+                    ),
+                    "additionalProperties": {"type": "integer"},
                 },
                 "reason": {
                     "type": "string",
                     "description": "Short Japanese explanation including what is currently in the box.",
                 },
             },
-            "required": ["item_id", "box_id"],
-        },
-    },
-    {
-        "name": "look_around",
-        "description": "Move the robot arm aside to inspect any blind spot under/behind the arm.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "reason": {"type": "string", "description": "Short Japanese reason."},
-            },
+            "required": ["item_id", "box_id", "target_color"],
         },
     },
     {
         "name": "finish",
         "description": (
-            "End the task. Use status='done' ONLY when all requested colors/types/counts are visible inside the target box. "
+            "End the task. Use status='done' ONLY when all requested colors/types/counts are inside the target box. "
             "Use status='rejected' immediately if the instruction is nonsensical, impossible, or no matching object exists."
         ),
         "parameters": {
@@ -1035,6 +1116,29 @@ SOM_TOOL_SCHEMAS: list[dict[str, object]] = [
         },
     },
 ]
+
+
+def _normalize_goal_counts(raw: object) -> dict[str, int]:
+    """VLM が返した ``goal_counts``（dict または JSON 文字列）を ``{正規色/種別: 正の整数}`` へ正規化する。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        key = normalize_object_label(str(k), None)
+        if key is None or isinstance(v, bool):
+            continue
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            out[key] = out.get(key, 0) + n
+    return out
 
 
 def _resolve_box_id_from_text(raw_box: object, available_box_ids: list[str]) -> str:
@@ -1094,10 +1198,14 @@ def _normalize_som_action(
         if item_id not in valid_item_ids:
             raise ValueError(f"item_id={item_id} は現在の候補一覧 {valid_item_ids} にありません")
         box_id = _resolve_box_id_from_text(args.get("box_id") or args.get("target_box"), available_box_ids)
+        raw_color = args.get("target_color") or args.get("target_label") or args.get("color")
+        target_color = normalize_object_label(str(raw_color), None) if raw_color not in (None, "") else None
         return {
             "action": "pick_and_place",
             "item_id": item_id,
             "box_id": box_id,
+            "target_color": target_color,
+            "goal_counts": _normalize_goal_counts(args.get("goal_counts")),
             "reason": reason or f"番号[{item_id}]を{box_id}へ投入",
         }
 
@@ -1161,14 +1269,21 @@ def ask_vlm_som_step(
     vlm_provider: str | None = None,
     use_native_tools: bool = True,
     max_image_turns: int = 1,
+    candidate_descriptions: list[str] | tuple[str, ...] = (),
+    goal_progress_text: str | None = None,
 ) -> dict[str, object]:
-    """番号付き俯瞰画像（Set-of-Mark）＋箱拡大画像から 1 ターン 1 回で次の行動を決定する。"""
+    """番号付き俯瞰画像（Set-of-Mark）＋箱拡大画像から 1 ターン 1 回で次の行動を決定する。
+
+    ``candidate_descriptions``（例: ``["[1]=yellow", "[2]=red"]``）にはカメラ RGB から推定した各候補の色を、
+    ``goal_progress_text`` には色別の目標数・投入済み数・残り数を渡す（どちらも Sim 真値ではなく RGB 由来）。
+    """
     available_box_ids = [bid for bid, _ in available_boxes]
     box_desc = ", ".join(f"{bid}({lbl})" for bid, lbl in available_boxes)
 
     images_b64: list[str] = [_pil_to_png_b64(annotated_pil)]
     img_desc_lines = [
-        "Image 1: Top-down overhead view with numbered candidate objects OUTSIDE the boxes ([1], [2], [3]...). "
+        "Image 1: Top-down overhead view. Each candidate object OUTSIDE the boxes has its number label [1], [2], [3]... "
+        "drawn directly ON TOP of the object (the object's color is visible around the label). "
         "Red 'X' marks indicate positions where a recent pick failed."
     ]
     for bid, crop_pil in box_crop_pils:
@@ -1178,35 +1293,45 @@ def ask_vlm_som_step(
         )
 
     system_prompt = (
-        "You control a tabletop robot arm via 3 simple tools: pick_and_place, look_around, finish.\n"
+        "You control a tabletop robot arm via 2 tools: pick_and_place, finish.\n"
         f"Available boxes: {box_desc}.\n"
         f'User instruction (ALWAYS obey strictly): "{instruction}"\n'
         "Rules:\n"
-        "1. If the instruction is nonsensical, impossible, or asks for colors/items/boxes that do NOT exist on the table, "
-        "IMMEDIATELY call finish(status='rejected', reason='<Japanese>').\n"
-        "2. First inspect the zoomed box image(s) carefully and count each color/type ALREADY inside the target box. "
-        "Only call finish(status='done', reason='<Japanese>') when ALL requested colors/types and exact counts are present in the box "
-        "(ignore wrong-colored objects when checking if requested counts are met).\n"
-        "3. If more objects are still needed, pick ONE candidate number from Image 1 that matches a STILL-NEEDED color/type "
-        "and call pick_and_place(item_id=<int>, box_id='<box_id>', reason='<Japanese>'). "
+        "1. If the instruction is nonsensical, impossible, or asks for colors/items/boxes that do NOT exist, "
+        "IMMEDIATELY call finish(status='rejected', reason='<Japanese>'). "
+        "Never reject while candidates of the requested color are listed.\n"
+        "2. The 'Candidates' list gives the color of every numbered object measured from the camera. "
+        "Choose ONLY a number whose listed color matches a STILL-NEEDED color/type of the instruction.\n"
+        "3. Call pick_and_place(item_id=<int>, box_id='<box_id>', target_color='<color>', "
+        "goal_counts={<color>: <total count>, ...}, reason='<Japanese>'). "
+        "goal_counts is the TOTAL per color requested by the whole instruction (same every turn). "
         "Avoid recently failed numbers unless no other matching candidate exists.\n"
-        "4. Use look_around(reason='<Japanese>') only if a target might be hidden under the robot arm.\n"
+        "4. Call finish(status='done', reason='<Japanese>') only when Goal progress shows nothing still needed, "
+        "or when no candidate of a still-needed color remains.\n"
         "If responding in text instead of native tool call, respond ONLY with JSON: "
-        '{"action": "pick_and_place" | "look_around" | "done" | "rejected", "item_id": <int or null>, '
-        '"box_id": "<box_id or null>", "reason": "<short Japanese explanation>"}'
+        '{"action": "pick_and_place" | "done" | "rejected", "item_id": <int or null>, '
+        '"box_id": "<box_id or null>", "target_color": "<color or null>", '
+        '"goal_counts": {"<color>": <int>} or null, "reason": "<short Japanese explanation>"}'
     )
 
     log_block = ("Recent actions:\n" + "\n".join(f"- {ln}" for ln in turn_logs[-6:]) + "\n") if turn_logs else ""
     fb_line = f"Last step feedback: {turn_feedback}\n" if turn_feedback else ""
     failed_line = f"Recently failed candidate IDs (avoid if possible): {failed_item_ids}\n" if failed_item_ids else ""
+    cand_line = (
+        f"Candidates outside boxes in Image 1 (number=color measured from camera): {', '.join(candidate_descriptions)}\n"
+        if candidate_descriptions
+        else f"Detected candidate item IDs outside boxes in Image 1: {valid_item_ids}\n"
+    )
+    progress_line = f"Goal progress: {goal_progress_text}\n" if goal_progress_text else ""
     user_prompt = (
         f'User instruction: "{instruction}"\n'
-        f"Detected candidate item IDs outside boxes in Image 1: {valid_item_ids}\n"
+        f"{cand_line}"
+        f"{progress_line}"
         f"{failed_line}"
         f"{log_block}"
         f"{fb_line}"
         + "\n".join(img_desc_lines)
-        + "\nInspect the box contents and Image 1 carefully, then call ONE tool."
+        + "\nCheck the candidate colors and goal progress, then call ONE tool."
     )
 
     msgs: list[dict[str, object]] = conversation if conversation is not None else []

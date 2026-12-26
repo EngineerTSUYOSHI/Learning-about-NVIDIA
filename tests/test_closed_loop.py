@@ -327,38 +327,36 @@ def test_simple_robot_agent_real_robot_compatible_zero_sim_truth():
     """Sim 真値 API を一切使わず、純 RGB 画像＋BoxSpec＋1ターン1回 VLM だけで完了できること。"""
     box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
     frame1 = _make_synthetic_table_rgb([(0.22, 0.14, (220, 40, 40)), (0.28, 0.06, (40, 80, 230))], boxes=[box])
-    frame2 = _make_synthetic_table_rgb([(0.28, 0.06, (40, 80, 230)), (0.35 + 0.027, -0.15 + 0.027, (220, 40, 40))], boxes=[box])
-    frame3 = _make_synthetic_table_rgb(
-        [(0.35 + 0.027, -0.15 + 0.027, (220, 40, 40)), (0.35 - 0.027, -0.15 - 0.027, (40, 80, 230))],
-        boxes=[box],
-    )
+    # 1個目（青）投入後: 青は箱の左上スロットに入り、机上は赤のみ
+    frame2 = _make_synthetic_table_rgb([(0.22, 0.14, (220, 40, 40)), (0.35 + 0.027, -0.15 + 0.027, (40, 80, 230))], boxes=[box])
 
-    skills = _FakeSkills(box_names=("box",), rgb_frames=[frame1, frame2, frame3], forbid_sim_truth=True)
-    agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box])  # type: ignore[arg-type]
+    skills = _FakeSkills(box_names=("box",), rgb_frames=[frame1, frame2], forbid_sim_truth=True)
+    agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
 
-    # 3 ターンで赤・青の 2 個投入 → 完了（VLM 呼び出しも計 3 回のみ！）
     vlm_calls: list[dict] = []
 
     def _fake_som(annotated_pil, **kwargs):
         vlm_calls.append(kwargs)
-        step = len(vlm_calls)
-        if step == 1:
-            return {"action": "pick_and_place", "item_id": kwargs["valid_item_ids"][0], "box_id": "box", "reason": "1個目"}
-        if step == 2:
-            return {"action": "pick_and_place", "item_id": kwargs["valid_item_ids"][0], "box_id": "box", "reason": "2個目"}
-        return {"action": "done", "item_id": None, "box_id": None, "reason": "赤青1個ずつ確認完了"}
+        return {"action": "pick_and_place", "item_id": kwargs["valid_item_ids"][0], "box_id": "box", "reason": f"{len(vlm_calls)}個目"}
 
     with patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step", side_effect=_fake_som):
         res = agent.run_instruction("赤いボール1個と青いボール1個を箱に入れて")
 
     assert res.status == "done"
     assert res.completed_placements == 2
-    assert len(vlm_calls) == 3
+    assert res.placed_by_color == {"blue": 1, "red": 1}
+    # 色別目標（赤1・青1）達成時点で VLM を呼ばずに完了 -> VLM 呼び出しは 2 回のみ
+    assert len(vlm_calls) == 2
+    # VLM には RGB で推定した候補の色一覧と色別進捗が渡される
+    assert vlm_calls[0]["candidate_descriptions"] == ["[1]=blue", "[2]=red"]
+    assert "STILL NEEDED={'red': 1}" in vlm_calls[1]["goal_progress_text"]
     assert len(skills.pick_calls) == 2
     assert len(skills.place_calls) == 2
     # 1回目と2回目で異なる空きスロットが選ばれていること（RGB画像ベース空きスロット）
     assert skills.place_calls[0][1] != skills.place_calls[1][1]
-    assert skills.go_home_calls == 3  # 初回 + 投入1後 + 投入2後（重複なし）
+    # 観察は常にアーム退避（look_around）姿勢、ホーム復帰は終了時の 1 回のみ
+    assert skills.look_around_calls == 2
+    assert skills.go_home_calls == 1
 
 
 def test_simple_robot_agent_marks_failed_candidate_and_switches():
@@ -393,9 +391,9 @@ def test_simple_robot_agent_marks_failed_candidate_and_switches():
 
     assert res.status == "done"
     assert res.retries == 1
+    assert len(seen_failed_ids) == 2  # 赤1個の目標達成で VLM を呼ばずに完了
     assert seen_failed_ids[0] == []
     assert seen_failed_ids[1] == [1]  # 1回目失敗した候補1が次ターンで明示された
-    assert seen_failed_ids[2] == []  # 投入成功後は失敗マークがクリアされた
 
 
 def test_simple_robot_agent_reject_look_around_no_mock_fallback_and_continue():
@@ -422,9 +420,9 @@ def test_simple_robot_agent_reject_look_around_no_mock_fallback_and_continue():
     assert r_err.turns == 2
     assert len(skills_err.pick_calls) == 0
 
-    # 3. look_around 後は go_home を挟まず再観察して投入
+    # 3. 観察は常にアーム退避姿勢のため、VLM が look_around を返しても追加移動せず再判断 -> 投入 -> 完了
     skills_look = _FakeSkills(box_names=("box",), rgb_frames=[frame, frame, frame], forbid_sim_truth=True)
-    agent_look = SimpleRobotAgent(skills_look, mock_vlm=False, box_specs=[box])  # type: ignore[arg-type]
+    agent_look = SimpleRobotAgent(skills_look, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
     with patch(
         "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
         side_effect=[
@@ -435,8 +433,8 @@ def test_simple_robot_agent_reject_look_around_no_mock_fallback_and_continue():
     ):
         r_look = agent_look.run_instruction("アームの下のボールを入れて")
     assert r_look.status == "done"
-    assert skills_look.look_around_calls == 1
-    assert skills_look.go_home_calls == 2  # 初回 + 投入後（look_around直後はスキップ）
+    assert skills_look.look_around_calls == 2  # 初回観察 + 投入後の観察（VLM の look_around では動かない）
+    assert skills_look.go_home_calls == 1  # 終了時のみ
 
     # 4. リトライ上限で on_limit_reached='continue' を選ぶと継続して成功（モック明示実行）
     skills_cont = _FakeSkills(
@@ -574,3 +572,152 @@ def test_skills_release_at_table_and_phase0_approach_guard():
     with patch("isaaclab_tutorial.planning.skills.ensure_vlm_state"):
         st = RobotSkills.pick(skills_pick, (0.28, 0.08), approach_timeout=5, grasp_timeout=10, lift_timeout=10)
     assert st.ok is False and st.reason == "approach_timeout"
+
+
+# ---------------------------------------------------------------------------
+# 5. EC2 実機相当の不具合再現（色間違い・「アイテムが無い」早期終了）への対策
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("srgb", [False, True])
+def test_detector_wood_desk_shadows_orange_arm_and_nine_close_balls(srgb):
+    """木目机＋影の帯＋照明ムラ＋鏡面ハイライト＋オレンジのアームでも 9 個を別候補・正しい色で検出すること。
+
+    旧実装（RGB ユークリッド距離 > 34）は影を前景とみなして 9 個が巨大な塊に融合し、
+    面積上限で黙って捨てられていた（＝机上にあるのに「アイテムが無い」と判断される原因）。
+    """
+    from realistic_table_render import NINE_BALLS, render_realistic_table
+
+    box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
+    rgb = render_realistic_table(NINE_BALLS, srgb=srgb)
+    cands = detect_tabletop_candidates(rgb, boxes=[box])
+    assert len(cands) == 9
+    for bx, by, cname in NINE_BALLS:
+        near = [c for c in cands if math.hypot(c.local_xy[0] - bx, c.local_xy[1] - by) < 0.012]
+        assert len(near) == 1, (bx, by, cname)
+        assert near[0].color_name == cname
+    assert sorted(c.color_name for c in cands) == sorted(["red"] * 3 + ["blue"] * 3 + ["yellow"] * 3)
+    # 番号バッジは物体中心に描画される
+    annotated = annotate_candidates_image(rgb, cands, boxes=[box])
+    assert annotated.size == (640, 480)
+
+
+def test_detector_splits_touching_same_color_but_not_elongated_part():
+    from PIL import Image, ImageDraw
+
+    # 1. 接触した同色ボール 2 個（中心間 5cm = 直径）を 2 候補に分割
+    rgb = _make_synthetic_table_rgb([(0.28, 0.05, (220, 40, 40)), (0.28, 0.01, (220, 40, 40))])
+    cands = detect_tabletop_candidates(rgb)
+    assert len(cands) == 2
+    assert all(c.color_name == "red" for c in cands)
+
+    # 2. 木目机上の細長い銀色部品（5cm x 1.5cm）は 1 候補のまま
+    img = Image.new("RGB", (640, 480), (150, 97, 54))
+    draw = ImageDraw.Draw(img)
+    u, v = local_xy_to_pixel(0.28, 0.05, img_w=640, img_h=480)
+    draw.rectangle([(u - 23, v - 7), (u + 23, v + 7)], fill=(190, 192, 198))
+    cands2 = detect_tabletop_candidates(torch.from_numpy(np.asarray(img)).unsqueeze(0))
+    assert len(cands2) == 1
+    assert cands2[0].color_name in ("silver", "white")
+
+
+def test_parse_color_goal_counts_and_som_decision_color_fields():
+    from isaaclab_tutorial.perception import parse_color_goal_counts
+
+    assert parse_color_goal_counts("赤いボールを4つ箱へ入れて") == {"red": 4}
+    assert parse_color_goal_counts("赤いボールを2個と青いボールを2個箱に入れて") == {"red": 2, "blue": 2}
+    assert parse_color_goal_counts("赤と青を2個ずつ入れて") == {"red": 2, "blue": 2}
+    assert parse_color_goal_counts("黄色いボールを三つ") == {"yellow": 3}
+    assert parse_color_goal_counts("青いボールを赤い箱に1個入れて") == {"blue": 1}  # 箱の色は数えない
+    assert parse_color_goal_counts("赤以外を4つ入れて") == {}  # 否定表現は VLM に任せる
+    assert parse_color_goal_counts("あああ") == {}
+
+    d = parse_som_decision(
+        '{"action": "pick_and_place", "item_id": 2, "box_id": "box", "target_color": "赤", "goal_counts": {"赤": 2, "blue": "2"}}',
+        valid_item_ids=[1, 2],
+        available_box_ids=["box"],
+    )
+    assert d["target_color"] == "red"
+    assert d["goal_counts"] == {"red": 2, "blue": 2}
+
+
+def test_agent_color_guard_corrects_wrong_color_pick():
+    """VLM が目標色と違う番号（黄）を選んでも、RGB 色ガードで同じ色（赤）の候補へ補正されること。"""
+    box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
+    frame = _make_synthetic_table_rgb([(0.28, 0.10, (235, 210, 35)), (0.28, 0.02, (220, 40, 40))], boxes=[box])
+    skills = _FakeSkills(box_names=("box",), rgb_frames=[frame], forbid_sim_truth=True)
+    agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
+    with patch(
+        "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
+        return_value={"action": "pick_and_place", "item_id": 1, "box_id": "box", "target_color": "red", "reason": "赤"},
+    ):
+        res = agent.run_instruction("赤いボールを1個箱に入れて")
+    assert res.status == "done"
+    assert res.placed_by_color == {"red": 1}
+    assert len(skills.pick_calls) == 1
+    picked_xy = skills.pick_calls[0][0]
+    assert math.hypot(picked_xy[0] - 0.28, picked_xy[1] - 0.02) < 0.012  # 黄(0.28,0.10)ではなく赤を把持
+
+
+class _DynamicTableSkills(_FakeSkills):
+    """把持・投入に応じて机上のボールが実際に減っていく合成カメラ付きスタブ（Sim 真値 API は禁止）。"""
+
+    def __init__(self, balls, box: BoxSpec) -> None:
+        super().__init__(box_names=(box.box_id,), forbid_sim_truth=True)
+        self.balls = list(balls)
+        self.box = box
+        self.in_box: list[tuple[float, float, tuple[int, int, int]]] = []
+        self._held = None
+
+    def observe(self) -> torch.Tensor:
+        self.observe_calls += 1
+        return _make_synthetic_table_rgb(self.balls + self.in_box, boxes=[self.box])
+
+    def pick(self, target_xy, *, simulate_drop_once: bool = False) -> SkillStatus:
+        self.pick_calls.append((target_xy, simulate_drop_once))
+        nearest = min(self.balls, key=lambda b: math.hypot(b[0] - target_xy[0], b[1] - target_xy[1]))
+        if math.hypot(nearest[0] - target_xy[0], nearest[1] - target_xy[1]) > 0.03:
+            return SkillStatus(ok=False, reason="no_object_near_target")
+        self.balls.remove(nearest)
+        self._held = nearest
+        return SkillStatus(ok=True, reason="picked")
+
+    def place(self, box_color_or_name: str, slot_offset) -> SkillStatus:
+        self.place_calls.append((box_color_or_name, slot_offset))
+        bx, by = self.box.local_xy
+        self.in_box.append((bx + slot_offset[0], by + slot_offset[1], self._held[2]))
+        self._held = None
+        return SkillStatus(ok=True, reason="placed")
+
+
+def test_agent_blocks_premature_finish_while_matching_balls_remain():
+    """1 個入れた後に VLM が「アイテムが無い」と終了しようとしても、机上に該当色が見えていれば終了させず完遂すること。"""
+    box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
+    red, blue, yellow = (220, 40, 40), (40, 80, 230), (235, 210, 35)
+    balls = [
+        (0.21, 0.15, red), (0.21, 0.07, blue), (0.21, -0.01, yellow),
+        (0.28, 0.15, blue), (0.28, 0.07, yellow), (0.28, -0.01, red),
+        (0.35, 0.15, yellow), (0.35, 0.07, red), (0.35, -0.01, blue),
+    ]
+    skills = _DynamicTableSkills(balls, box)
+    agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="", max_turns=20)  # type: ignore[arg-type]
+
+    calls: list[dict] = []
+
+    def _fake_som(annotated_pil, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            first_red = next(d for d in kwargs["candidate_descriptions"] if d.endswith("=red"))
+            return {"action": "pick_and_place", "item_id": int(first_red[1:first_red.index("]")]), "box_id": "box",
+                    "target_color": "red", "reason": "赤"}
+        return {"action": "rejected", "item_id": None, "box_id": None, "reason": "指示されたアイテムが見つかりません"}
+
+    with patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step", side_effect=_fake_som):
+        res = agent.run_instruction("赤いボールを2個と青いボールを2個箱に入れて")
+
+    assert res.status == "done"
+    assert res.completed_placements == 4
+    assert res.placed_by_color == {"red": 2, "blue": 2}
+    assert sorted(b[2] for b in skills.in_box) == sorted([red, red, blue, blue])
+    # 早期終了の差し戻しフィードバックが VLM に渡されていること
+    assert any("Goal NOT met yet" in str(c.get("turn_feedback")) for c in calls)
