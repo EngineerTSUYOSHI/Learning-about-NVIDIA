@@ -955,3 +955,199 @@ def test_post_finish_hold_and_render_3s():
     assert int(env._so101_vlm_phase[0].item()) == -1  # ホーム姿勢を維持
     assert step_calls == 3
     assert render_calls == 3
+
+
+# ---------------------------------------------------------------------------
+# 7. 工業部品キッティング（ナット・ボルト・ペグ）トレー検出・カテゴリガード・グレー箱確認
+# ---------------------------------------------------------------------------
+
+
+def _make_parts_kitting_rgb(
+    *,
+    box: BoxSpec,
+    trays: list,
+    tray_parts: dict[str, list[tuple[float, float]]],
+    in_box_parts: list[tuple[float, float]] = (),
+    cam_pos: tuple[float, float, float] = (0.31, 0.0, 0.78),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    width: int = 640,
+    height: int = 480,
+) -> torch.Tensor:
+    """parts_kitting.yaml 相当の合成俯瞰画像（木目机＋青/赤/黄トレー＋銀色部品山積み＋グレー箱）。"""
+    from PIL import Image, ImageDraw
+
+    # 木目机
+    img = Image.new("RGB", (width, height), (145, 95, 55))
+    draw = ImageDraw.Draw(img)
+    px_per_m = width / ((cam_pos[2] - 0.06) * (horizontal_aperture / focal_length))
+
+    tray_rgb = {
+        "blue": ((45, 110, 225), (30, 80, 185)),
+        "red": ((230, 45, 35), (185, 30, 22)),
+        "yellow": ((245, 205, 25), (200, 165, 18)),
+    }
+    for tr in trays:
+        tu, tv = local_xy_to_pixel(tr.local_xy[0], tr.local_xy[1], img_w=width, img_h=height, cam_pos=cam_pos)
+        hw = 0.5 * tr.size_y * px_per_m
+        hh = 0.5 * tr.size_x * px_per_m
+        wall_c, floor_c = tray_rgb.get(tr.color, ((120, 120, 120), (95, 95, 95)))
+        draw.rectangle([(tu - hw, tv - hh), (tu + hw, tv + hh)], fill=floor_c, outline=wall_c, width=4)
+        for px, py in tray_parts.get(tr.tray_id, ()):
+            u, v = local_xy_to_pixel(px, py, img_w=width, img_h=height, cam_pos=cam_pos)
+            draw.ellipse([(u - 10, v - 10), (u + 10, v + 10)], fill=(195, 198, 205))
+
+    # 投入先グレー箱
+    bu, bv = local_xy_to_pixel(box.local_xy[0], box.local_xy[1], img_w=width, img_h=height, cam_pos=cam_pos)
+    bhw = 0.5 * box.size_y * px_per_m
+    bhh = 0.5 * box.size_x * px_per_m
+    draw.rectangle([(bu - bhw, bv - bhh), (bu + bhw, bv + bhh)], fill=(118, 118, 124), outline=(105, 105, 110), width=4)
+    for px, py in in_box_parts:
+        u, v = local_xy_to_pixel(px, py, img_w=width, img_h=height, cam_pos=cam_pos)
+        draw.ellipse([(u - 9, v - 9), (u + 9, v + 9)], fill=(198, 200, 208))
+
+    return torch.from_numpy(np.asarray(img, dtype=np.uint8).copy()).unsqueeze(0)
+
+
+def test_parts_kitting_tray_detection_and_labels():
+    """青/赤/黄トレーが偽候補にならず、各トレー内の銀色部品へ bolt/nut/peg が正しく付与されること。"""
+    from isaaclab_tutorial.perception import TraySpec, describe_candidates
+
+    cam_pos = (0.31, 0.0, 0.78)
+    box = BoxSpec("box", "tabletop box", (0.25, 0.00), size_x=0.11, size_y=0.11, height=0.045)
+    trays = [
+        TraySpec("tray_bolt", "bolt", "ボルト", (0.31, 0.20), size_x=0.18, size_y=0.18, height=0.025, color="blue"),
+        TraySpec("tray_nut", "nut", "ナット", (0.40, 0.00), size_x=0.18, size_y=0.18, height=0.025, color="red"),
+        TraySpec("tray_peg", "peg", "ペグ", (0.31, -0.20), size_x=0.18, size_y=0.18, height=0.025, color="yellow"),
+    ]
+    tray_parts = {
+        "tray_bolt": [(0.31, 0.20), (0.34, 0.23)],
+        "tray_nut": [(0.40, 0.00), (0.43, -0.02)],
+        "tray_peg": [(0.31, -0.20), (0.28, -0.22)],
+    }
+    rgb = _make_parts_kitting_rgb(box=box, trays=trays, tray_parts=tray_parts, cam_pos=cam_pos)
+    cands = detect_tabletop_candidates(rgb, boxes=[box], trays=trays, cam_pos=cam_pos)
+
+    cats = {c.effective_category for c in cands}
+    assert cats == {"bolt", "nut", "peg"}
+    # トレーの青・赤・黄が色偽候補として混入していないこと
+    assert all(c.tray_id in ("tray_bolt", "tray_nut", "tray_peg") for c in cands)
+    desc = describe_candidates(cands)
+    assert any("=bolt (in tray_bolt)" in d for d in desc)
+    assert any("=nut (in tray_nut)" in d for d in desc)
+    assert any("=peg (in tray_peg)" in d for d in desc)
+
+    annotated = annotate_candidates_image(rgb, cands, boxes=[box], trays=trays, cam_pos=cam_pos)
+    assert annotated.size == (640, 480)
+
+
+def test_parse_goal_counts_industrial_parts_and_tray_colors():
+    """部品名＋本数・トレー色修飾語除外の決定論パースを確認する。"""
+    from isaaclab_tutorial.perception import parse_goal_counts
+
+    avail = ("bolt", "nut", "peg")
+    assert parse_goal_counts("ナットを2個、ボルトを1本、ペグを2個入れて", available_categories=avail) == {
+        "nut": 2,
+        "bolt": 1,
+        "peg": 2,
+    }
+    # トレー色（「赤トレー」「青トレー」）は目標カテゴリに混入しないこと
+    assert parse_goal_counts("赤トレーのナットを2個と青トレーのボルトを1個入れて", available_categories=avail) == {
+        "nut": 2,
+        "bolt": 1,
+    }
+    assert parse_goal_counts("ナットとボルトを2個ずつ入れて", available_categories=avail) == {"nut": 2, "bolt": 2}
+    assert parse_goal_counts("put 2 nuts and 1 bolt", available_categories=avail) == {"nut": 2, "bolt": 1}
+
+
+def test_agent_parts_kitting_category_guard_and_gray_box_verify():
+    """VLM がナット指示でボルトやペグを誤選択・早期終了しても、カテゴリガード＋グレー箱確認で正しく完遂すること。"""
+    from isaaclab_tutorial.perception import TraySpec
+
+    cam_pos = (0.31, 0.0, 0.78)
+    box = BoxSpec("box", "tabletop box", (0.25, 0.00), size_x=0.11, size_y=0.11, height=0.045)
+    trays = [
+        TraySpec("tray_bolt", "bolt", "ボルト", (0.31, 0.20), size_x=0.18, size_y=0.18, height=0.025, color="blue"),
+        TraySpec("tray_nut", "nut", "ナット", (0.40, 0.00), size_x=0.18, size_y=0.18, height=0.025, color="red"),
+        TraySpec("tray_peg", "peg", "ペグ", (0.31, -0.20), size_x=0.18, size_y=0.18, height=0.025, color="yellow"),
+    ]
+
+    class _KittingSkills(_FakeSkills):
+        def __init__(self) -> None:
+            super().__init__(box_names=("box",), forbid_sim_truth=True)
+            self.raw_env.scene.sensors = {
+                "overhead_camera": SimpleNamespace(
+                    cfg=SimpleNamespace(
+                        offset=SimpleNamespace(pos=cam_pos),
+                        spawn=SimpleNamespace(focal_length=18.0, horizontal_aperture=20.955),
+                    )
+                )
+            }
+            self.tray_parts = {
+                "tray_bolt": [(0.31, 0.20), (0.34, 0.23)],
+                "tray_nut": [(0.40, 0.00), (0.43, -0.02), (0.37, 0.02)],
+                "tray_peg": [(0.31, -0.20), (0.28, -0.22)],
+            }
+            self.in_box_parts: list[tuple[float, float]] = []
+            self.picked_trays: list[str] = []
+
+        def observe(self) -> torch.Tensor:
+            self.observe_calls += 1
+            return _make_parts_kitting_rgb(
+                box=box,
+                trays=trays,
+                tray_parts=self.tray_parts,
+                in_box_parts=self.in_box_parts,
+                cam_pos=cam_pos,
+            )
+
+        def pick(self, target_xy, *, simulate_drop_once: bool = False) -> SkillStatus:
+            self.pick_calls.append((target_xy, simulate_drop_once))
+            # どのトレーから掴んだかを幾何距離で記録
+            nearest_tr = min(trays, key=lambda t: math.hypot(t.local_xy[0] - target_xy[0], t.local_xy[1] - target_xy[1]))
+            self.picked_trays.append(nearest_tr.part_type)
+            return SkillStatus(ok=True, reason="picked")
+
+        def place(self, box_color_or_name: str, slot_offset) -> SkillStatus:
+            self.place_calls.append((box_color_or_name, slot_offset))
+            self.in_box_parts.append((box.local_xy[0] + slot_offset[0], box.local_xy[1] + slot_offset[1]))
+            return SkillStatus(ok=True, reason="placed")
+
+    skills = _KittingSkills()
+    agent = SimpleRobotAgent(
+        skills,
+        mock_vlm=False,
+        box_specs=[box],
+        tray_specs=trays,
+        debug_image_path="",
+        max_turns=15,
+    )  # type: ignore[arg-type]
+
+    turn_idx = 0
+
+    def _buggy_vlm(annotated_pil, **kwargs):
+        nonlocal turn_idx
+        turn_idx += 1
+        descs = kwargs["candidate_descriptions"]
+        peg_id = int(next(d for d in descs if "=peg" in d).split("]")[0][1:])
+        bolt_id = int(next(d for d in descs if "=bolt" in d).split("]")[0][1:])
+        # 1ターン目: ナット指示なのにペグを誤指定 -> カテゴリガードがナットへ補正すること
+        if turn_idx == 1:
+            return {"action": "pick_and_place", "item_id": peg_id, "box_id": "box", "target_color": "nut", "reason": "誤選択"}
+        # 2ターン目: まだナットとボルトが必要なのに早期終了しようとする -> 差し戻し
+        if turn_idx == 2:
+            return {"action": "done", "item_id": None, "box_id": None, "reason": "完了"}
+        # 3ターン目: ナットのつもりでボルトを選ぶ（残りに bolt もあるが target_color=nut なのでナットへ補正）
+        if turn_idx == 3:
+            return {"action": "pick_and_place", "item_id": bolt_id, "box_id": "box", "target_color": "nut", "reason": "誤選択2"}
+        # 4ターン目: ボルトの番にペグを誤指定 -> ボルトへ補正
+        return {"action": "pick_and_place", "item_id": peg_id, "box_id": "box", "target_color": "bolt", "reason": "誤選択3"}
+
+    with patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step", side_effect=_buggy_vlm):
+        res = agent.run_instruction("ナットを2個とボルトを1本箱に入れて")
+
+    assert res.status == "done"
+    assert res.completed_placements == 3
+    assert res.placed_by_color == {"nut": 2, "bolt": 1}
+    assert sorted(skills.picked_trays) == ["bolt", "nut", "nut"]
+    assert "peg" not in skills.picked_trays

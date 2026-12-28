@@ -29,6 +29,21 @@ class BoxSpec:
     height: float = BOX_HEIGHT
 
 
+@dataclass(frozen=True)
+class TraySpec:
+    """部品供給トレーの固定設備仕様（Sim シナリオ・実機キャリブレーション共通フォーマット）。"""
+
+    tray_id: str
+    part_type: str
+    label: str
+    local_xy: tuple[float, float]
+    shape: str = "square"
+    size_x: float = 0.18
+    size_y: float = 0.18
+    height: float = 0.025
+    color: str = ""
+
+
 def _tensor_to_uint8_rgb(rgb_tensor: torch.Tensor | np.ndarray) -> np.ndarray:
     """``(1, H, W, 3+)`` / ``(H, W, 3+)`` のテンソルまたは ndarray を ``(H, W, 3) uint8`` へ変換する。"""
     if isinstance(rgb_tensor, torch.Tensor):
@@ -89,7 +104,7 @@ def local_xy_to_pixel(
 def _point_in_box(
     x: float,
     y: float,
-    box: BoxSpec,
+    box: BoxSpec | TraySpec,
     margin_m: float = 0.018,
 ) -> bool:
     dx = abs(x - box.local_xy[0])
@@ -118,7 +133,7 @@ _HUE_EDGES: tuple[tuple[str, float, float], ...] = (
 
 @dataclass(frozen=True)
 class DetectedCandidate:
-    """俯瞰 RGB 画像から検出された机上の把持候補物体（Set-of-Mark 対象）。"""
+    """俯瞰 RGB 画像から検出された把持候補物体（Set-of-Mark 対象）。"""
 
     item_id: int
     u_px: float
@@ -128,6 +143,13 @@ class DetectedCandidate:
     mean_rgb: tuple[int, int, int]
     recently_failed: bool = False
     color_name: str = "unknown"
+    category: str = ""
+    tray_id: str | None = None
+
+    @property
+    def effective_category(self) -> str:
+        """進捗管理・ガードに使う正規カテゴリ（トレー/部品種別があればそれを優先、無ければ RGB 色名）。"""
+        return self.category or self.color_name
 
 
 def rgb_to_hsv_np(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -305,19 +327,113 @@ def _split_component(
     return max_d, [g for g in groups if g[0].size > 0]
 
 
+def _detect_candidates_in_tray(
+    img: np.ndarray,
+    tray: TraySpec,
+    *,
+    cam_pos: tuple[float, float, float],
+    focal_length: float,
+    horizontal_aperture: float,
+    object_z: float,
+    failed_xy: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+    failed_radius_m: float,
+    max_candidates_per_tray: int = 3,
+    min_area_px: int = 30,
+) -> list[tuple[float, float, tuple[float, float], int, tuple[int, int, int], bool, str, str, str]]:
+    """供給トレーの内側領域のみから、トレー底面色との純 RGB 差分で把持候補点を抽出する（Sim 真値ゼロ）。"""
+    img_h, img_w, _ = img.shape
+    inner_rgb, inner_valid, fg_mask, px_per_m, (orig_u, orig_v) = _extract_container_inner_fg(
+        img,
+        tray,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+        wall_margin_m=0.010,
+        object_z=object_z,
+    )
+    if not inner_valid.any() or not fg_mask.any():
+        return []
+
+    cleaned = _erode(_dilate(fg_mask, 1), 1) & inner_valid
+    if int(cleaned.sum()) < min_area_px:
+        cleaned = fg_mask & inner_valid
+    if int(cleaned.sum()) < min_area_px:
+        return []
+
+    min_sep_px = max(5.0, 0.024 * px_per_m)
+    groups_scored: list[tuple[float, float, float, int, tuple[int, int, int]]] = []
+    for rows, cols in _label_components(cleaned):
+        if rows.size < min_area_px:
+            continue
+        _, groups = _split_component(rows, cols, min_sep_px=min_sep_px)
+        for gr, gc in groups:
+            if gr.size < min_area_px:
+                continue
+            r_mean = float(gr.mean())
+            c_mean = float(gc.mean())
+            u_px = orig_u + c_mean + 0.5
+            v_px = orig_v + r_mean + 0.5
+            m_rgb_arr = inner_rgb[gr, gc].reshape(-1, 3).astype(np.float32).mean(axis=0)
+            m_rgb = (int(round(m_rgb_arr[0])), int(round(m_rgb_arr[1])), int(round(m_rgb_arr[2])))
+            groups_scored.append((u_px, v_px, float(gr.size), int(gr.size), m_rgb))
+
+    # 全成分が細分化されすぎて落ちた場合でも、十分な前景画素があれば全体重心を 1 候補として救済する
+    if not groups_scored:
+        ry, rx = np.nonzero(cleaned)
+        if ry.size >= min_area_px:
+            u_px = orig_u + float(rx.mean()) + 0.5
+            v_px = orig_v + float(ry.mean()) + 0.5
+            m_rgb_arr = inner_rgb[ry, rx].reshape(-1, 3).astype(np.float32).mean(axis=0)
+            m_rgb = (int(round(m_rgb_arr[0])), int(round(m_rgb_arr[1])), int(round(m_rgb_arr[2])))
+            groups_scored.append((u_px, v_px, float(ry.size), int(ry.size), m_rgb))
+
+    # 失敗していない点 → トレー中心に近く面積が大きい（山の上層・掴みやすい）候補を上位 max_candidates_per_tray 個採用
+    candidates_raw: list[tuple[bool, float, float, float, tuple[float, float], int, tuple[int, int, int]]] = []
+    for u_px, v_px, area_f, area_i, m_rgb in groups_scored:
+        lx, ly = pixel_to_local_xy(
+            u_px,
+            v_px,
+            img_w=img_w,
+            img_h=img_h,
+            object_z=object_z,
+            cam_pos=cam_pos,
+            focal_length=focal_length,
+            horizontal_aperture=horizontal_aperture,
+        )
+        dist_center = math.hypot(lx - tray.local_xy[0], ly - tray.local_xy[1])
+        is_failed = any(math.hypot(lx - fx, ly - fy) <= failed_radius_m for fx, fy in failed_xy)
+        # スコアが小さいほど優先（未失敗・中心寄り・面積大）
+        score = dist_center - min(area_f, 400.0) * 0.0001
+        candidates_raw.append((is_failed, score, u_px, v_px, (lx, ly), area_i, m_rgb))
+
+    candidates_raw.sort(key=lambda t: (t[0], t[1]))
+    picked: list[tuple[float, float, tuple[float, float], int, tuple[int, int, int], bool, str, str, str]] = []
+    for is_failed, _score, u_px, v_px, lxy, area_i, m_rgb in candidates_raw:
+        if any(math.hypot(lxy[0] - p[2][0], lxy[1] - p[2][1]) < 0.022 for p in picked):
+            continue
+        cname = classify_rgb_color(m_rgb)
+        picked.append((u_px, v_px, lxy, area_i, m_rgb, is_failed, cname, tray.part_type, tray.tray_id))
+        if len(picked) >= max(1, int(max_candidates_per_tray)):
+            break
+    return picked
+
+
 def detect_tabletop_candidates(
     rgb_tensor: torch.Tensor | np.ndarray,
     *,
     boxes: list[BoxSpec] | tuple[BoxSpec, ...] = (),
+    trays: list[TraySpec] | tuple[TraySpec, ...] = (),
+    default_category: str | None = None,
     cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
     focal_length: float = 18.0,
     horizontal_aperture: float = 20.955,
     object_z: float = 0.06,
-    workspace_x: tuple[float, float] = (0.16, 0.48),
-    workspace_y: tuple[float, float] = (-0.29, 0.29),
+    workspace_x: tuple[float, float] = (0.16, 0.50),
+    workspace_y: tuple[float, float] = (-0.30, 0.30),
     failed_xy: list[tuple[float, float]] | tuple[tuple[float, float], ...] = (),
     min_area_px: int = 65,
     box_margin_m: float = 0.018,
+    tray_margin_m: float = 0.014,
     failed_radius_m: float = 0.035,
     robot_base_xy: tuple[float, float] = (0.10, 0.0),
     robot_base_radius_m: float = 0.075,
@@ -326,26 +442,47 @@ def detect_tabletop_candidates(
     chroma_thresh: float = 0.10,
     achroma_thresh: float = 0.07,
     ignore_colors: tuple[str, ...] = (),
+    max_candidates_per_tray: int = 3,
 ) -> list[DetectedCandidate]:
-    """俯瞰カメラの RGB 画像のみから箱外の把持候補物体を検出し、安定した連番 ``1..N`` と色名を付与する。
+    """俯瞰カメラの RGB 画像のみから箱外の把持候補物体を検出し、安定した連番 ``1..N`` と色名／カテゴリを付与する。
 
     - **影・照明ムラに強い前景抽出**: 机面の色を画素中央値から自動推定し、明るさではなく
       **色度（``RGB / (R+G+B)``）の差** で物体を抽出する。木目机の影は色度が机と同じため前景にならない。
     - **色ごとに分けて連結成分化**: 隣り合う別色のボール同士が 1 つの塊に融合しない。
     - **接触した同色物体の分割**: 収縮深さの峰で物体中心を分離する（巨大な塊を黙って捨てない）。
+    - **供給トレー（``trays``）対応**: トレー外枠・底面は机上検出から除外して偽候補を防ぎ、
+      各トレー内側から純 RGB で部品候補を抽出して ``category = tray.part_type`` を付与する。
     - ``boxes`` の箱領域・ロボット台座付近は除外する。Sim の真値座標には一切依存しない。
     """
     img = _tensor_to_uint8_rgb(rgb_tensor)
     img_h, img_w, _ = img.shape
 
+    depth_m = max(float(cam_pos[2]) - float(object_z), 0.1)
+    fov_w_m = depth_m * (float(horizontal_aperture) / float(focal_length))
+    px_per_m = float(img_w) / fov_w_m
+
+    raw_items: list[tuple[float, float, tuple[float, float], int, tuple[int, int, int], bool, str, str, str | None]] = []
+
+    # A. 供給トレー内側の部品候補（純 RGB 検出 + 固定トレーキャリブの部品種別を付与）
+    for tray in trays:
+        for item in _detect_candidates_in_tray(
+            img,
+            tray,
+            cam_pos=cam_pos,
+            focal_length=focal_length,
+            horizontal_aperture=horizontal_aperture,
+            object_z=object_z,
+            failed_xy=failed_xy,
+            failed_radius_m=failed_radius_m,
+            max_candidates_per_tray=max_candidates_per_tray,
+        ):
+            raw_items.append(item)
+
+    # B. トレー外・箱外の机上オブジェクト検出
     # 高速化のため 2x ダウンサンプリング（320x240 相当）で処理
     ds = 2 if (img_w >= 320 and img_h >= 240) else 1
     small = img[::ds, ::ds, :]
     sh, sw, _ = small.shape
-
-    depth_m = max(float(cam_pos[2]) - float(object_z), 0.1)
-    fov_w_m = depth_m * (float(horizontal_aperture) / float(focal_length))
-    px_per_m = float(img_w) / fov_w_m
     px_per_m_small = px_per_m / ds
 
     u_coords = (np.arange(sw, dtype=np.float32) + 0.5) * ds
@@ -372,94 +509,106 @@ def detect_tabletop_candidates(
         else:
             in_b = (dx <= (0.5 * box.size_x + box_margin_m)) & (dy <= (0.5 * box.size_y + box_margin_m))
         valid_mask &= ~in_b
+    for tray in trays:
+        dx = np.abs(x_grid - float(tray.local_xy[0]))
+        dy = np.abs(y_grid - float(tray.local_xy[1]))
+        if tray.shape == "circle":
+            rad = 0.5 * max(tray.size_x, tray.size_y) + tray_margin_m
+            in_t = (dx * dx + dy * dy) <= (rad * rad)
+        else:
+            in_t = (dx <= (0.5 * tray.size_x + tray_margin_m)) & (dy <= (0.5 * tray.size_y + tray_margin_m))
+        valid_mask &= ~in_t
 
-    if not np.any(valid_mask):
+    if np.any(valid_mask):
+        small_f = small.astype(np.float32)
+        hue, sat, val = rgb_to_hsv_np(small)
+        chrom = small_f / np.maximum(small_f.sum(axis=-1, keepdims=True), 1.0)
+
+        bg_rgb = np.median(small_f[valid_mask], axis=0)
+        bg_chrom = bg_rgb / max(float(bg_rgb.sum()), 1.0)
+        _, bg_s_arr, bg_v_arr = rgb_to_hsv_np(np.clip(bg_rgb, 0, 255).astype(np.uint8).reshape(1, 3))
+        bg_s = float(bg_s_arr[0])
+        bg_v = max(float(bg_v_arr[0]), 1e-3)
+
+        chrom_dist = np.linalg.norm(chrom - bg_chrom[None, None, :], axis=-1)
+
+        # 有彩色の前景: 机と色度が明確に違う（影・照明ムラは色度が変わらないので除外される）
+        chroma_fg = valid_mask & (sat > 0.28) & (val > 0.12) & (chrom_dist > float(chroma_thresh))
+        # 無彩色（銀・白・黒）の前景
+        achroma = valid_mask & (sat <= 0.25)
+        if bg_s > 0.22:
+            achroma_fg = achroma & (val > 0.22) & (chrom_dist > float(achroma_thresh)) & (sat < bg_s - 0.12)
+        else:
+            achroma_fg = achroma & ((val > 1.26 * bg_v) | (val < 0.25 * bg_v))
+
+        # 有彩色画素を色相バケットへ分類し、色ごとにクロージング（鏡面ハイライトの穴埋め）
+        bucket_masks: dict[str, np.ndarray] = {}
+        red_mask = chroma_fg.copy()
+        for name, lo, hi in _HUE_EDGES:
+            m = chroma_fg & (hue >= lo) & (hue < hi)
+            red_mask &= ~m
+            bucket_masks[name] = m
+        bucket_masks["red"] = red_mask
+        any_chroma = np.zeros_like(chroma_fg)
+        for name in list(bucket_masks):
+            closed = _erode(_dilate(bucket_masks[name], 2), 2) & valid_mask
+            bucket_masks[name] = closed
+            any_chroma |= closed
+
+        # ボール表面の白い鏡面反射は無彩色物体として数えない（有彩色領域の近傍は除外）
+        achroma_fg &= ~_dilate(any_chroma, 2)
+        white_m = achroma_fg & (val >= 0.80)
+        black_m = achroma_fg & (val < 0.22)
+        silver_m = achroma_fg & ~white_m & ~black_m
+        for name, m in (("white", white_m), ("silver", silver_m), ("black", black_m)):
+            bucket_masks[name] = _erode(_dilate(m, 1), 1) & valid_mask
+
+        scale_area = ds * ds
+        min_small = max(4, int(min_area_px // scale_area))
+        min_sep_px = max(3.0, float(min_sep_m) * px_per_m_small)
+        max_depth_px = float(max_object_radius_m) * px_per_m_small
+
+        for color_name, mask in bucket_masks.items():
+            if color_name in ignore_colors or not mask.any():
+                continue
+            for rows, cols in _label_components(mask):
+                if rows.size < min_small:
+                    continue
+                max_d, groups = _split_component(rows, cols, min_sep_px=min_sep_px)
+                # 供給トレー底面など、把持物体より明らかに大きい平面は候補にしない
+                if max_d > max_depth_px:
+                    continue
+                for g_rows, g_cols in groups:
+                    if g_rows.size < min_small:
+                        continue
+                    r_mean = float(g_rows.mean())
+                    c_mean = float(g_cols.mean())
+                    u_px = (c_mean + 0.5) * ds
+                    v_px = (r_mean + 0.5) * ds
+                    lx, ly = pixel_to_local_xy(
+                        u_px,
+                        v_px,
+                        img_w=img_w,
+                        img_h=img_h,
+                        object_z=object_z,
+                        cam_pos=cam_pos,
+                        focal_length=focal_length,
+                        horizontal_aperture=horizontal_aperture,
+                    )
+                    if not (workspace_x[0] <= lx <= workspace_x[1] and workspace_y[0] <= ly <= workspace_y[1]):
+                        continue
+                    if any(_point_in_box(lx, ly, b, margin_m=box_margin_m * 0.8) for b in boxes):
+                        continue
+                    if any(_point_in_box(lx, ly, t, margin_m=tray_margin_m * 0.8) for t in trays):
+                        continue
+                    m_rgb_arr = small[g_rows, g_cols].reshape(-1, 3).astype(np.float32).mean(axis=0)
+                    m_rgb = (int(round(m_rgb_arr[0])), int(round(m_rgb_arr[1])), int(round(m_rgb_arr[2])))
+                    is_failed = any(math.hypot(lx - fx, ly - fy) <= failed_radius_m for fx, fy in failed_xy)
+                    cat = default_category if default_category else color_name
+                    raw_items.append((u_px, v_px, (lx, ly), int(g_rows.size * scale_area), m_rgb, is_failed, color_name, cat, None))
+
+    if not raw_items:
         return []
-
-    small_f = small.astype(np.float32)
-    hue, sat, val = rgb_to_hsv_np(small)
-    chrom = small_f / np.maximum(small_f.sum(axis=-1, keepdims=True), 1.0)
-
-    bg_rgb = np.median(small_f[valid_mask], axis=0)
-    bg_chrom = bg_rgb / max(float(bg_rgb.sum()), 1.0)
-    _, bg_s_arr, bg_v_arr = rgb_to_hsv_np(np.clip(bg_rgb, 0, 255).astype(np.uint8).reshape(1, 3))
-    bg_s = float(bg_s_arr[0])
-    bg_v = max(float(bg_v_arr[0]), 1e-3)
-
-    chrom_dist = np.linalg.norm(chrom - bg_chrom[None, None, :], axis=-1)
-
-    # 有彩色の前景: 机と色度が明確に違う（影・照明ムラは色度が変わらないので除外される）
-    chroma_fg = valid_mask & (sat > 0.28) & (val > 0.12) & (chrom_dist > float(chroma_thresh))
-    # 無彩色（銀・白・黒）の前景
-    achroma = valid_mask & (sat <= 0.25)
-    if bg_s > 0.22:
-        achroma_fg = achroma & (val > 0.22) & (chrom_dist > float(achroma_thresh)) & (sat < bg_s - 0.12)
-    else:
-        achroma_fg = achroma & ((val > 1.26 * bg_v) | (val < 0.25 * bg_v))
-
-    # 有彩色画素を色相バケットへ分類し、色ごとにクロージング（鏡面ハイライトの穴埋め）
-    bucket_masks: dict[str, np.ndarray] = {}
-    red_mask = chroma_fg.copy()
-    for name, lo, hi in _HUE_EDGES:
-        m = chroma_fg & (hue >= lo) & (hue < hi)
-        red_mask &= ~m
-        bucket_masks[name] = m
-    bucket_masks["red"] = red_mask
-    any_chroma = np.zeros_like(chroma_fg)
-    for name in list(bucket_masks):
-        closed = _erode(_dilate(bucket_masks[name], 2), 2) & valid_mask
-        bucket_masks[name] = closed
-        any_chroma |= closed
-
-    # ボール表面の白い鏡面反射は無彩色物体として数えない（有彩色領域の近傍は除外）
-    achroma_fg &= ~_dilate(any_chroma, 2)
-    white_m = achroma_fg & (val >= 0.80)
-    black_m = achroma_fg & (val < 0.22)
-    silver_m = achroma_fg & ~white_m & ~black_m
-    for name, m in (("white", white_m), ("silver", silver_m), ("black", black_m)):
-        bucket_masks[name] = _erode(_dilate(m, 1), 1) & valid_mask
-
-    scale_area = ds * ds
-    min_small = max(4, int(min_area_px // scale_area))
-    min_sep_px = max(3.0, float(min_sep_m) * px_per_m_small)
-    max_depth_px = float(max_object_radius_m) * px_per_m_small
-
-    raw_items: list[tuple[float, float, tuple[float, float], int, tuple[int, int, int], bool, str]] = []
-    for color_name, mask in bucket_masks.items():
-        if color_name in ignore_colors or not mask.any():
-            continue
-        for rows, cols in _label_components(mask):
-            if rows.size < min_small:
-                continue
-            max_d, groups = _split_component(rows, cols, min_sep_px=min_sep_px)
-            # 供給トレー底面など、把持物体より明らかに大きい平面は候補にしない
-            if max_d > max_depth_px:
-                continue
-            for g_rows, g_cols in groups:
-                if g_rows.size < min_small:
-                    continue
-                r_mean = float(g_rows.mean())
-                c_mean = float(g_cols.mean())
-                u_px = (c_mean + 0.5) * ds
-                v_px = (r_mean + 0.5) * ds
-                lx, ly = pixel_to_local_xy(
-                    u_px,
-                    v_px,
-                    img_w=img_w,
-                    img_h=img_h,
-                    object_z=object_z,
-                    cam_pos=cam_pos,
-                    focal_length=focal_length,
-                    horizontal_aperture=horizontal_aperture,
-                )
-                if not (workspace_x[0] <= lx <= workspace_x[1] and workspace_y[0] <= ly <= workspace_y[1]):
-                    continue
-                if any(_point_in_box(lx, ly, b, margin_m=box_margin_m * 0.8) for b in boxes):
-                    continue
-                m_rgb_arr = small[g_rows, g_cols].reshape(-1, 3).astype(np.float32).mean(axis=0)
-                m_rgb = (int(round(m_rgb_arr[0])), int(round(m_rgb_arr[1])), int(round(m_rgb_arr[2])))
-                is_failed = any(math.hypot(lx - fx, ly - fy) <= failed_radius_m for fx, fy in failed_xy)
-                raw_items.append((u_px, v_px, (lx, ly), int(g_rows.size * scale_area), m_rgb, is_failed, color_name))
 
     # 上から下へ行クラスタリング（行内のばらつき 3cm 未満は同じ行）→ 行内は左から右で安定した番号を振る
     raw_items.sort(key=lambda it: it[1])
@@ -481,14 +630,27 @@ def detect_tabletop_candidates(
             mean_rgb=m_rgb,
             recently_failed=is_failed,
             color_name=cname,
+            category=cat,
+            tray_id=tid,
         )
-        for idx, (u_px, v_px, lxy, area_px, m_rgb, is_failed, cname) in enumerate(ordered)
+        for idx, (u_px, v_px, lxy, area_px, m_rgb, is_failed, cname, cat, tid) in enumerate(ordered)
     ]
 
 
 def describe_candidates(candidates: list[DetectedCandidate] | tuple[DetectedCandidate, ...]) -> list[str]:
-    """VLM プロンプト・ログ用に ``[1]=red`` 形式の候補説明文リストを返す。"""
-    return [f"[{c.item_id}]={c.color_name}" + (" (recently failed)" if c.recently_failed else "") for c in candidates]
+    """VLM プロンプト・ログ用に ``[1]=red`` や ``[1]=bolt (in tray_bolt)`` 形式の候補説明文リストを返す。"""
+    out: list[str] = []
+    for c in candidates:
+        if c.tray_id:
+            base = f"[{c.item_id}]={c.effective_category} (in {c.tray_id})"
+        elif c.category and c.category != c.color_name:
+            base = f"[{c.item_id}]={c.category} ({c.color_name})"
+        else:
+            base = f"[{c.item_id}]={c.color_name}"
+        if c.recently_failed:
+            base += " (recently failed)"
+        out.append(base)
+    return out
 
 
 def _load_font(size: int):
@@ -505,13 +667,14 @@ def annotate_candidates_image(
     candidates: list[DetectedCandidate] | tuple[DetectedCandidate, ...],
     *,
     boxes: list[BoxSpec] | tuple[BoxSpec, ...] = (),
+    trays: list[TraySpec] | tuple[TraySpec, ...] = (),
     failed_xy: list[tuple[float, float]] | tuple[tuple[float, float], ...] = (),
     cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
     focal_length: float = 18.0,
     horizontal_aperture: float = 20.955,
     object_z: float = 0.06,
 ):
-    """俯瞰カメラ画像へ Set-of-Mark 候補番号 ``[1] [2] [3]...`` と箱名・失敗箇所 ``×`` を描画した PIL 画像を返す。"""
+    """俯瞰カメラ画像へ Set-of-Mark 候補番号 ``[1] [2] [3]...`` と箱名・供給トレー名・失敗箇所 ``×`` を描画した PIL 画像を返す。"""
     from PIL import Image, ImageDraw
 
     img = _tensor_to_uint8_rgb(rgb_tensor)
@@ -541,6 +704,26 @@ def annotate_candidates_image(
         draw.rectangle([(tx - 4, ty - 3), (tx + tw + 4, ty + th + 4)], fill=(0, 0, 0), outline=(0, 255, 255), width=1)
         draw.text((tx - l0, ty - t0), tag, fill=(0, 255, 255), font=box_font)
 
+    # 1-b. 供給トレーの上辺に部品種別ラベル（TRAY:bolt / TRAY:nut / TRAY:peg）を描画
+    for tray in trays:
+        tu, tv = local_xy_to_pixel(
+            tray.local_xy[0] + 0.5 * tray.size_x,
+            tray.local_xy[1],
+            img_w=w,
+            img_h=h,
+            object_z=0.035 + tray.height,
+            cam_pos=cam_pos,
+            focal_length=focal_length,
+            horizontal_aperture=horizontal_aperture,
+        )
+        tag = f"TRAY:{tray.part_type}"
+        l0, t0, r0, b0 = draw.textbbox((0, 0), tag, font=box_font)
+        tw, th = r0 - l0, b0 - t0
+        tx = max(4, min(w - tw - 8, int(tu) - tw // 2))
+        ty = max(4, min(h - th - 8, int(tv) - th - 4))
+        draw.rectangle([(tx - 4, ty - 3), (tx + tw + 4, ty + th + 4)], fill=(0, 0, 0), outline=(140, 255, 100), width=1)
+        draw.text((tx - l0, ty - t0), tag, fill=(140, 255, 100), font=box_font)
+
     # 2. 直前失敗箇所に赤い × 印を描画
     for fx, fy in failed_xy:
         fu, fv = local_xy_to_pixel(
@@ -558,8 +741,6 @@ def annotate_candidates_image(
         draw.line([(fu - r, fv + r), (fu + r, fv - r)], fill=(255, 40, 40), width=3)
 
     # 3. 候補物体の番号バッジを物体の「真上（中心）」に描画する
-    #    （以前は 26px 上にずらしていたため上の行のボールと番号を取り違えていた）。
-    #    コンパクトな黒地＋白文字で、物体の色の縁がバッジの周囲に見えるサイズに抑える。直前失敗は赤枠。
     for cand in candidates:
         cx, cy = int(round(cand.u_px)), int(round(cand.v_px))
         ring_color = (255, 60, 60) if cand.recently_failed else (255, 255, 255)
@@ -586,24 +767,24 @@ class BoxInspection:
     occupancy_ratio: float
 
 
-def _extract_box_inner_fg(
+def _extract_container_inner_fg(
     rgb_tensor: torch.Tensor | np.ndarray,
-    box: BoxSpec,
+    box: BoxSpec | TraySpec,
     *,
     cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
     focal_length: float = 18.0,
     horizontal_aperture: float = 20.955,
     wall_margin_m: float = 0.008,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """対象箱の内側パッチ ``(inner_rgb, inner_valid_mask, fg_mask, px_per_m)`` を影耐性で抽出する。
+    object_z: float = 0.06,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, tuple[int, int]]:
+    """箱または供給トレーの内側パッチ ``(inner_rgb, inner_valid_mask, fg_mask, px_per_m, (orig_u, orig_v))`` を影耐性で抽出する。
 
-    - 箱の壁リングの色度を基準にしつつ、内側に壁と同色度の底面が見えていれば底面画素で精細化する。
-      そのため 4/4 満杯時でもボールを底面と誤認せず、木目・緑箱・グレー箱の影も前景にならない。
+    - 壁リングの色度を基準にしつつ、内側に壁と同色度の底面が見えていれば底面画素で精細化する。
+      そのため 4/4 満杯時でもボールを底面と誤認せず、木目・緑箱・グレー箱・色付きトレーの影も前景にならない。
     """
     img = _tensor_to_uint8_rgb(rgb_tensor)
     img_h, img_w, _ = img.shape
-    object_z = 0.06
-    depth_m = max(float(cam_pos[2]) - object_z, 0.1)
+    depth_m = max(float(cam_pos[2]) - float(object_z), 0.1)
     fov_w_m = depth_m * (float(horizontal_aperture) / float(focal_length))
     px_per_m = float(img_w) / fov_w_m
 
@@ -625,10 +806,9 @@ def _extract_box_inner_fg(
     v1 = min(img_h, int(math.ceil(bv + pad_v)))
     if u1 <= u0 + 4 or v1 <= v0 + 4:
         empty = np.zeros((1, 1), dtype=np.bool_)
-        return np.zeros((1, 1, 3), dtype=np.uint8), empty, empty, px_per_m
+        return np.zeros((1, 1, 3), dtype=np.uint8), empty, empty, px_per_m, (u0, v0)
 
     patch = img[v0:v1, u0:u1, :]
-    ph, pw, _ = patch.shape
     u_coords = np.arange(u0, u1, dtype=np.float32) + 0.5
     v_coords = np.arange(v0, v1, dtype=np.float32) + 0.5
     x_grid = float(cam_pos[0]) - (v_coords[:, None] - float(img_h) * 0.5) / px_per_m
@@ -653,7 +833,7 @@ def _extract_box_inner_fg(
 
     if not inner_mask.any():
         empty = np.zeros((1, 1), dtype=np.bool_)
-        return np.zeros((1, 1, 3), dtype=np.uint8), empty, empty, px_per_m
+        return np.zeros((1, 1, 3), dtype=np.uint8), empty, empty, px_per_m, (u0, v0)
 
     patch_f = patch.astype(np.float32)
     _, sat, val = rgb_to_hsv_np(patch)
@@ -687,16 +867,38 @@ def _extract_box_inner_fg(
     )
     achroma = inner_mask & (sat <= 0.25)
     if floor_s > 0.20:
-        achroma_fg = achroma & (val > 0.20) & (chrom_dist > 0.07) & (sat < floor_s - 0.10)
+        # 青・赤・黄などの有彩色トレー／箱の上にある銀色金属部品を確実に拾う
+        achroma_fg = achroma & (val > 0.16) & (chrom_dist > 0.065) & (sat < floor_s - 0.10)
     else:
-        achroma_fg = achroma & ((val > 1.25 * floor_v) | (val < 0.35 * floor_v))
+        # グレー箱の上の銀色金属部品（輝度差がやや小さめ）も安定検出できるよう閾値を調整
+        achroma_fg = achroma & ((val > 1.15 * floor_v) | (val < 0.55 * floor_v))
     fg_full = chroma_fg | achroma_fg
 
     # 内側領域の外接矩形へタイトにトリミングして返す
     ys, xs = np.nonzero(inner_mask)
     r0, r1 = int(ys.min()), int(ys.max()) + 1
     c0, c1 = int(xs.min()), int(xs.max()) + 1
-    return patch[r0:r1, c0:c1, :], inner_mask[r0:r1, c0:c1], fg_full[r0:r1, c0:c1], px_per_m
+    return patch[r0:r1, c0:c1, :], inner_mask[r0:r1, c0:c1], fg_full[r0:r1, c0:c1], px_per_m, (u0 + c0, v0 + r0)
+
+
+def _extract_box_inner_fg(
+    rgb_tensor: torch.Tensor | np.ndarray,
+    box: BoxSpec,
+    *,
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    wall_margin_m: float = 0.008,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    inner_rgb, inner_valid, fg_mask, px_per_m, _ = _extract_container_inner_fg(
+        rgb_tensor,
+        box,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+        wall_margin_m=wall_margin_m,
+    )
+    return inner_rgb, inner_valid, fg_mask, px_per_m
 
 
 def count_objects_in_box_from_image(
@@ -706,8 +908,8 @@ def count_objects_in_box_from_image(
     cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
     focal_length: float = 18.0,
     horizontal_aperture: float = 20.955,
-    min_area_px: int = 55,
-    min_sep_m: float = 0.028,
+    min_area_px: int = 35,
+    min_sep_m: float = 0.025,
 ) -> BoxInspection:
     """俯瞰カメラの RGB 画像のみから対象箱内の物体個数・色別個数・占有率を計測する（実機互換・Sim 真値ゼロ）。"""
     inner_rgb, inner_valid, fg_mask, px_per_m = _extract_box_inner_fg(

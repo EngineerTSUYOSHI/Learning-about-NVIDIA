@@ -25,11 +25,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from isaaclab_tutorial.perception import (
+    KNOWN_CATEGORY_KEYS,
     KNOWN_COLOR_NAMES,
     SLOT_OFFSETS,
     SLOT_OFFSETS_BY_SHAPE,
     BoxSpec,
     DetectedCandidate,
+    TraySpec,
     annotate_candidates_image,
     ask_vlm_recheck_empty_slot,
     ask_vlm_som_step,
@@ -40,7 +42,7 @@ from isaaclab_tutorial.perception import (
     detect_tabletop_candidates,
     find_empty_slot_from_image,
     get_overhead_camera_params,
-    parse_color_goal_counts,
+    parse_goal_counts,
 )
 from isaaclab_tutorial.tasks.place_vial.mdp.task import BOX_HEIGHT, BOX_SIZE, discover_scene_boxes
 
@@ -82,6 +84,7 @@ class SimpleRobotAgent:
         max_consecutive_vlm_errors: int = 2,
         max_exit_pushbacks: int = 2,
         box_specs: list[BoxSpec] | None = None,
+        tray_specs: list[TraySpec] | None = None,
         on_limit_reached: Callable[[dict[str, Any]], str] | None = None,
         on_slot_uncertain: Callable[[dict[str, Any]], dict[str, Any] | str | None] | None = None,
         debug_image_path: str | None = None,
@@ -100,6 +103,7 @@ class SimpleRobotAgent:
         self.max_consecutive_vlm_errors = max(1, int(max_consecutive_vlm_errors))
         self.max_exit_pushbacks = max(0, int(max_exit_pushbacks))
         self._explicit_box_specs = list(box_specs) if box_specs is not None else None
+        self._explicit_tray_specs = list(tray_specs) if tray_specs is not None else None
         self.on_limit_reached = on_limit_reached
         self.on_slot_uncertain = on_slot_uncertain
         if debug_image_path is None:
@@ -149,6 +153,55 @@ class SimpleRobotAgent:
                 )
             )
         return specs
+
+    def _resolve_tray_specs(self) -> list[TraySpec]:
+        """供給トレーの固定設備仕様を取得する（実機では ``tray_specs`` 引数で固定キャリブ値を渡す）。"""
+        if self._explicit_tray_specs is not None:
+            return list(self._explicit_tray_specs)
+        env = self.skills.raw_env
+        scenario = getattr(getattr(env, "cfg", None), "_scenario", None)
+        if scenario is None or not getattr(scenario, "trays", None):
+            return []
+        pile_by_tray = {
+            str(p.tray_id): p for p in (getattr(scenario, "part_piles", None) or ()) if getattr(p, "tray_id", None)
+        }
+        specs: list[TraySpec] = []
+        for tray in scenario.trays:
+            tid = str(tray.id)
+            pile = pile_by_tray.get(tid)
+            part_type = str(pile.id).strip().lower() if pile is not None else tid.removeprefix("tray_")
+            label = str(getattr(pile, "label_ja", "") or part_type) if pile is not None else part_type
+            color_str = tray.color.strip().lower() if isinstance(tray.color, str) else ""
+            specs.append(
+                TraySpec(
+                    tray_id=tid,
+                    part_type=part_type,
+                    label=label,
+                    local_xy=(float(tray.pos[0]), float(tray.pos[1])),
+                    shape=str(getattr(tray, "shape", "square")),
+                    size_x=float(getattr(tray, "size_x", 0.18)),
+                    size_y=float(getattr(tray, "size_y", 0.18)),
+                    height=float(getattr(tray, "height", 0.025)),
+                    color=color_str,
+                )
+            )
+        return specs
+
+    def _resolve_default_part_category(self, trays: list[TraySpec]) -> str | None:
+        """トレー無しの単一工業部品シナリオ（例: ``nut.yaml`` / ``screw.yaml``）の既定部品種別を返す。"""
+        if trays:
+            return None
+        scenario = getattr(getattr(self.skills.raw_env, "cfg", None), "_scenario", None)
+        objs = getattr(scenario, "objects", None) if scenario is not None else None
+        if not objs:
+            return None
+        shapes = {str(getattr(o, "shape", "")).strip().lower() for o in objs}
+        colors = {str(getattr(o, "color", "")).strip().lower() for o in objs if isinstance(getattr(o, "color", None), str)}
+        if len(shapes) == 1 and len(colors) <= 1:
+            only_shape = next(iter(shapes))
+            if only_shape and only_shape not in ("ball", "custom_usd"):
+                return only_shape
+        return None
 
     def _ask_limit_action(self, *, kind: str, reason: str, turns: int, completed: int, retries: int) -> str:
         if self.on_limit_reached is None:
@@ -212,14 +265,15 @@ class SimpleRobotAgent:
             return {"action": "done", "item_id": None, "box_id": None, "reason": f"モック完了（{completed}個）"}
         preferred = [c for c in candidates if not c.recently_failed] or candidates
         if remaining:
-            preferred = [c for c in preferred if c.color_name in remaining] or preferred
+            preferred = [c for c in preferred if c.effective_category in remaining] or preferred
         chosen = preferred[0]
         target_box = boxes[0].box_id if boxes else "box"
+        cat = chosen.effective_category
         return {
             "action": "pick_and_place",
             "item_id": chosen.item_id,
             "box_id": target_box,
-            "target_color": chosen.color_name if chosen.color_name in KNOWN_COLOR_NAMES else None,
+            "target_color": cat if cat in KNOWN_CATEGORY_KEYS else None,
             "goal_counts": {},
             "reason": f"モック選択: [{chosen.item_id}] -> {target_box}",
         }
@@ -240,12 +294,12 @@ class SimpleRobotAgent:
         cam_pos: tuple[float, float, float],
         focal_length: float,
         horizontal_aperture: float,
+        allow_stacking: bool = False,
     ) -> dict[str, Any]:
         """案 A で投入先スロットを決定する（RGB明確→即決 / 曖昧・高占有→VLM再確認 / 判断不能→任意ユーザ介入）。
 
-        Returns:
-            ``{"action": "place"|"release"|"quit", "slot_key": str|None, "slot_offset": (dx, dy)|None,
-              "occupancy": dict[str, float], "source": str, "reason": str}``
+        ``allow_stacking=True``（小型部品の多数量キッティング等）では、4 スロットが埋まりつつあっても
+        満杯返却せず最も占有率の低いスロットへ分散投入する。
         """
         slot_table = SLOT_OFFSETS_BY_SHAPE.get(box.shape, SLOT_OFFSETS)
         rgb_key, rgb_offset, slot_occ = find_empty_slot_from_image(
@@ -267,6 +321,17 @@ class SimpleRobotAgent:
                 "occupancy": slot_occ,
                 "source": "rgb",
                 "reason": str(conf["reason"]),
+            }
+
+        # 小型部品キッティング（多数量投入）では 4 スロット超過時も最空きスロットへ均等分散する
+        if allow_stacking:
+            return {
+                "action": "place",
+                "slot_key": rgb_key,
+                "slot_offset": rgb_offset,
+                "occupancy": slot_occ,
+                "source": "rgb_stacking",
+                "reason": f"小型部品の分散投入 ({rgb_key}: occ={slot_occ.get(rgb_key, 0.0):.1%})",
             }
 
         # 2. 曖昧・高占有・満杯疑いのときだけ VLM へ注釈付き箱拡大画像を送って再確認
@@ -414,6 +479,16 @@ class SimpleRobotAgent:
         boxes = self._resolve_box_specs()
         box_map = {b.box_id: b for b in boxes}
         available_boxes = [(b.box_id, b.label) for b in boxes]
+        trays = self._resolve_tray_specs()
+        default_part_cat = self._resolve_default_part_category(trays)
+        tray_descriptions = [
+            f"{t.tray_id}={t.part_type}({t.label}" + (f", {t.color} tray)" if t.color else ")") for t in trays
+        ]
+        available_categories: tuple[str, ...] = (
+            tuple(dict.fromkeys(t.part_type for t in trays))
+            if trays
+            else ((default_part_cat,) if default_part_cat else ())
+        )
 
         cam_pos, focal_length, horizontal_aperture = get_overhead_camera_params(self.skills.raw_env)
 
@@ -426,11 +501,11 @@ class SimpleRobotAgent:
         cached_rgb = None
         last_box_id: str | None = None
 
-        # 色別の目標数（指示文から決定論的に抽出。無ければ VLM の goal_counts を初回採用）と投入済み数（RGB 色）
-        goal_counts: dict[str, int] = parse_color_goal_counts(instruction)
+        # カテゴリ別（色または部品種別）の目標数と投入済み数
+        goal_counts: dict[str, int] = parse_goal_counts(instruction, available_categories=available_categories)
         placed_by_color: dict[str, int] = {}
         if goal_counts:
-            print(f"[Agent 目標] 指示文から色別目標を抽出: {goal_counts}")
+            print(f"[Agent 目標] 指示文からカテゴリ別目標を抽出: {goal_counts}")
 
         failed_xy: list[tuple[float, float]] = []
         turn_logs: list[str] = []
@@ -473,10 +548,12 @@ class SimpleRobotAgent:
                 turn += 1
                 rgb = self.skills.observe()
 
-            # 1. 純 RGB 画像から箱外の候補物体を検出し、色名＋ [1][2][3]... 番号付け（Sim 真値座標ゼロ）
+            # 1. 純 RGB 画像（＋固定トレーキャリブ）から箱外の候補物体を検出し [1][2][3]... 番号付け（Sim 真値座標ゼロ）
             candidates = detect_tabletop_candidates(
                 rgb,
                 boxes=boxes,
+                trays=trays,
+                default_category=default_part_cat,
                 cam_pos=cam_pos,
                 focal_length=focal_length,
                 horizontal_aperture=horizontal_aperture,
@@ -503,12 +580,14 @@ class SimpleRobotAgent:
             cand_desc = describe_candidates(candidates)
             print(
                 f"[RGB検出] turn={turn} 候補 {len(candidates)}個: "
-                + ", ".join(f"[{c.item_id}]={c.color_name}@({c.local_xy[0]:.2f},{c.local_xy[1]:.2f})" for c in candidates)
+                + ", ".join(
+                    f"[{c.item_id}]={c.effective_category}@({c.local_xy[0]:.2f},{c.local_xy[1]:.2f})" for c in candidates
+                )
             )
 
             remaining = self._remaining_needed(goal_counts, placed_by_color)
 
-            # 2. VLM へ番号付き俯瞰画像＋箱拡大画像＋候補の色一覧＋色別進捗を 1 回だけ送って次の行動を決定
+            # 2. VLM へ番号付き俯瞰画像＋箱拡大画像＋候補一覧＋進捗を 1 回だけ送って次の行動を決定
             if self.mock_vlm:
                 decision = self._mock_decide(candidates, boxes, completed, remaining)
             else:
@@ -516,6 +595,7 @@ class SimpleRobotAgent:
                     rgb,
                     candidates,
                     boxes=boxes,
+                    trays=trays,
                     failed_xy=failed_xy,
                     cam_pos=cam_pos,
                     focal_length=focal_length,
@@ -540,24 +620,28 @@ class SimpleRobotAgent:
                     for b in boxes
                 ]
                 try:
-                    decision = ask_vlm_som_step(
-                        annotated_pil,
-                        instruction=instruction,
-                        available_boxes=available_boxes,
-                        valid_item_ids=valid_ids,
-                        box_crop_pils=box_crops,
-                        failed_item_ids=failed_ids,
-                        turn_logs=turn_logs,
-                        turn_feedback=last_feedback,
-                        conversation=conversation,
-                        vlm_url=self.vlm_url,
-                        vlm_model=self.vlm_model,
-                        vlm_provider=self.vlm_provider,
-                        use_native_tools=self.use_native_tools,
-                        max_image_turns=self.max_image_turns,
-                        candidate_descriptions=cand_desc,
-                        goal_progress_text=self._progress_text(goal_counts, placed_by_color, remaining, completed),
-                    )
+                    som_kwargs: dict[str, Any] = {
+                        "instruction": instruction,
+                        "available_boxes": available_boxes,
+                        "valid_item_ids": valid_ids,
+                        "box_crop_pils": box_crops,
+                        "failed_item_ids": failed_ids,
+                        "turn_logs": turn_logs,
+                        "turn_feedback": last_feedback,
+                        "conversation": conversation,
+                        "vlm_url": self.vlm_url,
+                        "vlm_model": self.vlm_model,
+                        "vlm_provider": self.vlm_provider,
+                        "use_native_tools": self.use_native_tools,
+                        "max_image_turns": self.max_image_turns,
+                        "candidate_descriptions": cand_desc,
+                        "goal_progress_text": self._progress_text(goal_counts, placed_by_color, remaining, completed),
+                    }
+                    if tray_descriptions:
+                        som_kwargs["tray_descriptions"] = tray_descriptions
+                    if available_categories:
+                        som_kwargs["available_categories"] = available_categories
+                    decision = ask_vlm_som_step(annotated_pil, **som_kwargs)
                     consecutive_vlm_errors = 0
                 except Exception as err:
                     consecutive_vlm_errors += 1
@@ -585,7 +669,7 @@ class SimpleRobotAgent:
             history.append({"turn": turn, "candidates": cand_desc, "decision": decision})
             print(
                 f"[Agent] turn={turn} action={action} item_id={decision.get('item_id')} box={decision.get('box_id')} "
-                f"target_color={decision.get('target_color')} reason={reason}"
+                f"target={decision.get('target_color')} reason={reason}"
             )
 
             # 指示文から目標数を取れなかった場合のみ、VLM の goal_counts を一度だけ採用する
@@ -604,10 +688,10 @@ class SimpleRobotAgent:
                 )
                 continue
 
-            # 3. 早期終了ガード（純 RGB）: 必要な色が残っていて、その色の候補が机上に見えているなら終了させない
+            # 3. 早期終了ガード（純 RGB＋トレーキャリブ）: 必要な色／部品が残っていて、該当候補が見えているなら終了させない
             if action in ("done", "rejected"):
                 matching = {
-                    c: [cand.item_id for cand in candidates if cand.color_name == c] for c in remaining
+                    c: [cand.item_id for cand in candidates if cand.effective_category == c] for c in remaining
                 }
                 matching = {c: ids for c, ids in matching.items() if ids}
                 if matching:
@@ -619,21 +703,21 @@ class SimpleRobotAgent:
                             + ". Call pick_and_place with one of these numbers."
                         )
                         turn_logs.append(f"finish({action}) -> BLOCKED (still needed {remaining})")
-                        print(f"[Agent 終了差し戻し {exit_pushbacks}/{self.max_exit_pushbacks}] 未達 {remaining} / 机上の該当候補 {matching}")
+                        print(f"[Agent 終了差し戻し {exit_pushbacks}/{self.max_exit_pushbacks}] 未達 {remaining} / 該当候補 {matching}")
                         continue
-                    # 差し戻しても終了しようとする場合は、該当色の候補が明確なので Python 側で継続する
+                    # 差し戻しても終了しようとする場合は、該当カテゴリの候補が明確なので Python 側で継続する
                     auto_box = last_box_id or (boxes[0].box_id if len(boxes) == 1 else None)
                     if auto_box is None:
                         return self._finish(action, reason, completed, retries, turn, history, placed_by_color)
-                    auto_color = next(iter(matching))
-                    auto_pool = [cand_by_id[i] for i in matching[auto_color]]
+                    auto_cat = next(iter(matching))
+                    auto_pool = [cand_by_id[i] for i in matching[auto_cat]]
                     auto_cand = next((c for c in auto_pool if not c.recently_failed), auto_pool[0])
-                    print(f"[Agent 自動継続] VLM が未達のまま終了しようとしたため {auto_color} の候補 [{auto_cand.item_id}] を投入します")
+                    print(f"[Agent 自動継続] VLM が未達のまま終了しようとしたため {auto_cat} の候補 [{auto_cand.item_id}] を投入します")
                     decision = {
                         "action": "pick_and_place",
                         "item_id": auto_cand.item_id,
                         "box_id": auto_box,
-                        "target_color": auto_color,
+                        "target_color": auto_cat,
                         "goal_counts": {},
                         "reason": f"未達 {remaining} のため自動継続",
                     }
@@ -643,17 +727,19 @@ class SimpleRobotAgent:
                         action = "done"
                         reason = f"{reason}（{completed}個投入済みのため完了扱い）"
                     if remaining:
-                        reason = f"{reason}（未達: {remaining}、机上に該当色の候補なし）"
+                        reason = f"{reason}（未達: {remaining}、該当候補なし）"
                     return self._finish(action, reason, completed, retries, turn, history, placed_by_color)
 
-            # 4. pick_and_place(item_id, box_id) 実行前の色ガード（純 RGB）
+            # 4. pick_and_place(item_id, box_id) 実行前のカテゴリガード（色・部品種別両対応）
             item_id = int(decision["item_id"])  # type: ignore[arg-type]
             box_id = str(decision["box_id"])
             cand = cand_by_id[item_id]
+            cand_cat = cand.effective_category
 
+            known_cats = set(KNOWN_CATEGORY_KEYS) | set(available_categories)
             expected = decision.get("target_color")
-            expected = str(expected) if expected in KNOWN_COLOR_NAMES else None
-            known_remaining = {c for c in remaining if c in KNOWN_COLOR_NAMES}
+            expected = str(expected) if expected in known_cats else None
+            known_remaining = {c for c in remaining if c in known_cats}
             if known_remaining:
                 allowed = {expected} if expected in known_remaining else known_remaining
             elif expected and not goal_counts:
@@ -661,32 +747,35 @@ class SimpleRobotAgent:
             else:
                 allowed = set()
 
-            if allowed and cand.color_name in KNOWN_COLOR_NAMES and cand.color_name not in allowed:
-                alts = [c for c in candidates if c.color_name in allowed]
+            if allowed and cand_cat in known_cats and cand_cat not in allowed:
+                alts = [c for c in candidates if c.effective_category in allowed]
                 if alts:
                     alts.sort(key=lambda c: (c.recently_failed, math.hypot(c.u_px - cand.u_px, c.v_px - cand.v_px)))
                     fixed = alts[0]
                     print(
-                        f"[Agent 色補正] VLM 選択 [{cand.item_id}]={cand.color_name} は目標色 {sorted(allowed)} と不一致 "
-                        f"-> [{fixed.item_id}]={fixed.color_name} に補正"
+                        f"[Agent カテゴリ補正] VLM 選択 [{cand.item_id}]={cand_cat} は目標 {sorted(allowed)} と不一致 "
+                        f"-> [{fixed.item_id}]={fixed.effective_category} に補正"
                     )
-                    turn_logs.append(f"color guard: [{cand.item_id}]={cand.color_name} -> [{fixed.item_id}]={fixed.color_name}")
+                    turn_logs.append(
+                        f"category guard: [{cand.item_id}]={cand_cat} -> [{fixed.item_id}]={fixed.effective_category}"
+                    )
                     cand = fixed
+                    cand_cat = fixed.effective_category
                     item_id = fixed.item_id
                 else:
                     last_feedback = (
-                        f"Candidate [{cand.item_id}] is {cand.color_name}, but the needed color is {sorted(allowed)} and "
+                        f"Candidate [{cand.item_id}] is {cand_cat}, but the needed item is {sorted(allowed)} and "
                         "no such candidate is visible. Call finish if nothing matching remains."
                     )
-                    turn_logs.append(f"pick_and_place(item_id={item_id}) -> REJECTED by color guard ({cand.color_name})")
-                    print(f"[Agent 色ガード] [{cand.item_id}]={cand.color_name} は目標色 {sorted(allowed)} ではないため実行しません")
+                    turn_logs.append(f"pick_and_place(item_id={item_id}) -> REJECTED by category guard ({cand_cat})")
+                    print(f"[Agent カテゴリガード] [{cand.item_id}]={cand_cat} は目標 {sorted(allowed)} ではないため実行しません")
                     continue
 
             target_xy = cand.local_xy
             inject_drop = self._simulate_drop_remaining
             self._simulate_drop_remaining = False
             pick_res = self.skills.pick(target_xy, simulate_drop_once=inject_drop)
-            history.append({"turn": turn, "pick": pick_res.__dict__, "item_id": item_id, "color": cand.color_name})
+            history.append({"turn": turn, "pick": pick_res.__dict__, "item_id": item_id, "category": cand_cat, "color": cand.color_name})
             need_clear_view = True
             if not pick_res.ok:
                 if pick_res.reason == "sim_stopped":
@@ -733,6 +822,7 @@ class SimpleRobotAgent:
                 cam_pos=cam_pos,
                 focal_length=focal_length,
                 horizontal_aperture=horizontal_aperture,
+                allow_stacking=bool(trays),
             )
             if slot_plan["action"] == "quit":
                 return self._finish("stopped", str(slot_plan["reason"]), completed, retries, turn, history, placed_by_color)
@@ -789,7 +879,7 @@ class SimpleRobotAgent:
                     return _result("failed", f"リトライ上限超過 ({place_res.reason})")
                 continue
 
-            # 6. 投入前後の純 RGB 箱内確認: 実際に箱内の物体数が増えた場合のみ進捗を加算する
+            # 6. 投入前後の純 RGB 箱内確認: 実際に箱内の物体数（または小型山積み占有率）が増えた場合のみ進捗を加算する
             settle_fn = getattr(self.skills, "settle", None)
             if callable(settle_fn):
                 st_settle = settle_fn(12)
@@ -815,7 +905,8 @@ class SimpleRobotAgent:
                 cand.color_name in KNOWN_COLOR_NAMES
                 and after_box.counts_by_color.get(cand.color_name, 0) > before_box.counts_by_color.get(cand.color_name, 0)
             )
-            placement_confirmed = is_blank or total_increased or color_increased
+            occ_increased = bool(trays) and ((after_box.occupancy_ratio - before_box.occupancy_ratio) >= 0.025)
+            placement_confirmed = is_blank or total_increased or color_increased or occ_increased
             history.append(
                 {
                     "turn": turn,
@@ -823,6 +914,8 @@ class SimpleRobotAgent:
                         "box_id": box_id,
                         "before_total": before_box.total_count,
                         "after_total": after_box.total_count,
+                        "before_occ": before_box.occupancy_ratio,
+                        "after_occ": after_box.occupancy_ratio,
                         "before_by_color": dict(before_box.counts_by_color),
                         "after_by_color": dict(after_box.counts_by_color),
                         "confirmed": placement_confirmed,
@@ -833,15 +926,15 @@ class SimpleRobotAgent:
                 retries += 1
                 print(
                     f"[Agent 箱内確認NG {retries}/{retry_budget}] box={box_id} の個数が増えていません "
-                    f"(before={before_box.total_count} {before_box.counts_by_color} -> "
-                    f"after={after_box.total_count} {after_box.counts_by_color}) -> 進捗加算せずリトライ"
+                    f"(before={before_box.total_count} occ={before_box.occupancy_ratio:.1%} -> "
+                    f"after={after_box.total_count} occ={after_box.occupancy_ratio:.1%}) -> 進捗加算せずリトライ"
                 )
                 turn_logs.append(
                     f"pick_and_place(item_id={item_id}, box_id='{box_id}') -> NOT IN BOX "
                     f"(before={before_box.total_count}, after={after_box.total_count})"
                 )
                 last_feedback = (
-                    f"Placed item [{item_id}] ({cand.color_name}) into '{box_id}', but overhead camera did NOT confirm "
+                    f"Placed item [{item_id}] ({cand_cat}) into '{box_id}', but overhead camera did NOT confirm "
                     f"an increase inside the box (before={before_box.total_count}, after={after_box.total_count}). "
                     "Progress was NOT incremented; re-observe and pick again."
                 )
@@ -868,23 +961,23 @@ class SimpleRobotAgent:
             completed += 1
             exit_pushbacks = 0
             last_box_id = box_id
-            placed_by_color[cand.color_name] = placed_by_color.get(cand.color_name, 0) + 1
+            placed_by_color[cand_cat] = placed_by_color.get(cand_cat, 0) + 1
             failed_xy.clear()
             remaining = self._remaining_needed(goal_counts, placed_by_color)
             print(
                 f"[Agent 箱内確認OK] box={box_id}: {before_box.total_count}->{after_box.total_count} "
-                f"(色別={after_box.counts_by_color})"
+                f"(occ={before_box.occupancy_ratio:.1%}->{after_box.occupancy_ratio:.1%}, 色別={after_box.counts_by_color})"
             )
             turn_logs.append(
-                f"pick_and_place(item_id={item_id}, color={cand.color_name}, box_id='{box_id}') -> PLACED CONFIRMED "
-                f"(box={before_box.total_count}->{after_box.total_count}, total={completed}, by_color={placed_by_color})"
+                f"pick_and_place(item_id={item_id}, item={cand_cat}, box_id='{box_id}') -> PLACED CONFIRMED "
+                f"(box={before_box.total_count}->{after_box.total_count}, total={completed}, by_item={placed_by_color})"
             )
-            last_feedback = f"Confirmed item [{item_id}] ({cand.color_name}) inside '{box_id}' (slot={slot_key})."
-            print(f"[Agent 進捗] 投入 {completed}個 色別={placed_by_color} 目標={goal_counts or '指定なし'} 残り={remaining or 'なし'}")
+            last_feedback = f"Confirmed item [{item_id}] ({cand_cat}) inside '{box_id}' (slot={slot_key})."
+            print(f"[Agent 進捗] 投入 {completed}個 実績={placed_by_color} 目標={goal_counts or '指定なし'} 残り={remaining or 'なし'}")
             if goal_counts and not remaining:
                 return self._finish(
                     "done",
-                    f"色別目標をすべて投入しました（目標 {goal_counts} / 投入 {placed_by_color}）",
+                    f"目標をすべて投入しました（目標 {goal_counts} / 投入 {placed_by_color}）",
                     completed,
                     retries,
                     turn,
