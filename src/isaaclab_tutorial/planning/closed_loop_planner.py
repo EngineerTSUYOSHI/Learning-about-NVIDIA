@@ -268,25 +268,43 @@ class SimpleRobotAgent:
         return f"already placed (verified by camera)={placed_str}; total placed={completed}"
 
     @staticmethod
+    def _count_near_failures(
+        xy: tuple[float, float],
+        failed_xy: list[tuple[float, float]],
+        radius_m: float = 0.035,
+    ) -> int:
+        return sum(1 for fx, fy in failed_xy if math.hypot(xy[0] - fx, xy[1] - fy) <= radius_m)
+
+    @classmethod
     def _pick_next_planned_candidate(
+        cls,
         candidates: list[DetectedCandidate],
         remaining: dict[str, int],
         target_box_id: str,
         trays: list[TraySpec],
+        failed_xy: list[tuple[float, float]] | None = None,
+        failed_radius_m: float = 0.035,
     ) -> dict[str, object] | None:
-        """確立済みプラン（案 3）に基づき、VLM を再呼び出しせずに次の最適な該当候補を決定論的に選ぶ。"""
+        """確立済みプラン（案 3）に基づき、失敗回数・直前失敗点からの距離で別候補へ確実にローテーションする。"""
         if not remaining:
             return None
         tray_map = {t.tray_id: t for t in trays}
+        fails = list(failed_xy or ())
+        last_fail = fails[-1] if fails else None
         for cat in remaining:
             pool = [c for c in candidates if c.effective_category == cat]
             if not pool:
                 continue
 
-            def _sort_key(c: DetectedCandidate) -> tuple[bool, float, int]:
+            def _sort_key(c: DetectedCandidate) -> tuple[int, float, float, int]:
+                f_cnt = cls._count_near_failures(c.local_xy, fails, radius_m=failed_radius_m)
+                if f_cnt == 0 and c.recently_failed:
+                    f_cnt = 1
+                dist_last = math.hypot(c.local_xy[0] - last_fail[0], c.local_xy[1] - last_fail[1]) if last_fail else 0.0
                 tr = tray_map.get(c.tray_id) if c.tray_id else None
-                dist = math.hypot(c.local_xy[0] - tr.local_xy[0], c.local_xy[1] - tr.local_xy[1]) if tr else 0.0
-                return (c.recently_failed, dist - 0.05 * float(c.confidence), c.item_id)
+                dist_center = math.hypot(c.local_xy[0] - tr.local_xy[0], c.local_xy[1] - tr.local_xy[1]) if tr else 0.0
+                # 1. 失敗回数最少 -> 2. 直前失敗点から遠い候補を優先 -> 3. トレー中心寄り＆高信頼度 -> 4. item_id
+                return (f_cnt, -dist_last, dist_center - 0.05 * float(c.confidence), c.item_id)
 
             chosen = min(pool, key=_sort_key)
             return {
@@ -556,6 +574,7 @@ class SimpleRobotAgent:
             print(f"[Agent 目標] 指示文からカテゴリ別目標を抽出: {goal_counts}")
 
         failed_xy: list[tuple[float, float]] = []
+        consecutive_pick_failures = 0
         turn_logs: list[str] = []
         history: list[dict[str, Any]] = []
         conversation: list[dict[str, object]] = []
@@ -644,7 +663,7 @@ class SimpleRobotAgent:
             #      見えている限り VLM を再呼び出しせずに自律実行（異常・未検出時のみ VLM へ相談）
             #    - plan_once=False: 従来の毎ターン VLM SoM 選択
             planned_decision = (
-                self._pick_next_planned_candidate(candidates, remaining, planned_box_id, trays)
+                self._pick_next_planned_candidate(candidates, remaining, planned_box_id, trays, failed_xy=failed_xy)
                 if (self.plan_once and plan_established and not self.mock_vlm and planned_box_id in box_map and remaining)
                 else None
             )
@@ -860,20 +879,40 @@ class SimpleRobotAgent:
             target_xy = cand.local_xy
             inject_drop = self._simulate_drop_remaining
             self._simulate_drop_remaining = False
-            pick_res = self.skills.pick(target_xy, simulate_drop_once=inject_drop)
-            history.append({"turn": turn, "pick": pick_res.__dict__, "item_id": item_id, "category": cand_cat, "color": cand.color_name})
+            cand_fail_cnt = self._count_near_failures(target_xy, failed_xy)
+            attempt_index = cand_fail_cnt if cand_fail_cnt > 0 else consecutive_pick_failures
+            if attempt_index > 0:
+                try:
+                    pick_res = self.skills.pick(
+                        target_xy, simulate_drop_once=inject_drop, attempt_index=attempt_index
+                    )
+                except TypeError:
+                    pick_res = self.skills.pick(target_xy, simulate_drop_once=inject_drop)
+            else:
+                pick_res = self.skills.pick(target_xy, simulate_drop_once=inject_drop)
+            history.append(
+                {
+                    "turn": turn,
+                    "pick": pick_res.__dict__,
+                    "item_id": item_id,
+                    "category": cand_cat,
+                    "color": cand.color_name,
+                    "attempt_index": attempt_index,
+                }
+            )
             need_clear_view = True
             if not pick_res.ok:
                 if pick_res.reason == "sim_stopped":
                     return _result("stopped", "sim_stopped")
                 retries += 1
+                consecutive_pick_failures += 1
                 failed_xy.append(target_xy)
                 turn_logs.append(f"pick_and_place(item_id={item_id}, box_id='{box_id}') -> PICK FAILED ({pick_res.reason})")
                 last_feedback = (
                     f"Pick failed for item [{item_id}] (reason='{pick_res.reason}'). "
                     "Marked with red 'X' on the table. Choose a different candidate ID or finish if none match."
                 )
-                print(f"[Agent リトライ {retries}/{retry_budget}] 把持失敗 ({pick_res.reason}) -> 失敗箇所を×マークして再観察")
+                print(f"[Agent リトライ {retries}/{retry_budget}] 把持失敗 ({pick_res.reason}) -> 別候補＆別アプローチで再観察")
                 if retries > retry_budget:
                     choice = self._ask_limit_action(
                         kind="retry_limit",
@@ -946,6 +985,8 @@ class SimpleRobotAgent:
                 if place_res.reason == "sim_stopped":
                     return _result("stopped", "sim_stopped")
                 retries += 1
+                consecutive_pick_failures += 1
+                failed_xy.append(target_xy)
                 turn_logs.append(f"pick_and_place(item_id={item_id}, box_id='{box_id}') -> PLACE FAILED ({place_res.reason})")
                 last_feedback = f"Place into '{box_id}' failed ({place_res.reason}). Re-observe and retry."
                 if retries > retry_budget:
@@ -1025,6 +1066,8 @@ class SimpleRobotAgent:
             )
             if not placement_confirmed:
                 retries += 1
+                consecutive_pick_failures += 1
+                failed_xy.append(target_xy)
                 print(
                     f"[Agent 箱内確認NG {retries}/{retry_budget}] box={box_id} の増加が確認できません "
                     f"(before={before_box.total_count} occ={before_box.occupancy_ratio:.1%} -> "
@@ -1064,6 +1107,7 @@ class SimpleRobotAgent:
             # 箱内の個数増加を確認できた場合のみ進捗加算
             completed += 1
             exit_pushbacks = 0
+            consecutive_pick_failures = 0
             last_box_id = box_id
             placed_by_color[cand_cat] = placed_by_color.get(cand_cat, 0) + 1
             failed_xy.clear()

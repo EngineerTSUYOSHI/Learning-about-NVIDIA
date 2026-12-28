@@ -339,7 +339,7 @@ def _detect_candidates_in_tray(
     object_z: float,
     failed_xy: list[tuple[float, float]] | tuple[tuple[float, float], ...],
     failed_radius_m: float,
-    max_candidates_per_tray: int = 3,
+    max_candidates_per_tray: int = 6,
     min_area_px: int = 30,
 ) -> list[tuple[float, float, tuple[float, float], int, tuple[int, int, int], bool, str, str, str]]:
     """供給トレーの内側領域のみから、トレー底面色との純 RGB 差分で把持候補点を抽出する（Sim 真値ゼロ）。"""
@@ -444,7 +444,7 @@ def detect_tabletop_candidates(
     chroma_thresh: float = 0.10,
     achroma_thresh: float = 0.07,
     ignore_colors: tuple[str, ...] = (),
-    max_candidates_per_tray: int = 3,
+    max_candidates_per_tray: int = 6,
 ) -> list[DetectedCandidate]:
     """俯瞰カメラの RGB 画像のみから箱外の把持候補物体を検出し、安定した連番 ``1..N`` と色名／カテゴリを付与する。
 

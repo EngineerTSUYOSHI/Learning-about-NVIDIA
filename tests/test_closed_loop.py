@@ -1474,3 +1474,65 @@ def test_parts_kitting_peg_flat_spawn_zero_penetration():
             pj = recorded_poses[names[j]][0]
             assert math.hypot(float(p[0] - pj[0]), float(p[1] - pj[1])) > 0.030
 
+
+def test_retry_candidate_rotation_and_pick_approach_switching():
+    """失敗後に別候補へ確実にローテーションし、同じ候補でも attempt_index に応じて手首角・接近が変わること。"""
+    from isaaclab_tutorial.perception import DetectedCandidate, TraySpec
+
+    tray = TraySpec("tray_peg", "peg", "ペグ", (0.31, -0.20), size_x=0.18, size_y=0.18, height=0.025, color="yellow")
+    cands = [
+        DetectedCandidate(1, 300.0, 200.0, (0.31, -0.20), 100, (190, 190, 195), False, "silver", "peg", "tray_peg", 0.9, "yolo_world"),
+        DetectedCandidate(2, 340.0, 240.0, (0.26, -0.24), 100, (190, 190, 195), False, "silver", "peg", "tray_peg", 0.8, "yolo_world"),
+    ]
+
+    # 1. 初回は中心に近い [1]、[1] で失敗したら [2]、[2] でも失敗したら [1] へローテーション（1点張り付きなし）
+    d0 = SimpleRobotAgent._pick_next_planned_candidate(cands, {"peg": 1}, "box", [tray], failed_xy=[])
+    assert d0 is not None and d0["item_id"] == 1
+    d1 = SimpleRobotAgent._pick_next_planned_candidate(cands, {"peg": 1}, "box", [tray], failed_xy=[(0.31, -0.20)])
+    assert d1 is not None and d1["item_id"] == 2
+    d2 = SimpleRobotAgent._pick_next_planned_candidate(
+        cands, {"peg": 1}, "box", [tray], failed_xy=[(0.31, -0.20), (0.26, -0.24)]
+    )
+    assert d2 is not None and d2["item_id"] == 1  # 直前失敗 [2] から遠い [1] へ戻る
+    d3 = SimpleRobotAgent._pick_next_planned_candidate(
+        cands, {"peg": 1}, "box", [tray], failed_xy=[(0.31, -0.20), (0.26, -0.24), (0.31, -0.20)]
+    )
+    assert d3 is not None and d3["item_id"] == 2  # 失敗回数最少(1回)の [2] へ戻る
+
+    # 2. RobotSkills.pick が attempt_index=0,1,2,3 で手首角度・微オフセット・接近高さを切り替えること
+    class _FakeScene(dict):
+        env_origins = torch.zeros((1, 3))
+
+    robot = SimpleNamespace(data=SimpleNamespace(joint_pos=SimpleNamespace(torch=torch.zeros((1, 6)))))
+    env = SimpleNamespace(num_envs=1, device="cpu", scene=_FakeScene({"robot": robot}), cfg=SimpleNamespace())
+    env._so101_vlm_arm_joint_ids = [0, 1, 2, 3, 4]
+    env._so101_vlm_saved_wrist_roll = torch.zeros(1)
+    env._so101_vlm_ball_xy = torch.zeros((1, 2))
+    env._so101_vlm_queried = torch.zeros(1, dtype=torch.bool)
+    env._so101_vlm_phase = torch.zeros(1, dtype=torch.long)
+    env._so101_vlm_phase_timer = torch.zeros(1, dtype=torch.long)
+    env._so101_vlm_cmd_q = torch.zeros((1, 5))
+    env._so101_vlm_target_q = torch.zeros((1, 5))
+
+    sk = object.__new__(RobotSkills)
+    sk.raw_env = env
+    sk.find_nearest_tabletop_object = lambda xy, exclude_in_box=True: ("ball", 0.01)  # type: ignore[method-assign]
+    sk._step_once = lambda: False  # type: ignore[method-assign]
+
+    rolls, xs, clearances = [], [], []
+    with (
+        patch("isaaclab_tutorial.planning.skills.ensure_vlm_state"),
+        patch("isaaclab_tutorial.planning.skills.ball_place_progress", return_value=SimpleNamespace(reset=lambda: None)),
+    ):
+        for att in range(4):
+            RobotSkills.pick(sk, (0.31, -0.20), attempt_index=att)
+            rolls.append(round(float(env._so101_vlm_saved_wrist_roll[0].item()), 3))
+            xs.append(round(float(env._so101_vlm_ball_xy[0, 0].item()), 3))
+            clearances.append(round(float(env._so101_vlm_pregrasp_clearance), 3))
+
+    assert len(set(rolls)) == 4  # 4 パターンすべて異なる手首角度
+    assert math.isclose(rolls[1] - rolls[0], 0.5 * math.pi, abs_tol=0.01)  # リトライ1回目は+90°
+    assert xs[2] > xs[0] > xs[3]  # リトライ2・3回目で前後微オフセット
+    assert clearances[2] < clearances[0]  # 低め接近へ切替
+
+

@@ -338,6 +338,15 @@ class RobotSkills:
         cam.update(dt=self.raw_env.step_dt)
         return cam.data.output["rgb"].torch.clone()
 
+    # リトライ時に同じ軌道・同じ手首角度で失敗を繰り返さないためのアプローチ切替テーブル:
+    # (wrist_roll_rad, dx_m, dy_m, pregrasp_clearance_m, label)
+    _PICK_APPROACH_PATTERNS: tuple[tuple[float, float, float, float, str], ...] = (
+        (-0.8044, 0.0, 0.0, 0.045, "標準"),
+        (-0.8044 + 0.5 * math.pi, 0.0, 0.0, 0.045, "手首+90°"),
+        (-0.8044 - 0.25 * math.pi, 0.012, 0.0, 0.032, "手首-45°・手前低め"),
+        (-0.8044 + 0.25 * math.pi, -0.012, 0.0, 0.032, "手首+45°・奥低め"),
+    )
+
     def pick(
         self,
         target_xy: tuple[float, float],
@@ -348,11 +357,14 @@ class RobotSkills:
         drop_grace_steps: int = 12,
         max_snap_dist: float = 0.060,
         simulate_drop_once: bool = False,
+        attempt_index: int = 0,
     ) -> SkillStatus:
         """指定座標の対象オブジェクトへ接近（Phase 0）→ RL 把持（Phase 1）→ 垂直持ち上げ（Phase 2）を行う。
 
         VLM がアーム本体や何もない場所を指した際に別色の物体へ誤って吸着しないよう、
         ``max_snap_dist`` [m] 以内に机上オブジェクトが無い場合は ``no_object_near_target`` で失敗を返す。
+        リトライ時（``attempt_index >= 1``）は手首角度（+90° / -45° / +45°）・微オフセット・接近高さを
+        自動で切り替えて別アプローチで把持する。
         """
         ensure_vlm_state(self.raw_env)
         obj_name, dist_m = self.find_nearest_tabletop_object(target_xy)
@@ -375,12 +387,21 @@ class RobotSkills:
             self.raw_env._so101_ball_radius[:] = float(radius_map[obj_name])
         # 2個目以降の把持開始時に、前回把持で張り付いた進捗フラグ (grasped/lifted) と手首角度を確実にリセットする
         ball_place_progress(self.raw_env).reset()
-        self.raw_env._so101_vlm_saved_wrist_roll[:] = -0.8044
+
+        pat_idx = max(0, int(attempt_index)) % len(self._PICK_APPROACH_PATTERNS)
+        wrist_roll, off_x, off_y, clearance, pat_label = self._PICK_APPROACH_PATTERNS[pat_idx]
+        self.raw_env._so101_vlm_saved_wrist_roll[:] = wrist_roll
+        self.raw_env._so101_vlm_pregrasp_clearance = clearance
+        if pat_idx > 0:
+            print(
+                f"[Pick 別アプローチ] attempt={attempt_index} ({pat_label}: "
+                f"wrist_roll={wrist_roll:+.2f}rad, offset=({off_x:+.3f},{off_y:+.3f}), clearance={clearance:.3f}m)"
+            )
 
         arm_ids = self.raw_env._so101_vlm_arm_joint_ids
         current_q = self.raw_env.scene["robot"].data.joint_pos.torch[:, arm_ids]
-        self.raw_env._so101_vlm_ball_xy[:, 0] = float(target_xy[0])
-        self.raw_env._so101_vlm_ball_xy[:, 1] = float(target_xy[1])
+        self.raw_env._so101_vlm_ball_xy[:, 0] = float(target_xy[0]) + off_x
+        self.raw_env._so101_vlm_ball_xy[:, 1] = float(target_xy[1]) + off_y
         self.raw_env._so101_vlm_queried[:] = True
         self.raw_env._so101_vlm_phase[:] = 0
         self.raw_env._so101_vlm_phase_timer[:] = 0

@@ -248,7 +248,8 @@ def update_vlm_transport_state(env: ManagerBasedRLEnv) -> None:
     # 2. フェーズ別シーケンス制御
     phase = env._so101_vlm_phase
     holding = ball_is_holding(env)
-    pregrasp_z = compute_pregrasp_z(env)
+    pregrasp_clearance = float(getattr(env, "_so101_vlm_pregrasp_clearance", 0.045))
+    pregrasp_z = compute_pregrasp_z(env, clearance=pregrasp_clearance)
     lift_z = compute_safe_lift_z(env, box_height=box_height)
     target_xy_local = box_local[:, :2] + env._so101_vlm_slot_offset
     tcp_local = grasp_center_w(env) - origins

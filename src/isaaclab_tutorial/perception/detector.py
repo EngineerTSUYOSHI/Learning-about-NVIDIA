@@ -203,7 +203,7 @@ class ObjectDetector(ABC):
         depth_map: np.ndarray | torch.Tensor | None = None,
         failed_xy: Sequence[tuple[float, float]] = (),
         failed_radius_m: float = 0.035,
-        max_candidates_per_tray: int = 3,
+        max_candidates_per_tray: int = 6,
     ) -> list[DetectedCandidate]:
         """箱外の把持候補物体一覧を返す。"""
 
@@ -228,7 +228,7 @@ class RgbTabletopDetector(ObjectDetector):
         depth_map: np.ndarray | torch.Tensor | None = None,
         failed_xy: Sequence[tuple[float, float]] = (),
         failed_radius_m: float = 0.035,
-        max_candidates_per_tray: int = 3,
+        max_candidates_per_tray: int = 6,
     ) -> list[DetectedCandidate]:
         cands = detect_tabletop_candidates(
             rgb_tensor,
@@ -526,7 +526,7 @@ class YoloWorldDetector(ObjectDetector):
         depth_map: np.ndarray | torch.Tensor | None = None,
         failed_xy: Sequence[tuple[float, float]] = (),
         failed_radius_m: float = 0.035,
-        max_candidates_per_tray: int = 3,
+        max_candidates_per_tray: int = 6,
     ) -> list[DetectedCandidate]:
         img = _tensor_to_uint8_rgb(rgb_tensor)
         img_h, img_w, _ = img.shape
@@ -537,7 +537,7 @@ class YoloWorldDetector(ObjectDetector):
             tuple[float, float, tuple[float, float], int, tuple[int, int, int], bool, str, str, str | None, float, str]
         ] = []
 
-        # A. 供給トレー内の部品検出（YOLO-World のトレー拡大推論 → 見落とし時のみ RGB フォールバック）
+        # A. 供給トレー内の部品検出（YOLO-World のトレー拡大推論 → 見落とし・全候補失敗時は RGB で別領域を補完）
         for tray in trays:
             tray_items = self._detect_in_tray(
                 img,
@@ -551,7 +551,8 @@ class YoloWorldDetector(ObjectDetector):
                 failed_radius_m=failed_radius_m,
                 max_candidates_per_tray=max_candidates_per_tray,
             )
-            if not tray_items and self.fallback_to_rgb:
+            has_unfailed = any(not it[5] for it in tray_items)
+            if (not tray_items or not has_unfailed) and self.fallback_to_rgb:
                 rgb_cands = detect_tabletop_candidates(
                     img,
                     boxes=tuple(boxes),
@@ -564,23 +565,30 @@ class YoloWorldDetector(ObjectDetector):
                     failed_radius_m=failed_radius_m,
                     max_candidates_per_tray=max_candidates_per_tray,
                 )
+                merged = list(tray_items)
                 for rc in rgb_cands:
-                    if rc.tray_id == tray.tray_id:
-                        raw_items.append(
-                            (
-                                rc.u_px,
-                                rc.v_px,
-                                rc.local_xy,
-                                rc.area_px,
-                                rc.mean_rgb,
-                                rc.recently_failed,
-                                rc.color_name,
-                                rc.effective_category,
-                                rc.tray_id,
-                                0.5,
-                                "rgb_fallback",
-                            )
+                    if rc.tray_id != tray.tray_id:
+                        continue
+                    if any(math.hypot(rc.local_xy[0] - it[2][0], rc.local_xy[1] - it[2][1]) < 0.022 for it in merged):
+                        continue
+                    merged.append(
+                        (
+                            rc.u_px,
+                            rc.v_px,
+                            rc.local_xy,
+                            rc.area_px,
+                            rc.mean_rgb,
+                            rc.recently_failed,
+                            rc.color_name,
+                            rc.effective_category,
+                            rc.tray_id,
+                            0.5,
+                            "rgb_fallback",
                         )
+                    )
+                    if len(merged) >= max(1, int(max_candidates_per_tray)):
+                        break
+                raw_items.extend(merged)
             else:
                 raw_items.extend(tray_items)
 
