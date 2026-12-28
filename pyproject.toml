@@ -27,6 +27,7 @@ dependencies = [
 isaaclab_tutorial = "isaaclab_tutorial.tasks"
 
 [project.optional-dependencies]
+detector = ["ultralytics>=8.3.0"]
 leapp = ["leapp==0.7.2"]
 ovphysx = ["ovphysx"]
 ovrtx = ["ovrtx==0.5.0.377615", "ovstage==0.1.1.355824"]

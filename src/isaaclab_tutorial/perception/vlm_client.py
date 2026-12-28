@@ -1253,7 +1253,7 @@ SOM_TOOL_SCHEMAS: list[dict[str, object]] = [
                 },
                 "reason": {
                     "type": "string",
-                    "description": "Short Japanese explanation including what is currently in the box.",
+                    "description": "Short Japanese explanation of the chosen action.",
                 },
             },
             "required": ["item_id", "box_id", "target_color"],
@@ -1473,7 +1473,7 @@ def ask_vlm_som_step(
     for bid, crop_pil in box_crop_pils:
         images_b64.append(_pil_to_png_b64(crop_pil))
         img_desc_lines.append(
-            f"Image {len(images_b64)}: Zoomed-in top-down view of destination box '{bid}' to inspect what is ALREADY inside it."
+            f"Image {len(images_b64)}: Close-up view of destination box '{bid}' for visual reference."
         )
 
     system_prompt = (
@@ -1492,7 +1492,9 @@ def ask_vlm_som_step(
         "For part-kitting tasks, set target_color to the part type (e.g. 'bolt', 'nut', 'peg') — NOT the tray color. "
         "goal_counts is the TOTAL per color/part requested by the whole instruction (same every turn). "
         "Avoid recently failed numbers unless no other matching candidate exists.\n"
-        "4. Call finish(status='done', reason='<Japanese>') only when Goal progress shows nothing still needed, "
+        "4. Trust 'Goal progress' strictly for how many items have been placed so far — the robot's camera verifies "
+        "placements automatically. Do NOT assume an empty box already contains an item due to shadows, wall edges, or labels.\n"
+        "5. Call finish(status='done', reason='<Japanese>') only when Goal progress shows nothing still needed, "
         "or when no candidate of a still-needed color/part remains.\n"
         "If responding in text instead of native tool call, respond ONLY with JSON: "
         '{"action": "pick_and_place" | "done" | "rejected", "item_id": <int or null>, '

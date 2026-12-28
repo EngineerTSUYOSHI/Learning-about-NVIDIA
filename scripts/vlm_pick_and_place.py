@@ -113,6 +113,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="リカバリ検証用: 初回把持直後に故意に落下させて自動リトライ動作を確認する",
     )
+    parser.add_argument(
+        "--detector",
+        type=str,
+        default="auto",
+        choices=("auto", "yolo", "rgb"),
+        help="机上・トレー内物体検出バックエンド（auto=ultralytics導入済みならYOLO-World/未導入時はRGB, yolo=YOLO-World強制, rgb=純RGB）",
+    )
+    parser.add_argument(
+        "--detector_model",
+        type=str,
+        default="yolov8s-worldv2.pt",
+        help="YOLO-World 検出モデル名または重みパス（既定: yolov8s-worldv2.pt）",
+    )
+    parser.add_argument(
+        "--detector_device",
+        type=str,
+        default="cpu",
+        help="YOLO 検出器の実行デバイス（既定: cpu で VRAM 消費 0 MB。cuda / 0 なども指定可）",
+    )
+    parser.add_argument(
+        "--vlm_every_turn",
+        action="store_true",
+        help="毎ターン VLM に番号選択を問い合わせる旧モードを有効化（既定は初回 VLM プランニング＋自律実行の案 3）",
+    )
     parser.add_argument("--mock_vlm", action="store_true", help="VLMを呼ばず、環境が把握している空きスロットで動作テストする")
     parser.add_argument("--episodes", type=int, default=5, help="テストするエピソード数")
     parser.add_argument("--video", action="store_true", default=False, help="推論実行時の動画を録画する")
@@ -521,6 +545,10 @@ def main(argv: list[str] | None = None) -> int:
                     simulate_drop_once=args.simulate_drop,
                     on_limit_reached=_on_limit_reached_prompt,
                     on_slot_uncertain=_on_slot_uncertain_prompt,
+                    detector=args.detector,
+                    detector_model=args.detector_model,
+                    detector_device=args.detector_device,
+                    plan_once=not args.vlm_every_turn,
                 )
                 for ep in range(args.episodes):
                     skills.reset_episode()
@@ -547,8 +575,9 @@ def main(argv: list[str] | None = None) -> int:
                             instruction = user_in
 
                         print(
-                            f"\n=== エピソード {ep + 1}/{args.episodes} VLM+RL (Set-of-Mark) 開始 "
-                            f"(provider={args.vlm_provider}, model={args.vlm_model}, 指示={instruction}) ==="
+                            f"\n=== エピソード {ep + 1}/{args.episodes} VLM+RL 開始 "
+                            f"(provider={args.vlm_provider}, model={args.vlm_model}, "
+                            f"detector={agent.detector.name}, plan_once={agent.plan_once}, 指示={instruction}) ==="
                         )
                         result = agent.run_instruction(instruction)
                         print(

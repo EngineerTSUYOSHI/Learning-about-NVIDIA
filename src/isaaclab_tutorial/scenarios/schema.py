@@ -117,6 +117,8 @@ class PartPileCfg:
     pile_radius: float = 0.055
     layer_height: float = 0.022
     grasp_radius: float = 0.015
+    rest_z_offset: float | None = None
+    lay_flat: bool = False
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     color: str | tuple[float, float, float] | None = None
 

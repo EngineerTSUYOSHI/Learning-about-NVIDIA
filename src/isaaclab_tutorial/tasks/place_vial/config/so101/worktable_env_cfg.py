@@ -405,7 +405,11 @@ def build_worktable_env_cfg(
     for pile in scenario.part_piles:
         clean_usd = _ensure_clean_rigid_usd(str(pile.usd_path))
         tray_wall = tray_by_id[pile.tray_id].wall_thickness if (pile.tray_id and pile.tray_id in tray_by_id) else 0.005
-        base_z = 0.035 + tray_wall + max(0.014, pile.grasp_radius)
+        # 1層目がトレー底面へめり込まないよう、部品半高(rest_z_offset)＋4mmの微小落下クリアランスを確保する
+        z_off = float(pile.rest_z_offset) if pile.rest_z_offset is not None else max(0.014, float(pile.grasp_radius))
+        base_z = 0.035 + tray_wall + z_off + 0.004
+        init_rot = (0.7071068, 0.0, 0.0, 0.7071068) if pile.lay_flat else (0.0, 0.0, 0.0, 1.0)
+        per_layer = 6 if pile.lay_flat else 9
         pile_entity_names: list[str] = []
         for idx in range(pile.count):
             if not ball_assigned:
@@ -424,8 +428,8 @@ def build_worktable_env_cfg(
                     color=pile.rgb,
                 ),
                 init_state=RigidObjectCfg.InitialStateCfg(
-                    pos=(pile.center_xy[0], pile.center_xy[1], base_z + (idx // 7) * pile.layer_height),
-                    rot=(0.0, 0.0, 0.0, 1.0),
+                    pos=(pile.center_xy[0], pile.center_xy[1], base_z + (idx // per_layer) * pile.layer_height),
+                    rot=init_rot,
                 ),
             )
             pile_entity_names.append(entity_name)
@@ -439,7 +443,9 @@ def build_worktable_env_cfg(
                 "category": str(pile.id),
                 "label_ja": str(pile.label_ja or _SHAPE_JA.get(str(pile.id), str(pile.id))),
             }
-        pile_specs.append((tuple(pile_entity_names), pile.center_xy, pile.pile_radius, pile.layer_height, base_z))
+        pile_specs.append(
+            (tuple(pile_entity_names), pile.center_xy, pile.pile_radius, pile.layer_height, base_z, bool(pile.lay_flat))
+        )
 
     if extra_prim_paths:
         from isaaclab.sensors import ContactSensorCfg

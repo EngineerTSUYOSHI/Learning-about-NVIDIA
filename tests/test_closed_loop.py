@@ -342,7 +342,7 @@ def test_simple_robot_agent_real_robot_compatible_zero_sim_truth():
     )
 
     skills = _FakeSkills(box_names=("box",), rgb_frames=[frame1, frame2, frame3], forbid_sim_truth=True)
-    agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
+    agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="", plan_once=False)  # type: ignore[arg-type]
 
     vlm_calls: list[dict] = []
 
@@ -387,7 +387,7 @@ def test_simple_robot_agent_marks_failed_candidate_and_switches():
         ],
         forbid_sim_truth=True,
     )
-    agent = SimpleRobotAgent(skills, mock_vlm=False, max_retries=2, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
+    agent = SimpleRobotAgent(skills, mock_vlm=False, max_retries=2, box_specs=[box], debug_image_path="", plan_once=False)  # type: ignore[arg-type]
 
     seen_failed_ids: list[list[int]] = []
 
@@ -721,7 +721,7 @@ def test_agent_blocks_premature_finish_while_matching_balls_remain():
         (0.35, 0.15, yellow), (0.35, 0.07, red), (0.35, -0.01, blue),
     ]
     skills = _DynamicTableSkills(balls, box)
-    agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="", max_turns=20)  # type: ignore[arg-type]
+    agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="", max_turns=20, plan_once=False)  # type: ignore[arg-type]
 
     calls: list[dict] = []
 
@@ -807,7 +807,7 @@ def test_agent_before_after_box_verify_does_not_increment_when_bounced_out():
         rgb_frames=[frame_empty, frame_empty, frame_in_box],
         forbid_sim_truth=True,
     )
-    agent = SimpleRobotAgent(skills, mock_vlm=False, max_retries=2, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
+    agent = SimpleRobotAgent(skills, mock_vlm=False, max_retries=2, box_specs=[box], debug_image_path="", plan_once=False)  # type: ignore[arg-type]
 
     feedbacks: list[str | None] = []
 
@@ -1181,3 +1181,296 @@ def test_agent_limit_choice_reset_returns_reset_status():
         res = agent.run_instruction("赤いボールを1個箱に入れて")
     assert res.status == "reset"
     assert res.retries == 2
+
+
+# ---------------------------------------------------------------------------
+# 8. 案 2 (YOLO-World 検出) + 案 3 (初回 VLM プランニング＆前後箱差分) + ペグ横倒しスポーン
+# ---------------------------------------------------------------------------
+
+
+def test_yolo_world_detector_tabletop_trays_and_depth_unprojection():
+    """YoloWorldDetector が机上ボール・トレー拡大部品・将来の深度マップ逆投影を正しく処理すること。"""
+    from isaaclab_tutorial.perception import (
+        RgbTabletopDetector,
+        TraySpec,
+        YoloWorldDetector,
+        create_object_detector,
+        unproject_pixel_to_local_xy,
+    )
+
+    # 1. ファクトリ切替（rgb / yolo / 不正名）
+    assert isinstance(create_object_detector("rgb"), RgbTabletopDetector)
+    assert isinstance(create_object_detector("yolo"), YoloWorldDetector)
+    with pytest.raises(ValueError):
+        create_object_detector("unknown_backend")
+
+    # 2. 机上ボール検出（bbox 中央 RGB で色分類・箱内検出と過大 bbox は除外）
+    box = BoxSpec("box", "tabletop box", (0.35, -0.15))
+    rgb = _make_synthetic_table_rgb([(0.24, 0.12, (220, 40, 40)), (0.30, 0.04, (40, 80, 230))], boxes=[box])
+    u1, v1 = local_xy_to_pixel(0.24, 0.12, img_w=640, img_h=480)
+    u2, v2 = local_xy_to_pixel(0.30, 0.04, img_w=640, img_h=480)
+    ub, vb = local_xy_to_pixel(0.35, -0.15, img_w=640, img_h=480)
+
+    class _FakeBoxes:
+        def __init__(self, xyxy, conf, cls) -> None:
+            self.xyxy = xyxy
+            self.conf = conf
+            self.cls = cls
+
+        def __len__(self) -> int:
+            return len(self.xyxy)
+
+    class _FakeYoloModel:
+        def __init__(self, dets):
+            self._dets = dets
+            self.classes: list[str] = []
+
+        def set_classes(self, cls_list):
+            self.classes = list(cls_list)
+
+        def predict(self, pil_img, **kwargs):
+            xyxy = np.asarray([[d[0], d[1], d[2], d[3]] for d in self._dets], dtype=np.float32)
+            confs = np.asarray([d[4] for d in self._dets], dtype=np.float32)
+            clss = np.asarray([d[5] for d in self._dets], dtype=np.float32)
+            names = {i: c for i, c in enumerate(self.classes)}
+            return [SimpleNamespace(boxes=_FakeBoxes(xyxy, confs, clss), names=names)]
+
+    fake_table_model = _FakeYoloModel(
+        [
+            (u1 - 18, v1 - 18, u1 + 18, v1 + 18, 0.92, 0),  # 赤ボール
+            (u2 - 18, v2 - 18, u2 + 18, v2 + 18, 0.88, 0),  # 青ボール
+            (ub - 18, vb - 18, ub + 18, vb + 18, 0.95, 0),  # 箱内 -> 除外されること
+            (10, 10, 400, 400, 0.99, 0),  # 過大 bbox -> 除外されること
+        ]
+    )
+    det_table = YoloWorldDetector(model=fake_table_model, fallback_to_rgb=False)
+    cands = det_table.detect(rgb, boxes=[box], failed_xy=[(0.30, 0.04)])
+    assert len(cands) == 2
+    assert {c.effective_category for c in cands} == {"red", "blue"}
+    assert all(c.source == "yolo_world" for c in cands)
+    assert any(c.effective_category == "blue" and c.recently_failed for c in cands)
+
+    # 3. トレー内拡大推論（peg トレー中央に検出 -> category='peg', tray_id='tray_peg'）
+    cam_pos = (0.31, 0.0, 0.78)
+    tray_peg = TraySpec("tray_peg", "peg", "ペグ", (0.31, -0.20), size_x=0.18, size_y=0.18, height=0.025, color="yellow")
+    rgb_kit = _make_parts_kitting_rgb(
+        box=BoxSpec("box", "box", (0.25, 0.0), size_x=0.11, size_y=0.11, height=0.045),
+        trays=[tray_peg],
+        tray_parts={"tray_peg": [(0.31, -0.20)]},
+        cam_pos=cam_pos,
+    )
+
+    class _FakeTrayYolo:
+        def set_classes(self, cls_list):
+            self.classes = list(cls_list)
+
+        def predict(self, pil_img, **kwargs):
+            w, h = pil_img.size
+            cx, cy = w * 0.5, h * 0.5
+            xyxy = np.asarray([[cx - 24, cy - 12, cx + 24, cy + 12]], dtype=np.float32)
+            boxes_obj = _FakeBoxes(
+                xyxy=xyxy,
+                conf=np.asarray([0.85], dtype=np.float32),
+                cls=np.asarray([0], dtype=np.float32),
+            )
+            return [SimpleNamespace(boxes=boxes_obj, names={0: "metal pin"})]
+
+    det_tray = YoloWorldDetector(model=_FakeTrayYolo(), fallback_to_rgb=False)
+    peg_cands = det_tray.detect(rgb_kit, trays=[tray_peg], cam_pos=cam_pos)
+    assert len(peg_cands) == 1
+    assert peg_cands[0].effective_category == "peg"
+    assert peg_cands[0].tray_id == "tray_peg"
+    assert peg_cands[0].source == "yolo_world"
+    assert math.hypot(peg_cands[0].local_xy[0] - 0.31, peg_cands[0].local_xy[1] - (-0.20)) < 0.015
+
+    # 4. 将来の案 1（深度マップ）フック: z=0.12m の山積み物体でも視差ゼロで正確に逆投影できること
+    true_x, true_y, true_z = 0.31, -0.20, 0.12
+    u_tall, v_tall = local_xy_to_pixel(true_x, true_y, img_w=640, img_h=480, object_z=true_z, cam_pos=cam_pos)
+    depth_map = np.full((480, 640), cam_pos[2] - true_z, dtype=np.float32)
+    est_x, est_y = unproject_pixel_to_local_xy(
+        u_tall, v_tall, img_w=640, img_h=480, object_z=0.06, cam_pos=cam_pos, depth_map=depth_map
+    )
+    assert math.isclose(est_x, true_x, abs_tol=1e-4)
+    assert math.isclose(est_y, true_y, abs_tol=1e-4)
+
+
+def test_box_before_after_diff_cancels_gray_box_shadows_and_detects_silver_peg():
+    """グレー箱に濃い壁影があっても、前後画像差分は空箱同士で False・銀ペグ追加で True を返すこと。"""
+    from PIL import Image, ImageDraw
+    from isaaclab_tutorial.perception import compare_box_before_after
+
+    cam_pos = (0.31, 0.0, 0.78)
+    box = BoxSpec("box", "tabletop box", (0.25, 0.0), size_x=0.11, size_y=0.11, height=0.045)
+
+    def _render_shadowed_gray_box(with_peg: bool) -> torch.Tensor:
+        img = Image.new("RGB", (640, 480), (145, 95, 55))
+        draw = ImageDraw.Draw(img)
+        px_per_m = 640.0 / ((cam_pos[2] - 0.06) * (20.955 / 18.0))
+        bu, bv = local_xy_to_pixel(box.local_xy[0], box.local_xy[1], img_w=640, img_h=480, cam_pos=cam_pos)
+        hw, hh = 0.5 * box.size_y * px_per_m, 0.5 * box.size_x * px_per_m
+        draw.rectangle([(bu - hw, bv - hh), (bu + hw, bv + hh)], fill=(118, 118, 124), outline=(100, 100, 106), width=4)
+        # 濃い内壁落ち影を箱内に常時描画（静的要素）
+        draw.rectangle([(bu - hw + 5, bv + hh - 16), (bu + hw - 5, bv + hh - 5)], fill=(52, 52, 56))
+        if with_peg:
+            pu, pv = local_xy_to_pixel(box.local_xy[0] + 0.015, box.local_xy[1] - 0.015, img_w=640, img_h=480, cam_pos=cam_pos)
+            draw.rectangle([(pu - 14, pv - 5), (pu + 14, pv + 5)], fill=(205, 208, 214))
+        return torch.from_numpy(np.asarray(img, dtype=np.uint8).copy()).unsqueeze(0)
+
+    before = _render_shadowed_gray_box(with_peg=False)
+    after_same = _render_shadowed_gray_box(with_peg=False)
+    after_added = _render_shadowed_gray_box(with_peg=True)
+
+    d_same = compare_box_before_after(before, after_same, box, cam_pos=cam_pos)
+    assert d_same.added_detected is False
+    assert d_same.changed_px == 0
+
+    d_added = compare_box_before_after(before, after_added, box, cam_pos=cam_pos)
+    assert d_added.added_detected is True
+    assert d_added.changed_px >= 25
+
+
+def test_agent_plan_once_calls_vlm_only_once_for_two_pegs_and_auto_retries():
+    """案 3 (plan_once=True): ペグ 2 本指示で VLM 呼び出しは初回 1 回のみ・空箱クロップなし・失敗時も自律切替で完遂。"""
+    from isaaclab_tutorial.perception import TraySpec
+
+    cam_pos = (0.31, 0.0, 0.78)
+    box = BoxSpec("box", "tabletop box", (0.25, 0.0), size_x=0.11, size_y=0.11, height=0.045)
+    trays = [
+        TraySpec("tray_bolt", "bolt", "ボルト", (0.31, 0.20), size_x=0.18, size_y=0.18, height=0.025, color="blue"),
+        TraySpec("tray_nut", "nut", "ナット", (0.40, 0.00), size_x=0.18, size_y=0.18, height=0.025, color="red"),
+        TraySpec("tray_peg", "peg", "ペグ", (0.31, -0.20), size_x=0.18, size_y=0.18, height=0.025, color="yellow"),
+    ]
+
+    class _PegKittingSkills(_FakeSkills):
+        def __init__(self) -> None:
+            super().__init__(
+                box_names=("box",),
+                pick_outcomes=[
+                    SkillStatus(ok=False, reason="grasp_timeout"),  # 1回目失敗 -> 自動切替を検証
+                    SkillStatus(ok=True, reason="picked"),
+                    SkillStatus(ok=True, reason="picked"),
+                ],
+                forbid_sim_truth=True,
+            )
+            self.raw_env.scene.sensors = {
+                "overhead_camera": SimpleNamespace(
+                    cfg=SimpleNamespace(
+                        offset=SimpleNamespace(pos=cam_pos),
+                        spawn=SimpleNamespace(focal_length=18.0, horizontal_aperture=20.955),
+                    )
+                )
+            }
+            self.in_box_parts: list[tuple[float, float]] = []
+
+        def observe(self) -> torch.Tensor:
+            self.observe_calls += 1
+            return _make_parts_kitting_rgb(
+                box=box,
+                trays=trays,
+                tray_parts={
+                    "tray_bolt": [(0.31, 0.20)],
+                    "tray_nut": [(0.40, 0.00)],
+                    "tray_peg": [(0.31, -0.20), (0.28, -0.23), (0.34, -0.17)],
+                },
+                in_box_parts=self.in_box_parts,
+                cam_pos=cam_pos,
+            )
+
+        def place(self, box_color_or_name: str, slot_offset) -> SkillStatus:
+            self.place_calls.append((box_color_or_name, slot_offset))
+            self.in_box_parts.append((box.local_xy[0] + slot_offset[0], box.local_xy[1] + slot_offset[1]))
+            return SkillStatus(ok=True, reason="placed")
+
+    skills = _PegKittingSkills()
+    agent = SimpleRobotAgent(
+        skills,
+        mock_vlm=False,
+        box_specs=[box],
+        tray_specs=trays,
+        debug_image_path="",
+        detector="rgb",
+        plan_once=True,
+    )  # type: ignore[arg-type]
+
+    vlm_calls: list[dict] = []
+
+    def _one_shot_vlm(annotated_pil, **kwargs):
+        vlm_calls.append(kwargs)
+        peg_id = int(next(d for d in kwargs["candidate_descriptions"] if "=peg" in d).split("]")[0][1:])
+        return {"action": "pick_and_place", "item_id": peg_id, "box_id": "box", "target_color": "peg", "reason": "ペグ"}
+
+    with patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step", side_effect=_one_shot_vlm):
+        res = agent.run_instruction("ペグを2つ入れて")
+
+    assert res.status == "done"
+    assert res.completed_placements == 2
+    assert res.retries == 1
+    assert res.placed_by_color == {"peg": 2}
+    # 案 3: 初回プランニングの 1 回だけ VLM を呼び、2回目以降は自律実行
+    assert len(vlm_calls) == 1
+    assert vlm_calls[0]["box_crop_pils"] == []
+    # 1回目失敗後、2回目は別座標のペグへ切り替わっていること
+    assert math.hypot(
+        skills.pick_calls[1][0][0] - skills.pick_calls[0][0][0],
+        skills.pick_calls[1][0][1] - skills.pick_calls[0][0][1],
+    ) > 0.015
+
+
+def test_parts_kitting_peg_flat_spawn_zero_penetration():
+    """parts_kitting.yaml のペグが横倒し(lay_flat=True)かつ底面めり込みゼロでリセットされること。"""
+    from isaaclab_tutorial.scenarios import load_scenario
+    from isaaclab_tutorial.tasks.place_vial.mdp.events import reset_part_piles
+
+    sc = load_scenario("scenarios/parts_kitting.yaml")
+    piles = {p.id: p for p in sc.part_piles}
+    assert piles["peg"].lay_flat is True
+    assert piles["peg"].rest_z_offset == pytest.approx(0.009)
+    assert piles["bolt"].rest_z_offset == pytest.approx(0.019)
+    assert piles["nut"].rest_z_offset == pytest.approx(0.008)
+
+    # reset_part_piles で 15 本のペグが底面 (z=0.040) に一切めり込まず、横倒しクォータニオンで配置されること
+    tray_floor_top = 0.035 + 0.005
+    peg_base_z = tray_floor_top + piles["peg"].rest_z_offset + 0.004
+    recorded_poses: dict[str, torch.Tensor] = {}
+
+    class _FakeEnt:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def write_root_pose_to_sim_index(self, root_pose: torch.Tensor, env_ids: torch.Tensor) -> None:
+            recorded_poses[self.name] = root_pose.clone()
+
+        def write_root_velocity_to_sim_index(self, root_velocity: torch.Tensor, env_ids: torch.Tensor) -> None:
+            pass
+
+    names = tuple(f"part_peg_{i:02d}" for i in range(15))
+
+    class _FakeScene(dict):
+        env_origins = torch.zeros((1, 3))
+
+    scene = _FakeScene({nm: _FakeEnt(nm) for nm in names})
+    env = SimpleNamespace(scene=scene, device="cpu", num_envs=1)
+
+    reset_part_piles(
+        env,
+        torch.tensor([0]),
+        pile_specs=((names, piles["peg"].center_xy, piles["peg"].pile_radius, piles["peg"].layer_height, peg_base_z, True),),
+    )
+    assert len(recorded_poses) == 15
+    for idx, nm in enumerate(names):
+        p = recorded_poses[nm][0]
+        # 1. トレー内側に収まっていること
+        assert abs(float(p[0]) - 0.31) < 0.065
+        assert abs(float(p[1]) - (-0.20)) < 0.065
+        # 2. 横倒しペグ半径 (8mm) を引いた下端がトレー底面 (0.040m) より上にあること（めり込みゼロ）
+        assert float(p[2]) - 0.008 > tray_floor_top
+        # 3. 単位クォータニオンかつ X 軸 90°横倒し（qx^2 + qy^2 == 0.5）であること
+        q = p[3:7]
+        assert float(torch.linalg.vector_norm(q)) == pytest.approx(1.0, abs=1e-4)
+        assert float(q[0] ** 2 + q[1] ** 2) == pytest.approx(0.5, abs=1e-4)
+        # 4. 同一層内の他ペグと水平干渉していないこと
+        layer = idx // 6
+        for j in range(layer * 6, idx):
+            pj = recorded_poses[names[j]][0]
+            assert math.hypot(float(p[0] - pj[0]), float(p[1] - pj[1])) > 0.030
+

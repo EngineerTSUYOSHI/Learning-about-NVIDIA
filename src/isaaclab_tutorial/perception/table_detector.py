@@ -145,6 +145,8 @@ class DetectedCandidate:
     color_name: str = "unknown"
     category: str = ""
     tray_id: str | None = None
+    confidence: float = 1.0
+    source: str = "rgb"
 
     @property
     def effective_category(self) -> str:
@@ -684,10 +686,10 @@ def annotate_candidates_image(
     badge_font = _load_font(18)
     box_font = _load_font(14)
 
-    # 1. 箱のラベルを描画（複数箱でも VLM が一目で識別できるようにする）
+    # 1. 箱のラベルを箱の上辺外側に描画（箱の中身を覆い隠さず、複数箱でも VLM が識別できるようにする）
     for box in boxes:
         bu, bv = local_xy_to_pixel(
-            box.local_xy[0],
+            box.local_xy[0] + 0.5 * box.size_x,
             box.local_xy[1],
             img_w=w,
             img_h=h,
@@ -700,7 +702,7 @@ def annotate_candidates_image(
         l0, t0, r0, b0 = draw.textbbox((0, 0), tag, font=box_font)
         tw, th = r0 - l0, b0 - t0
         tx = max(4, min(w - tw - 8, int(bu) - tw // 2))
-        ty = max(4, min(h - th - 8, int(bv) - th // 2))
+        ty = max(4, min(h - th - 8, int(bv) - th - 4))
         draw.rectangle([(tx - 4, ty - 3), (tx + tw + 4, ty + th + 4)], fill=(0, 0, 0), outline=(0, 255, 255), width=1)
         draw.text((tx - l0, ty - t0), tag, fill=(0, 255, 255), font=box_font)
 
@@ -818,11 +820,18 @@ def _extract_container_inner_fg(
 
     hx_out = 0.5 * float(box.size_x)
     hy_out = 0.5 * float(box.size_y)
-    hx_in = max(0.015, hx_out - float(wall_margin_m))
-    hy_in = max(0.015, hy_out - float(wall_margin_m))
+    # 透視投影による容器内壁の回り込み（カメラ軸からの距離 × 容器高さ / カメラ高さ）を幾何学的に除外
+    cam_h = max(float(cam_pos[2]) - 0.035, 0.2)
+    box_h = float(getattr(box, "height", 0.04))
+    radial_x = abs(float(box.local_xy[0]) - float(cam_pos[0])) + hx_out
+    radial_y = abs(float(box.local_xy[1]) - float(cam_pos[1])) + hy_out
+    margin_x = max(float(wall_margin_m), 0.006 + min(0.012, radial_x * (box_h / cam_h) * 0.5))
+    margin_y = max(float(wall_margin_m), 0.006 + min(0.012, radial_y * (box_h / cam_h) * 0.5))
+    hx_in = max(0.015, hx_out - margin_x)
+    hy_in = max(0.015, hy_out - margin_y)
     if box.shape == "circle":
         r_out = min(hx_out, hy_out)
-        r_in = max(0.015, r_out - float(wall_margin_m))
+        r_in = max(0.015, r_out - max(margin_x, margin_y))
         r2 = dx * dx + dy * dy
         outer_mask = r2 <= (r_out * r_out)
         inner_mask = r2 <= (r_in * r_in)
@@ -871,7 +880,7 @@ def _extract_container_inner_fg(
         achroma_fg = achroma & (val > 0.16) & (chrom_dist > 0.065) & (sat < floor_s - 0.10)
     else:
         # グレー箱の上の銀色金属部品（輝度差がやや小さめ）も安定検出できるよう閾値を調整
-        achroma_fg = achroma & ((val > 1.15 * floor_v) | (val < 0.55 * floor_v))
+        achroma_fg = achroma & ((val > 1.15 * floor_v) | (val < 0.45 * floor_v))
     fg_full = chroma_fg | achroma_fg
 
     # 内側領域の外接矩形へタイトにトリミングして返す
@@ -879,6 +888,79 @@ def _extract_container_inner_fg(
     r0, r1 = int(ys.min()), int(ys.max()) + 1
     c0, c1 = int(xs.min()), int(xs.max()) + 1
     return patch[r0:r1, c0:c1, :], inner_mask[r0:r1, c0:c1], fg_full[r0:r1, c0:c1], px_per_m, (u0 + c0, v0 + r0)
+
+
+@dataclass(frozen=True)
+class BoxDiffResult:
+    """投入直前と直後の対象箱パッチの純 RGB 画像差分結果（影・壁の固定要素を相殺）。"""
+
+    added_detected: bool
+    changed_px: int
+    changed_ratio: float
+    mean_diff: float
+    added_color: str = "unknown"
+
+
+def compare_box_before_after(
+    rgb_before: torch.Tensor | np.ndarray,
+    rgb_after: torch.Tensor | np.ndarray,
+    box: BoxSpec,
+    *,
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    diff_thresh: float = 24.0,
+    min_changed_px: int = 25,
+    min_changed_ratio: float = 0.015,
+) -> BoxDiffResult:
+    """投入前後の俯瞰 RGB 画像から対象箱内部の差分を計測し、新規物体が入ったかを判定する（実機互換）。
+
+    箱の内壁・落ち影・照明ムラなどの静的要素は前後フレームで同一のため差分 0 に相殺され、
+    グレー箱上の銀色小部品でも空箱誤カウントを起こさずに投入増加を安定検証できる。
+    """
+    before_rgb, before_valid, _, _, _ = _extract_container_inner_fg(
+        rgb_before,
+        box,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+    )
+    after_rgb, after_valid, _, _, _ = _extract_container_inner_fg(
+        rgb_after,
+        box,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+    )
+    if before_rgb.shape != after_rgb.shape or not before_valid.any():
+        return BoxDiffResult(added_detected=False, changed_px=0, changed_ratio=0.0, mean_diff=0.0)
+
+    valid = before_valid & after_valid
+    valid_px = int(valid.sum())
+    if valid_px <= 1:
+        return BoxDiffResult(added_detected=False, changed_px=0, changed_ratio=0.0, mean_diff=0.0)
+
+    diff = np.linalg.norm(after_rgb.astype(np.float32) - before_rgb.astype(np.float32), axis=-1)
+    raw_changed = valid & (diff >= float(diff_thresh))
+    # 1px レンダリングノイズだけ除去し、14mm 小型部品の塊は残す
+    cleaned = _dilate(_erode(raw_changed, 1), 1) & valid
+    changed_px = int(cleaned.sum())
+    changed_ratio = float(changed_px) / float(valid_px)
+    mean_diff = float(diff[cleaned].mean()) if changed_px > 0 else 0.0
+
+    added_color = "unknown"
+    if changed_px > 0:
+        m_rgb = after_rgb[cleaned].reshape(-1, 3).astype(np.float32).mean(axis=0)
+        added_color = classify_rgb_color((float(m_rgb[0]), float(m_rgb[1]), float(m_rgb[2])))
+
+    added = changed_px >= int(min_changed_px) and changed_ratio >= float(min_changed_ratio)
+    return BoxDiffResult(
+        added_detected=added,
+        changed_px=changed_px,
+        changed_ratio=round(changed_ratio, 4),
+        mean_diff=round(mean_diff, 2),
+        added_color=added_color,
+    )
 
 
 def _extract_box_inner_fg(

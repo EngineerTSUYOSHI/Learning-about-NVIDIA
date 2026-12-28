@@ -61,8 +61,8 @@ class RobotSkills:
         self.total_steps = 0
         scenario = getattr(getattr(self.raw_env, "cfg", None), "_scenario", None)
         if scenario is not None and getattr(scenario, "part_piles", None):
-            # 3トレー×25個の部品を重力でトレー内へ自然に落ち着かせる
-            for _ in range(25):
+            # 3トレーの部品群を重力でトレー内へ完全に落ち着かせる（約1.3秒）
+            for _ in range(40):
                 if not self._step_once():
                     break
 

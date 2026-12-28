@@ -628,14 +628,13 @@ def reset_extra_worktable_objects(
 def reset_part_piles(
     env: ManagerBasedRLEnv,
     env_ids: torch.Tensor | None,
-    pile_specs: tuple[
-        tuple[tuple[str, ...], tuple[float, float], float, float, float],
-        ...,
-    ] = (),
+    pile_specs: tuple[tuple, ...] = (),
 ) -> None:
-    """トレー上に部品群（25個等）を多段スパイラル配置して山積み状態へリセットする。
+    """トレー上に部品群（15〜25個等）を初期めり込みゼロの多段グリッドで山積みリセットする。
 
-    各 ``pile_specs`` 要素は ``(entity_names, center_xy, pile_radius, layer_height, base_z)``。
+    各 ``pile_specs`` 要素は ``(entity_names, center_xy, pile_radius, layer_height, base_z[, lay_flat])``。
+    ``lay_flat=True``（ペグ等の細長円柱）では、RL 学習姿勢と同じ横倒し（X軸90度回転）＋層ごとの
+    井桁（3x2 / 2x3）配置で水平・垂直の初期干渉をゼロにし、底面反発による飛び出しを防ぐ。
     """
     if not pile_specs:
         return
@@ -648,37 +647,74 @@ def reset_part_piles(
     h = support_h[ids] if isinstance(support_h, torch.Tensor) else support_h
     zero_vel = torch.zeros((n, 6), device=env.device)
 
-    # 3x3 グリッド（9個/層 × 3層 = 27枠）で初期めり込みゼロの3層山積み配置を生成する
+    # 直立・コンパクト部品用 3x3 グリッド（9個/層 × 3層 = 27枠）
     grid_3x3 = (
         (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0),
         (-1.0,  0.0), (0.0,  0.0), (1.0,  0.0),
         (-1.0,  1.0), (0.0,  1.0), (1.0,  1.0),
     )
+    # 横倒し細長部品（長さ50mm×径16mm）用 3x2 / 2x3 井桁グリッド（6個/層）
+    # 偶数層: yaw≈0（Y方向に長い）-> X3列(間隔4.4cm)×Y2行(間隔7.2cm)
+    grid_flat_even = (
+        (-0.044, -0.036), (0.0, -0.036), (0.044, -0.036),
+        (-0.044,  0.036), (0.0,  0.036), (0.044,  0.036),
+    )
+    # 奇数層: yaw≈90°（X方向に長い）-> X2列(間隔7.2cm)×Y3行(間隔4.4cm)
+    grid_flat_odd = (
+        (-0.036, -0.044), (0.036, -0.044),
+        (-0.036,  0.000), (0.036,  0.000),
+        (-0.036,  0.044), (0.036,  0.044),
+    )
+    inv_sqrt2 = math.sqrt(0.5)
 
-    for entity_names, center_xy, pile_radius, layer_height, base_z in pile_specs:
+    for spec in pile_specs:
+        entity_names, center_xy, pile_radius, layer_height, base_z = spec[:5]
+        lay_flat = bool(spec[5]) if len(spec) >= 6 else False
         for idx, entity_name in enumerate(entity_names):
             if entity_name not in env.scene.keys():  # noqa: SIM118
                 continue
-            layer = idx // 9
-            slot = idx % 9
-            gx, gy = grid_3x3[slot]
-            # 上層ほど中央寄りにして自然な山型にする（各層の間隔を十分確保し初期めり込みを防止）
-            layer_scale = max(0.50, 1.0 - 0.22 * layer)
-            step_xy = pile_radius * layer_scale
-            # 層ごとに少しオフセットして交互に積む
-            layer_shift_x = 0.008 * (layer % 2)
-            layer_shift_y = -0.008 * (layer % 2)
-
             pose = torch.zeros((n, 7), device=env.device)
-            jx = torch.empty(n, device=env.device).uniform_(-0.003, 0.003)
-            jy = torch.empty(n, device=env.device).uniform_(-0.003, 0.003)
-            pose[:, 0] = center_xy[0] + gx * step_xy + layer_shift_x + jx
-            pose[:, 1] = center_xy[1] + gy * step_xy + layer_shift_y + jy
-            pose[:, 2] = base_z + h + layer * layer_height
-            # ランダムなヨー回転（XYZW 順: 0, 0, sin(yaw/2), cos(yaw/2)）
-            half_yaw = torch.empty(n, device=env.device).uniform_(0.0, math.pi)
-            pose[:, 5] = torch.sin(half_yaw)
-            pose[:, 6] = torch.cos(half_yaw)
+            if lay_flat:
+                layer = idx // 6
+                slot = idx % 6
+                odd = (layer % 2) == 1
+                ox, oy = grid_flat_odd[slot] if odd else grid_flat_even[slot]
+                scale = max(0.85, 1.0 - 0.06 * layer)
+                jx = torch.empty(n, device=env.device).uniform_(-0.002, 0.002)
+                jy = torch.empty(n, device=env.device).uniform_(-0.002, 0.002)
+                pose[:, 0] = center_xy[0] + ox * scale + jx
+                pose[:, 1] = center_xy[1] + oy * scale + jy
+                pose[:, 2] = base_z + h + layer * layer_height
+                # 層ごとに 0° / 90° ± 10° のヨー回転 + X軸90°横倒し（XYZW 順: q_z(yaw) * q_x(pi/2)）
+                base_yaw = (0.5 * math.pi) if odd else 0.0
+                yaw = base_yaw + torch.empty(n, device=env.device).uniform_(-0.18, 0.18)
+                half_yaw = 0.5 * yaw
+                c_y = torch.cos(half_yaw)
+                s_y = torch.sin(half_yaw)
+                pose[:, 3] = c_y * inv_sqrt2
+                pose[:, 4] = s_y * inv_sqrt2
+                pose[:, 5] = s_y * inv_sqrt2
+                pose[:, 6] = c_y * inv_sqrt2
+            else:
+                layer = idx // 9
+                slot = idx % 9
+                gx, gy = grid_3x3[slot]
+                # 上層ほど中央寄りにして自然な山型にする（各層の間隔を十分確保し初期めり込みを防止）
+                layer_scale = max(0.50, 1.0 - 0.22 * layer)
+                step_xy = pile_radius * layer_scale
+                # 層ごとに少しオフセットして交互に積む
+                layer_shift_x = 0.008 * (layer % 2)
+                layer_shift_y = -0.008 * (layer % 2)
+
+                jx = torch.empty(n, device=env.device).uniform_(-0.003, 0.003)
+                jy = torch.empty(n, device=env.device).uniform_(-0.003, 0.003)
+                pose[:, 0] = center_xy[0] + gx * step_xy + layer_shift_x + jx
+                pose[:, 1] = center_xy[1] + gy * step_xy + layer_shift_y + jy
+                pose[:, 2] = base_z + h + layer * layer_height
+                # ランダムなヨー回転（XYZW 順: 0, 0, sin(yaw/2), cos(yaw/2)）
+                half_yaw = torch.empty(n, device=env.device).uniform_(0.0, math.pi)
+                pose[:, 5] = torch.sin(half_yaw)
+                pose[:, 6] = torch.cos(half_yaw)
             pose[:, :3] += origins
 
             entity = env.scene[entity_name]

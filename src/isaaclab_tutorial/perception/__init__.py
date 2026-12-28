@@ -1,9 +1,19 @@
 """知覚ドメイン（カメラ幾何・VLMクライアント）。"""
 
 from .camera_geometry import crop_and_annotate_box_image, crop_box_image, get_overhead_camera_params
+from .detector import (
+    DEFAULT_YOLO_WORLD_MODEL,
+    ObjectDetector,
+    RgbTabletopDetector,
+    YoloWorldDetector,
+    create_object_detector,
+    is_ultralytics_available,
+    unproject_pixel_to_local_xy,
+)
 from .table_detector import (
     CHROMATIC_COLOR_NAMES,
     KNOWN_COLOR_NAMES,
+    BoxDiffResult,
     BoxInspection,
     BoxSpec,
     DetectedCandidate,
@@ -11,6 +21,7 @@ from .table_detector import (
     annotate_candidates_image,
     assess_empty_slot_confidence,
     classify_rgb_color,
+    compare_box_before_after,
     count_objects_in_box_from_image,
     describe_candidates,
     detect_tabletop_candidates,
@@ -49,17 +60,25 @@ from .vlm_client import (
 
 __all__ = [
     "BOX_COLOR_LABELS_JA",
+    "BoxDiffResult",
     "BoxInspection",
     "BoxSpec",
     "CHROMATIC_COLOR_NAMES",
+    "DEFAULT_YOLO_WORLD_MODEL",
     "GOAL_COLOR_KEYS",
     "GOAL_PART_KEYS",
     "KNOWN_CATEGORY_KEYS",
     "KNOWN_COLOR_NAMES",
+    "ObjectDetector",
+    "RgbTabletopDetector",
     "TraySpec",
+    "YoloWorldDetector",
     "classify_rgb_color",
+    "compare_box_before_after",
     "count_objects_in_box_from_image",
+    "create_object_detector",
     "describe_candidates",
+    "is_ultralytics_available",
     "parse_color_goal_counts",
     "parse_goal_counts",
     "DetectedCandidate",
@@ -91,4 +110,5 @@ __all__ = [
     "post_vlm_tool_turn",
     "resolve_target_box_color",
     "resolve_vlm_provider",
+    "unproject_pixel_to_local_xy",
 ]

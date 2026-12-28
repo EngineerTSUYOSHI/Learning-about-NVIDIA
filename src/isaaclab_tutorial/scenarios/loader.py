@@ -222,6 +222,7 @@ def _parse_part_pile(raw: dict[str, Any], idx: int, tray_by_id: dict[str, BoxSce
     if color is not None:
         resolve_color_rgb(color)
 
+    rest_z_offset = float(raw["rest_z_offset"]) if raw.get("rest_z_offset") is not None else None
     return PartPileCfg(
         id=pid,
         usd_path=usd_path,
@@ -232,6 +233,8 @@ def _parse_part_pile(raw: dict[str, Any], idx: int, tray_by_id: dict[str, BoxSce
         pile_radius=float(raw.get("pile_radius", 0.055)),
         layer_height=float(raw.get("layer_height", 0.022)),
         grasp_radius=float(raw.get("grasp_radius", 0.015)),
+        rest_z_offset=rest_z_offset,
+        lay_flat=bool(raw.get("lay_flat", False)),
         scale=scale,
         color=color,
     )

@@ -225,18 +225,33 @@ uv run python scripts/vlm_pick_and_place.py \
 ### 2-8. 統一 Function Calling モード（`--tool_calling` / `make vlm-tools`：外部・ローカル共通＆RL あり／なし切替）
 外部 LLM（Gemini / OpenAI 互換）でもローカル LLM（Ollama: `gemma4:26b` 等）でも、**同一のネイティブ Function Calling（`tools` / `functionDeclarations`）ループ**でロボットを制御するモードです（`tools` 非対応モデルでは自動で JSON ツール呼び出しへフォールバック）。
 
-- **`--checkpoint` を指定した場合（RL ハイブリッド）**: 共通ツール（`look_around` / `go_home` / `move_to_pixel` / `move_eef` / `move_eef_delta` / `set_gripper` / `terminate`）に加え、**RL ツール（`rl_pick` / `place_in_box` / `pick_and_place_rl`）**が開放されます。
+- **`--checkpoint` を指定した場合（RL ハイブリッド）**: **YOLO-World 物体検出（`--detector auto|yolo|rgb`）＋初回 VLM プランニング（案 3）＋投入前後箱内画像差分確認＋RL 把持**で動作します。
+  - **YOLO-World 導入（EC2 推奨・VRAM 消費 0 MB の CPU 推論が既定）**:
+    ```bash
+    uv pip install ultralytics   # または uv sync --extra detector
+    ```
+    導入後は `--detector auto`（既定）で自動的に `yolov8s-worldv2.pt`（CPU 実行・0.2〜0.3 秒/回）が使われます。未導入時は純 RGB 検出へ自動フォールバックします（`--detector yolo` で強制、`--detector rgb` で純 RGB 明示、`--detector_device cuda` で GPU 推論）。
+  - **初回 VLM プランニング（既定）**: 開始時に 1 回 VLM で指示解釈・箱決定・不可能指示の拒否を行い、目標数が確定した後は検出器＋投入前後箱差分で自律実行します（毎ターン VLM を呼ぶ旧動作へ戻す場合は `--vlm_every_turn` を指定）。
 - **`--checkpoint` を省略した場合（Pure LLM / RL なし）**: RL ツールを除いた共通ツールのみで動作します。
-- **色・個数の独立管理＆把持後視覚確認（実機想定）**: 指示開始時に色/部品別の目標個数と実行可否を検証（意味不明・不可能指示は即再入力）し、把持直後に手首＋俯瞰カメラを VLM で視覚確認して誤把持なら箱に入れず机へ戻します。
 - **モック自動切替なし＆上限時の継続判断**: `--mock_vlm` 明示時以外はモックへ自動切替せず、リトライ/ターン上限や VLM エラー時は `[c]継続 / [r]盤面そのまま再指示 / [n]リセット / [q]終了` を対話選択できます。
-- **終了判定**: VLM が目標達成または実行不可と判断したタイミングで `terminate(status="done" | "rejected", reason=...)` を呼び出して終了します。
+- **終了判定**: 目標数をすべて投入した時点、または VLM が実行不可と判断したタイミングで終了します。
 
 ```bash
 # 1. ローカル Ollama (gemma4:26b) + RL ハイブリッド（9ボール1空箱デモ）
 make vlm-tools SCENARIO=nine_color_balls VLM_MODEL=gemma4:26b
 
-# 2. ローカル Ollama (gemma4:26b) + RL ハイブリッド（3トレー部品山積みデモ）
+# 2. ローカル Ollama (gemma4:26b) + RL ハイブリッド（3トレー部品山積みデモ・YOLO-World 自動使用）
 make vlm-tools-kitting VLM_MODEL=gemma4:26b
+
+# 2-b. YOLO-World を明示指定して部品山積みデモを実行する例
+uv run python scripts/vlm_pick_and_place.py \
+  --scenario parts_kitting \
+  --checkpoint models/model_latest.pt \
+  --tool_calling \
+  --detector yolo --detector_device cpu \
+  --vlm_provider ollama --vlm_model gemma4:26b \
+  --visualizer newton \
+  presets=newton_mjwarp,newton_renderer
 
 # 3. Gemini API + RL ハイブリッド（ネイティブ functionDeclarations 使用）
 uv run python scripts/vlm_pick_and_place.py \

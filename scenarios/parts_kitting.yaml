@@ -56,8 +56,9 @@ part_piles:
     count: 15
     tray_id: tray_bolt
     pile_radius: 0.046
-    layer_height: 0.038
+    layer_height: 0.040
     grasp_radius: 0.015
+    rest_z_offset: 0.019
 
   - id: nut
     label_ja: ナット
@@ -67,6 +68,7 @@ part_piles:
     pile_radius: 0.046
     layer_height: 0.018
     grasp_radius: 0.014
+    rest_z_offset: 0.008
 
   - id: peg
     label_ja: ペグ
@@ -74,6 +76,8 @@ part_piles:
     count: 15
     tray_id: tray_peg
     pile_radius: 0.042
-    layer_height: 0.052
+    layer_height: 0.020
     grasp_radius: 0.014
+    rest_z_offset: 0.009
+    lay_flat: true
     scale: [2.0, 2.0, 1.0]

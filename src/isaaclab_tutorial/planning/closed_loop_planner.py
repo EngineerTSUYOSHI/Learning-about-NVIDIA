@@ -25,21 +25,24 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from isaaclab_tutorial.perception import (
+    DEFAULT_YOLO_WORLD_MODEL,
     KNOWN_CATEGORY_KEYS,
     KNOWN_COLOR_NAMES,
     SLOT_OFFSETS,
     SLOT_OFFSETS_BY_SHAPE,
     BoxSpec,
     DetectedCandidate,
+    ObjectDetector,
     TraySpec,
     annotate_candidates_image,
     ask_vlm_recheck_empty_slot,
     ask_vlm_som_step,
     assess_empty_slot_confidence,
+    compare_box_before_after,
     count_objects_in_box_from_image,
+    create_object_detector,
     crop_box_image,
     describe_candidates,
-    detect_tabletop_candidates,
     find_empty_slot_from_image,
     get_overhead_camera_params,
     parse_goal_counts,
@@ -65,7 +68,7 @@ class PlannerResult:
 
 
 class SimpleRobotAgent:
-    """Set-of-Mark（番号選択）＋ 1 ターン 1 VLM 呼び出しの統一ロボットエージェント。"""
+    """YOLO-World 検出＋初回 VLM プランニング（案 2 + 案 3）＋投入前後箱差分の実機互換エージェント。"""
 
     def __init__(
         self,
@@ -88,6 +91,10 @@ class SimpleRobotAgent:
         on_limit_reached: Callable[[dict[str, Any]], str] | None = None,
         on_slot_uncertain: Callable[[dict[str, Any]], dict[str, Any] | str | None] | None = None,
         debug_image_path: str | None = None,
+        detector: ObjectDetector | str = "auto",
+        detector_model: str = DEFAULT_YOLO_WORLD_MODEL,
+        detector_device: str = "cpu",
+        plan_once: bool = True,
     ) -> None:
         self.skills = skills
         self.vlm_url = vlm_url
@@ -106,6 +113,12 @@ class SimpleRobotAgent:
         self._explicit_tray_specs = list(tray_specs) if tray_specs is not None else None
         self.on_limit_reached = on_limit_reached
         self.on_slot_uncertain = on_slot_uncertain
+        self.plan_once = bool(plan_once)
+        self.detector: ObjectDetector = create_object_detector(
+            detector,
+            model_path=detector_model,
+            device=detector_device,
+        )
         if debug_image_path is None:
             debug_image_path = os.environ.get("SO101_VLM_DEBUG_IMAGE", DEFAULT_DEBUG_IMAGE_PATH)
         self.debug_image_path = debug_image_path if str(debug_image_path).strip().lower() not in ("", "0", "none", "off") else None
@@ -245,13 +258,46 @@ class SimpleRobotAgent:
 
     @staticmethod
     def _progress_text(goal_counts: dict[str, int], placed_by_color: dict[str, int], remaining: dict[str, int], completed: int) -> str:
+        placed_str = str(placed_by_color) if placed_by_color else "none (0 so far)"
         if goal_counts:
             still = remaining if remaining else "nothing"
             return (
-                f"requested total per color={goal_counts}; already placed (colors measured by camera)={placed_by_color}; "
+                f"requested total={goal_counts}; already placed (verified by camera)={placed_str}; "
                 f"STILL NEEDED={still}"
             )
-        return f"already placed (colors measured by camera)={placed_by_color}; total placed={completed}"
+        return f"already placed (verified by camera)={placed_str}; total placed={completed}"
+
+    @staticmethod
+    def _pick_next_planned_candidate(
+        candidates: list[DetectedCandidate],
+        remaining: dict[str, int],
+        target_box_id: str,
+        trays: list[TraySpec],
+    ) -> dict[str, object] | None:
+        """確立済みプラン（案 3）に基づき、VLM を再呼び出しせずに次の最適な該当候補を決定論的に選ぶ。"""
+        if not remaining:
+            return None
+        tray_map = {t.tray_id: t for t in trays}
+        for cat in remaining:
+            pool = [c for c in candidates if c.effective_category == cat]
+            if not pool:
+                continue
+
+            def _sort_key(c: DetectedCandidate) -> tuple[bool, float, int]:
+                tr = tray_map.get(c.tray_id) if c.tray_id else None
+                dist = math.hypot(c.local_xy[0] - tr.local_xy[0], c.local_xy[1] - tr.local_xy[1]) if tr else 0.0
+                return (c.recently_failed, dist - 0.05 * float(c.confidence), c.item_id)
+
+            chosen = min(pool, key=_sort_key)
+            return {
+                "action": "pick_and_place",
+                "item_id": chosen.item_id,
+                "box_id": target_box_id,
+                "target_color": cat,
+                "goal_counts": {},
+                "reason": f"確立済みプラン実行({chosen.source}): {cat} [{chosen.item_id}] -> {target_box_id}",
+            }
+        return None
 
     def _mock_decide(
         self,
@@ -500,6 +546,8 @@ class SimpleRobotAgent:
         need_clear_view = True
         cached_rgb = None
         last_box_id: str | None = None
+        plan_established = False
+        planned_box_id: str | None = None
 
         # カテゴリ別（色または部品種別）の目標数と投入済み数
         goal_counts: dict[str, int] = parse_goal_counts(instruction, available_categories=available_categories)
@@ -550,12 +598,16 @@ class SimpleRobotAgent:
                 turn += 1
                 rgb = self.skills.observe()
 
-            # 1. 純 RGB 画像（＋固定トレーキャリブ）から箱外の候補物体を検出し [1][2][3]... 番号付け（Sim 真値座標ゼロ）
-            candidates = detect_tabletop_candidates(
+            remaining = self._remaining_needed(goal_counts, placed_by_color)
+            target_cats_hint = tuple(remaining.keys()) if remaining else available_categories
+
+            # 1. ObjectDetector（YOLO-World / 純 RGB フォールバック）で箱外の候補物体を検出（Sim 真値座標ゼロ）
+            candidates = self.detector.detect(
                 rgb,
                 boxes=boxes,
                 trays=trays,
                 default_category=default_part_cat,
+                target_categories=target_cats_hint,
                 cam_pos=cam_pos,
                 focal_length=focal_length,
                 horizontal_aperture=horizontal_aperture,
@@ -581,17 +633,38 @@ class SimpleRobotAgent:
             failed_ids = [c.item_id for c in candidates if c.recently_failed]
             cand_desc = describe_candidates(candidates)
             print(
-                f"[RGB検出] turn={turn} 候補 {len(candidates)}個: "
+                f"[検出:{self.detector.name}] turn={turn} 候補 {len(candidates)}個: "
                 + ", ".join(
                     f"[{c.item_id}]={c.effective_category}@({c.local_xy[0]:.2f},{c.local_xy[1]:.2f})" for c in candidates
                 )
             )
 
-            remaining = self._remaining_needed(goal_counts, placed_by_color)
+            # 2. 行動決定:
+            #    - 案 3 (plan_once=True): 初回 VLM で指示解釈・箱決定が完了した後は、検出器で該当候補が
+            #      見えている限り VLM を再呼び出しせずに自律実行（異常・未検出時のみ VLM へ相談）
+            #    - plan_once=False: 従来の毎ターン VLM SoM 選択
+            planned_decision = (
+                self._pick_next_planned_candidate(candidates, remaining, planned_box_id, trays)
+                if (self.plan_once and plan_established and not self.mock_vlm and planned_box_id in box_map and remaining)
+                else None
+            )
 
-            # 2. VLM へ番号付き俯瞰画像＋箱拡大画像＋候補一覧＋進捗を 1 回だけ送って次の行動を決定
             if self.mock_vlm:
                 decision = self._mock_decide(candidates, boxes, completed, remaining)
+            elif planned_decision is not None:
+                decision = planned_decision
+                if self.debug_image_path:
+                    annotated_pil = annotate_candidates_image(
+                        rgb,
+                        candidates,
+                        boxes=boxes,
+                        trays=trays,
+                        failed_xy=failed_xy,
+                        cam_pos=cam_pos,
+                        focal_length=focal_length,
+                        horizontal_aperture=horizontal_aperture,
+                    )
+                    self._save_debug_image(annotated_pil)
             else:
                 annotated_pil = annotate_candidates_image(
                     rgb,
@@ -604,23 +677,28 @@ class SimpleRobotAgent:
                     horizontal_aperture=horizontal_aperture,
                 )
                 self._save_debug_image(annotated_pil)
-                box_crops = [
-                    (
-                        b.box_id,
-                        crop_box_image(
-                            rgb,
-                            box_local_xy=b.local_xy,
-                            cam_pos=cam_pos,
-                            focal_length=focal_length,
-                            horizontal_aperture=horizontal_aperture,
-                            box_shape=b.shape,
-                            box_size_x=b.size_x,
-                            box_size_y=b.size_y,
-                            box_height=b.height,
-                        ),
-                    )
-                    for b in boxes
-                ]
+                # 案 3 (plan_once=True): 箱内確認はカメラ前後差分で行うため、VLM へ空箱拡大画像を送って影誤認を誘発しない
+                box_crops = (
+                    []
+                    if self.plan_once
+                    else [
+                        (
+                            b.box_id,
+                            crop_box_image(
+                                rgb,
+                                box_local_xy=b.local_xy,
+                                cam_pos=cam_pos,
+                                focal_length=focal_length,
+                                horizontal_aperture=horizontal_aperture,
+                                box_shape=b.shape,
+                                box_size_x=b.size_x,
+                                box_size_y=b.size_y,
+                                box_height=b.height,
+                            ),
+                        )
+                        for b in boxes
+                    ]
+                )
                 try:
                     som_kwargs: dict[str, Any] = {
                         "instruction": instruction,
@@ -692,7 +770,7 @@ class SimpleRobotAgent:
                 )
                 continue
 
-            # 3. 早期終了ガード（純 RGB＋トレーキャリブ）: 必要な色／部品が残っていて、該当候補が見えているなら終了させない
+            # 3. 早期終了ガード（検出器＋トレーキャリブ）: 必要な色／部品が残っていて、該当候補が見えているなら終了させない
             if action in ("done", "rejected"):
                 matching = {
                     c: [cand.item_id for cand in candidates if cand.effective_category == c] for c in remaining
@@ -737,6 +815,10 @@ class SimpleRobotAgent:
             # 4. pick_and_place(item_id, box_id) 実行前のカテゴリガード（色・部品種別両対応）
             item_id = int(decision["item_id"])  # type: ignore[arg-type]
             box_id = str(decision["box_id"])
+            if box_id in box_map:
+                planned_box_id = box_id
+                if goal_counts:
+                    plan_established = True
             cand = cand_by_id[item_id]
             cand_cat = cand.effective_category
 
@@ -907,6 +989,14 @@ class SimpleRobotAgent:
                 focal_length=focal_length,
                 horizontal_aperture=horizontal_aperture,
             )
+            box_diff = compare_box_before_after(
+                rgb,
+                rgb_after,
+                target_box_spec,
+                cam_pos=cam_pos,
+                focal_length=focal_length,
+                horizontal_aperture=horizontal_aperture,
+            )
             is_blank = self._is_blank_frame(rgb) and self._is_blank_frame(rgb_after)
             total_increased = after_box.total_count > before_box.total_count
             color_increased = (
@@ -914,7 +1004,7 @@ class SimpleRobotAgent:
                 and after_box.counts_by_color.get(cand.color_name, 0) > before_box.counts_by_color.get(cand.color_name, 0)
             )
             occ_increased = bool(trays) and ((after_box.occupancy_ratio - before_box.occupancy_ratio) >= 0.025)
-            placement_confirmed = is_blank or total_increased or color_increased or occ_increased
+            placement_confirmed = is_blank or box_diff.added_detected or total_increased or color_increased or occ_increased
             history.append(
                 {
                     "turn": turn,
@@ -926,6 +1016,9 @@ class SimpleRobotAgent:
                         "after_occ": after_box.occupancy_ratio,
                         "before_by_color": dict(before_box.counts_by_color),
                         "after_by_color": dict(after_box.counts_by_color),
+                        "diff_px": box_diff.changed_px,
+                        "diff_ratio": box_diff.changed_ratio,
+                        "diff_added": box_diff.added_detected,
                         "confirmed": placement_confirmed,
                     },
                 }
@@ -933,18 +1026,19 @@ class SimpleRobotAgent:
             if not placement_confirmed:
                 retries += 1
                 print(
-                    f"[Agent 箱内確認NG {retries}/{retry_budget}] box={box_id} の個数が増えていません "
+                    f"[Agent 箱内確認NG {retries}/{retry_budget}] box={box_id} の増加が確認できません "
                     f"(before={before_box.total_count} occ={before_box.occupancy_ratio:.1%} -> "
-                    f"after={after_box.total_count} occ={after_box.occupancy_ratio:.1%}) -> 進捗加算せずリトライ"
+                    f"after={after_box.total_count} occ={after_box.occupancy_ratio:.1%}, "
+                    f"diff={box_diff.changed_px}px/{box_diff.changed_ratio:.1%}) -> 進捗加算せずリトライ"
                 )
                 turn_logs.append(
                     f"pick_and_place(item_id={item_id}, box_id='{box_id}') -> NOT IN BOX "
-                    f"(before={before_box.total_count}, after={after_box.total_count})"
+                    f"(before={before_box.total_count}, after={after_box.total_count}, diff_px={box_diff.changed_px})"
                 )
                 last_feedback = (
                     f"Placed item [{item_id}] ({cand_cat}) into '{box_id}', but overhead camera did NOT confirm "
-                    f"an increase inside the box (before={before_box.total_count}, after={after_box.total_count}). "
-                    "Progress was NOT incremented; re-observe and pick again."
+                    f"an increase inside the box (before={before_box.total_count}, after={after_box.total_count}, "
+                    f"diff_px={box_diff.changed_px}). Progress was NOT incremented; re-observe and pick again."
                 )
                 if retries > retry_budget:
                     choice = self._ask_limit_action(
@@ -976,7 +1070,8 @@ class SimpleRobotAgent:
             remaining = self._remaining_needed(goal_counts, placed_by_color)
             print(
                 f"[Agent 箱内確認OK] box={box_id}: {before_box.total_count}->{after_box.total_count} "
-                f"(occ={before_box.occupancy_ratio:.1%}->{after_box.occupancy_ratio:.1%}, 色別={after_box.counts_by_color})"
+                f"(occ={before_box.occupancy_ratio:.1%}->{after_box.occupancy_ratio:.1%}, "
+                f"diff={box_diff.changed_px}px/{box_diff.changed_ratio:.1%}, 色別={after_box.counts_by_color})"
             )
             turn_logs.append(
                 f"pick_and_place(item_id={item_id}, item={cand_cat}, box_id='{box_id}') -> PLACED CONFIRMED "
