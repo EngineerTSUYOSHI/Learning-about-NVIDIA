@@ -1151,3 +1151,33 @@ def test_agent_parts_kitting_category_guard_and_gray_box_verify():
     assert res.placed_by_color == {"nut": 2, "bolt": 1}
     assert sorted(skills.picked_trays) == ["bolt", "nut", "nut"]
     assert "peg" not in skills.picked_trays
+
+
+def test_agent_limit_choice_reset_returns_reset_status():
+    """リトライ上限到達時にユーザが 'reset' を選んだ場合、自動終了(failed)せず status='reset' を返すこと。"""
+    box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
+    frame = _make_synthetic_table_rgb([(0.24, 0.10, (220, 40, 40))], boxes=[box])
+    skills = _FakeSkills(
+        box_names=("box",),
+        rgb_frames=[frame, frame],
+        pick_outcomes=[
+            SkillStatus(ok=False, reason="grasp_timeout"),
+            SkillStatus(ok=False, reason="grasp_timeout"),
+        ],
+        forbid_sim_truth=True,
+    )
+    agent = SimpleRobotAgent(
+        skills,
+        mock_vlm=False,
+        max_retries=1,
+        box_specs=[box],
+        debug_image_path="",
+        on_limit_reached=lambda _info: "reset",
+    )  # type: ignore[arg-type]
+    with patch(
+        "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
+        return_value={"action": "pick_and_place", "item_id": 1, "box_id": "box", "target_color": "red", "reason": "赤"},
+    ):
+        res = agent.run_instruction("赤いボールを1個箱に入れて")
+    assert res.status == "reset"
+    assert res.retries == 2

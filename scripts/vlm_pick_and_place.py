@@ -446,9 +446,6 @@ def main(argv: list[str] | None = None) -> int:
                         return {"action": "slot", "slot_key": resolved}
                     print(f"{slot_hint} / a / r / q のいずれかを入力してください。")
 
-            limit_cb = None if args.instruction else _on_limit_reached_prompt
-            slot_cb = None if args.instruction else _on_slot_uncertain_prompt
-
             # 1. Pure LLM モード（RL モデルなし：直接 EEF / グリッパー制御）
             if args.pure_llm or (args.tool_calling and not args.checkpoint):
                 from isaaclab_tutorial.planning import PureLLMToolAgent, RobotSkills
@@ -461,16 +458,18 @@ def main(argv: list[str] | None = None) -> int:
                     vlm_provider=args.vlm_provider,
                     mock_vlm=args.mock_vlm,
                     max_turns=args.max_llm_turns,
-                    on_limit_reached=limit_cb,
+                    on_limit_reached=_on_limit_reached_prompt,
                 )
                 for ep in range(args.episodes):
                     skills.reset_episode()
                     _render_initial_frames(raw_env, num_frames=5)
                     if not raw_env.sim.is_running():
                         break
+                    pending_instruction = args.instruction
                     while True:
-                        if args.instruction:
-                            instruction = args.instruction
+                        if pending_instruction:
+                            instruction = pending_instruction
+                            pending_instruction = None
                         else:
                             user_in = _prompt_while_rendering(
                                 raw_env,
@@ -493,7 +492,12 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         if result.status == "stopped":
                             return 0
-                        if result.status in ("rejected", "reprompt", "vlm_error") and not args.instruction:
+                        if result.status == "reset":
+                            print("[盤面リセット] 盤面を初期化して次の指示入力へ戻ります。")
+                            skills.reset_episode()
+                            _render_initial_frames(raw_env, num_frames=5)
+                            continue
+                        if result.status in ("rejected", "reprompt", "vlm_error"):
                             print(f"[再指示のお願い] {result.reason}")
                             continue
                         if not _hold_and_render_after_finish(raw_env, args.hold_after_finish, skills=skills):
@@ -515,17 +519,19 @@ def main(argv: list[str] | None = None) -> int:
                     max_retries=args.max_retries,
                     max_turns=args.max_llm_turns,
                     simulate_drop_once=args.simulate_drop,
-                    on_limit_reached=limit_cb,
-                    on_slot_uncertain=slot_cb,
+                    on_limit_reached=_on_limit_reached_prompt,
+                    on_slot_uncertain=_on_slot_uncertain_prompt,
                 )
                 for ep in range(args.episodes):
                     skills.reset_episode()
                     _render_initial_frames(raw_env, num_frames=5)
                     if not raw_env.sim.is_running():
                         break
+                    pending_instruction = args.instruction
                     while True:
-                        if args.instruction:
-                            instruction = args.instruction
+                        if pending_instruction:
+                            instruction = pending_instruction
+                            pending_instruction = None
                         else:
                             user_in = _prompt_while_rendering(
                                 raw_env,
@@ -552,7 +558,12 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         if result.status == "stopped":
                             return 0
-                        if result.status in ("rejected", "reprompt", "vlm_error") and not args.instruction:
+                        if result.status == "reset":
+                            print("[盤面リセット] 盤面を初期化して次の指示入力へ戻ります。")
+                            skills.reset_episode()
+                            _render_initial_frames(raw_env, num_frames=5)
+                            continue
+                        if result.status in ("rejected", "reprompt", "vlm_error"):
                             print(f"[再指示のお願い] {result.reason}")
                             continue
                         if not _hold_and_render_after_finish(raw_env, args.hold_after_finish, skills=skills):

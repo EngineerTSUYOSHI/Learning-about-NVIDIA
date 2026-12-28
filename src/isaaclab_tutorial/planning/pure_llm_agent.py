@@ -411,6 +411,8 @@ class PureLLMToolAgent:
                     turn_budget += max(4, self.max_turns // 2)
                 elif choice == "reprompt":
                     return PureLLMAgentResult("reprompt", msg, turn, total_tool_calls, 0, history)
+                elif choice == "reset":
+                    return PureLLMAgentResult("reset", msg, turn, total_tool_calls, 0, history)
                 elif choice == "quit":
                     return PureLLMAgentResult("stopped", "ユーザー終了", turn, total_tool_calls, 0, history)
                 else:
@@ -469,6 +471,8 @@ class PureLLMToolAgent:
                             continue
                         if choice == "reprompt":
                             return PureLLMAgentResult("reprompt", msg, turn, total_tool_calls, 0, history)
+                        if choice == "reset":
+                            return PureLLMAgentResult("reset", msg, turn, total_tool_calls, 0, history)
                         if choice == "quit":
                             return PureLLMAgentResult("stopped", "ユーザー終了", turn, total_tool_calls, 0, history)
                         return PureLLMAgentResult("vlm_error", msg, turn, total_tool_calls, 0, history)

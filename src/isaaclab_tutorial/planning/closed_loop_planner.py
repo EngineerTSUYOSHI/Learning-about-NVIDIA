@@ -529,6 +529,8 @@ class SimpleRobotAgent:
                     turn_budget += max(4, self.max_turns // 2)
                 elif choice == "reprompt":
                     return _result("reprompt", msg)
+                elif choice == "reset":
+                    return _result("reset", msg)
                 elif choice == "quit":
                     return _result("stopped", "ユーザー終了")
                 else:
@@ -659,6 +661,8 @@ class SimpleRobotAgent:
                             continue
                         if choice == "reprompt":
                             return _result("reprompt", msg)
+                        if choice == "reset":
+                            return _result("reset", msg)
                         if choice == "quit":
                             return _result("stopped", "ユーザー終了")
                         return _result("vlm_error", msg)
@@ -802,6 +806,8 @@ class SimpleRobotAgent:
                         continue
                     if choice == "reprompt":
                         return _result("reprompt", f"リトライ上限到達 ({pick_res.reason})")
+                    if choice == "reset":
+                        return _result("reset", f"リトライ上限到達 ({pick_res.reason})")
                     if choice == "quit":
                         return _result("stopped", "ユーザー終了")
                     return _result("failed", f"リトライ上限超過 ({pick_res.reason})")
@@ -874,6 +880,8 @@ class SimpleRobotAgent:
                         continue
                     if choice == "reprompt":
                         return _result("reprompt", f"リトライ上限到達 ({place_res.reason})")
+                    if choice == "reset":
+                        return _result("reset", f"リトライ上限到達 ({place_res.reason})")
                     if choice == "quit":
                         return _result("stopped", "ユーザー終了")
                     return _result("failed", f"リトライ上限超過 ({place_res.reason})")
@@ -952,6 +960,8 @@ class SimpleRobotAgent:
                         continue
                     if choice == "reprompt":
                         return _result("reprompt", "リトライ上限到達 (箱内個数増加未確認)")
+                    if choice == "reset":
+                        return _result("reset", "リトライ上限到達 (箱内個数増加未確認)")
                     if choice == "quit":
                         return _result("stopped", "ユーザー終了")
                     return _result("failed", "リトライ上限超過 (箱内個数増加未確認)")
