@@ -833,6 +833,115 @@ def ask_local_vlm_empty_slot(
     return parse_empty_slot_response(content, box_shape=box_shape)
 
 
+def parse_empty_slot_recheck_response(
+    content: str,
+    *,
+    box_shape: str = "square",
+) -> dict[str, str]:
+    """VLM の空きスロット再確認応答をパースし、``slot``（スロットキー / ``none`` / ``uncertain``）・``confidence``・``reason`` を返す。"""
+    valid_slots = ("1", "2", "3", "4") if box_shape == "rectangle" else ("top_left", "top_right", "bottom_left", "bottom_right")
+    short_map = {"tl": "top_left", "tr": "top_right", "bl": "bottom_left", "br": "bottom_right"}
+
+    data: dict[str, object] | None = None
+    m_json = re.search(r"\{.*\}", content, re.DOTALL)
+    if m_json:
+        try:
+            parsed = json.loads(m_json.group(0))
+            if isinstance(parsed, dict):
+                data = parsed
+        except (json.JSONDecodeError, ValueError):
+            data = None
+
+    reason = str((data or {}).get("reason") or "").strip()
+    raw_conf = str((data or {}).get("confidence") or "high").strip().lower()
+    confidence = "low" if raw_conf in ("low", "uncertain", "unsure", "false", "0") else "high"
+
+    raw_slot_obj = (data or {}).get("empty_slot") if data is not None else None
+    if raw_slot_obj is not None:
+        raw_slot = str(raw_slot_obj).strip().lower()
+        if raw_slot in ("none", "full", "no_empty", "なし", "満杯"):
+            return {"slot": "none", "confidence": confidence, "reason": reason or "空きスロットなし"}
+        if raw_slot in ("uncertain", "unknown", "unsure", "null", "", "不明"):
+            return {"slot": "uncertain", "confidence": "low", "reason": reason or "判断不能"}
+        if raw_slot in short_map and box_shape != "rectangle":
+            return {"slot": short_map[raw_slot], "confidence": confidence, "reason": reason}
+        if raw_slot in valid_slots:
+            return {"slot": raw_slot, "confidence": confidence, "reason": reason}
+
+    # JSON に収まらないテキスト応答へのフォールバック
+    low = content.lower()
+    if any(tok in low for tok in ('"none"', "no empty", "all full", "満杯", "空きなし")):
+        return {"slot": "none", "confidence": confidence, "reason": reason or "空きスロットなし"}
+    if any(tok in low for tok in ('"uncertain"', "cannot tell", "判断不能", "分からない")):
+        return {"slot": "uncertain", "confidence": "low", "reason": reason or "判断不能"}
+    try:
+        slot_key = parse_empty_slot_response(content, box_shape=box_shape)
+        return {"slot": slot_key, "confidence": confidence, "reason": reason}
+    except ValueError:
+        return {"slot": "uncertain", "confidence": "low", "reason": f"応答を解釈できませんでした: {content!r}"}
+
+
+def ask_vlm_recheck_empty_slot(
+    rgb_tensor: torch.Tensor,
+    box_local_xy: tuple[float, float] = (0.33, -0.10),
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    vlm_url: str = DEFAULT_OLLAMA_URL,
+    vlm_model: str = "gemma4:12b",
+    vlm_provider: str | None = None,
+    box_shape: str = "square",
+    box_size_x: float = BOX_SIZE,
+    box_size_y: float = BOX_SIZE,
+    box_height: float = BOX_HEIGHT,
+    box_color_key: str | None = None,
+    rgb_occupancy: dict[str, float] | None = None,
+) -> dict[str, str]:
+    """注釈付き箱拡大画像を VLM へ送り、0〜4 個の任意状態で空きスロットを再確認する。
+
+    Returns:
+        ``{"slot": "<slot_key>|none|uncertain", "confidence": "high|low", "reason": "<str>"}``
+    """
+    pil_img = crop_and_annotate_box_image(
+        rgb_tensor,
+        box_local_xy=box_local_xy,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+        box_shape=box_shape,
+        box_size_x=box_size_x,
+        box_size_y=box_size_y,
+        box_height=box_height,
+    )
+    img_b64 = _pil_to_png_b64(pil_img)
+
+    box_label, _ = BOX_COLOR_LABELS_JA.get(box_color_key or "", ("箱", "物体"))
+    occ_note = f"\n参考（RGB画像計測の占有率）: {rgb_occupancy}" if rgb_occupancy else ""
+    if box_shape == "rectangle":
+        prompt = (
+            f"画像は縦長の{box_label}を真上から拡大し、黄色い横線で上から順に 1, 2, 3, 4 の4つの区画に区切ったものです。"
+            f"{occ_note}\n"
+            "現在この箱には0〜4個の物体が入っています。新たに1個置ける【空いている区画】が明確にあれば1つ選んでください。\n"
+            "全区画が埋まっているなら \"none\"、影や重なりで判断できないなら \"uncertain\" を返してください。\n"
+            "JSONのみで答えてください:\n"
+            '{"empty_slot": "1" | "2" | "3" | "4" | "none" | "uncertain", "confidence": "high" | "low", "reason": "<短い日本語>"}'
+        )
+    else:
+        shape_desc = f"丸い{box_label}" if box_shape == "circle" else box_label
+        prompt = (
+            f"画像は{shape_desc}を真上から拡大し、黄色い十字線で4つの区画に区切ったものです。\n"
+            f"左上=TL(top_left)、右上=TR(top_right)、左下=BL(bottom_left)、右下=BR(bottom_right)です。{occ_note}\n"
+            "現在この箱には0〜4個の物体が入っています。新たに1個置ける【空いている区画】が明確にあれば1つ選んでください。\n"
+            "全区画が埋まっているなら \"none\"、影や重なりで判断できないなら \"uncertain\" を返してください。\n"
+            "JSONのみで答えてください:\n"
+            '{"empty_slot": "top_left" | "top_right" | "bottom_left" | "bottom_right" | "none" | "uncertain", '
+            '"confidence": "high" | "low", "reason": "<短い日本語>"}'
+        )
+    content = post_vlm_chat(prompt, img_b64, vlm_url=vlm_url, vlm_model=vlm_model, vlm_provider=vlm_provider, timeout=90)
+    print(f"[VLM 空きスロット再確認応答] {content}")
+    return parse_empty_slot_recheck_response(content, box_shape=box_shape)
+
+
 def parse_plan_step_response(
     content: str,
     available_box_ids: list[str],

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -286,6 +287,40 @@ class RobotSkills:
             if float((q_now - home_q).abs().amax().item()) < 0.06:
                 break
         return SkillStatus(ok=True, reason="at_home", steps=steps)
+
+    def settle(self, steps: int = 12) -> SkillStatus:
+        """直前の動作後（リリース後など）に物体が静止するまで現在フェーズのまま数ステップ進める。"""
+        done_steps = 0
+        for _ in range(max(0, int(steps))):
+            if not self._step_once():
+                return SkillStatus(ok=False, reason="sim_stopped", steps=done_steps)
+            done_steps += 1
+        return SkillStatus(ok=True, reason="settled", steps=done_steps)
+
+    def hold_and_render(self, duration_s: float = 3.0, *, control_hz: float = 30.0) -> SkillStatus:
+        """終了後の最終盤面をホーム姿勢のまま ``duration_s`` 秒間（既定 3 秒）実時間ペースで描画・録画保持する。"""
+        if duration_s <= 0.0:
+            return SkillStatus(ok=True, reason="held_0s", steps=0)
+        ensure_vlm_state(self.raw_env)
+        self.raw_env._so101_vlm_phase[:] = -1
+        hz = max(1.0, float(control_hz))
+        dt = 1.0 / hz
+        n_steps = max(1, int(round(float(duration_s) * hz)))
+        steps = 0
+        t_start = time.monotonic()
+        for i in range(n_steps):
+            if not self._step_once():
+                return SkillStatus(ok=False, reason="sim_stopped", steps=steps)
+            try:
+                self.raw_env.sim.render()
+            except Exception:
+                pass
+            steps += 1
+            target_t = t_start + (i + 1) * dt
+            sleep_s = target_t - time.monotonic()
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+        return SkillStatus(ok=True, reason="held_after_finish", steps=steps)
 
     def observe(self) -> torch.Tensor:
         """全体俯瞰カメラを更新・描画して最新 RGB テンソル ``(1, H, W, 3)`` を返す。"""

@@ -178,6 +178,12 @@ class _FakeSkills:
     def set_gripper(self, open_gripper: bool, **kwargs) -> SkillStatus:
         return SkillStatus(ok=True, reason="gripper_set", steps=10)
 
+    def release_at_table(self, drop_xy: tuple[float, float] | None = None) -> SkillStatus:
+        if not hasattr(self, "release_calls"):
+            self.release_calls = []
+        self.release_calls.append(drop_xy)
+        return SkillStatus(ok=True, reason="released_at_table", steps=10)
+
     def list_remaining_objects_outside_boxes(self) -> list[tuple[str, tuple[float, float]]]:
         if self._forbid_sim_truth:
             raise AssertionError("Sim 真値 API list_remaining_objects_outside_boxes は実機互換パスから呼んではいけません")
@@ -329,8 +335,13 @@ def test_simple_robot_agent_real_robot_compatible_zero_sim_truth():
     frame1 = _make_synthetic_table_rgb([(0.22, 0.14, (220, 40, 40)), (0.28, 0.06, (40, 80, 230))], boxes=[box])
     # 1個目（青）投入後: 青は箱の左上スロットに入り、机上は赤のみ
     frame2 = _make_synthetic_table_rgb([(0.22, 0.14, (220, 40, 40)), (0.35 + 0.027, -0.15 + 0.027, (40, 80, 230))], boxes=[box])
+    # 2個目（赤）投入後: 青・赤の 2 個が箱内へ
+    frame3 = _make_synthetic_table_rgb(
+        [(0.35 + 0.027, -0.15 + 0.027, (40, 80, 230)), (0.35 + 0.027, -0.15 - 0.027, (220, 40, 40))],
+        boxes=[box],
+    )
 
-    skills = _FakeSkills(box_names=("box",), rgb_frames=[frame1, frame2], forbid_sim_truth=True)
+    skills = _FakeSkills(box_names=("box",), rgb_frames=[frame1, frame2, frame3], forbid_sim_truth=True)
     agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
 
     vlm_calls: list[dict] = []
@@ -354,25 +365,29 @@ def test_simple_robot_agent_real_robot_compatible_zero_sim_truth():
     assert len(skills.place_calls) == 2
     # 1回目と2回目で異なる空きスロットが選ばれていること（RGB画像ベース空きスロット）
     assert skills.place_calls[0][1] != skills.place_calls[1][1]
-    # 観察は常にアーム退避（look_around）姿勢、ホーム復帰は終了時の 1 回のみ
-    assert skills.look_around_calls == 2
+    # 初回観察 + 1個目投入後確認（2ターン目で再利用）+ 2個目投入後確認 = 計 3 回
+    assert skills.look_around_calls == 3
     assert skills.go_home_calls == 1
 
 
 def test_simple_robot_agent_marks_failed_candidate_and_switches():
     """把持失敗した候補に failed_item_ids が付いて次ターン VLM へ通知され、別候補で成功すること。"""
     box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
-    frame = _make_synthetic_table_rgb([(0.22, 0.14, (220, 40, 40)), (0.30, 0.08, (220, 40, 40))], boxes=[box])
+    frame_before = _make_synthetic_table_rgb([(0.22, 0.14, (220, 40, 40)), (0.30, 0.08, (220, 40, 40))], boxes=[box])
+    frame_after = _make_synthetic_table_rgb(
+        [(0.30, 0.08, (220, 40, 40)), (0.35 + 0.027, -0.15 + 0.027, (220, 40, 40))],
+        boxes=[box],
+    )
     skills = _FakeSkills(
         box_names=("box",),
-        rgb_frames=[frame, frame, frame],
+        rgb_frames=[frame_before, frame_before, frame_after],
         pick_outcomes=[
             SkillStatus(ok=False, reason="grasp_timeout"),
             SkillStatus(ok=True, reason="picked", details={"object": "ball"}),
         ],
         forbid_sim_truth=True,
     )
-    agent = SimpleRobotAgent(skills, mock_vlm=False, max_retries=2, box_specs=[box])  # type: ignore[arg-type]
+    agent = SimpleRobotAgent(skills, mock_vlm=False, max_retries=2, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
 
     seen_failed_ids: list[list[int]] = []
 
@@ -399,10 +414,11 @@ def test_simple_robot_agent_marks_failed_candidate_and_switches():
 def test_simple_robot_agent_reject_look_around_no_mock_fallback_and_continue():
     box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
     frame = _make_synthetic_table_rgb([(0.24, 0.10, (220, 40, 40))], boxes=[box])
+    frame_placed = _make_synthetic_table_rgb([(0.35 + 0.027, -0.15 + 0.027, (220, 40, 40))], boxes=[box])
 
     # 1. 意味不明指示は即 rejected（pick 0回）
     skills_rej = _FakeSkills(box_names=("box",), rgb_frames=[frame], forbid_sim_truth=True)
-    agent_rej = SimpleRobotAgent(skills_rej, mock_vlm=False, box_specs=[box])  # type: ignore[arg-type]
+    agent_rej = SimpleRobotAgent(skills_rej, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
     with patch(
         "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
         return_value={"action": "rejected", "item_id": None, "box_id": None, "reason": "意味不明な指示です"},
@@ -413,15 +429,15 @@ def test_simple_robot_agent_reject_look_around_no_mock_fallback_and_continue():
 
     # 2. VLM 失敗時はモック自動切替せず max_consecutive_vlm_errors で vlm_error 終了
     skills_err = _FakeSkills(box_names=("box",), rgb_frames=[frame], forbid_sim_truth=True)
-    agent_err = SimpleRobotAgent(skills_err, mock_vlm=False, max_consecutive_vlm_errors=2, box_specs=[box])  # type: ignore[arg-type]
+    agent_err = SimpleRobotAgent(skills_err, mock_vlm=False, max_consecutive_vlm_errors=2, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
     with patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step", side_effect=RuntimeError("offline")):
         r_err = agent_err.run_instruction("赤いボールを入れて")
     assert r_err.status == "vlm_error"
     assert r_err.turns == 2
     assert len(skills_err.pick_calls) == 0
 
-    # 3. 観察は常にアーム退避姿勢のため、VLM が look_around を返しても追加移動せず再判断 -> 投入 -> 完了
-    skills_look = _FakeSkills(box_names=("box",), rgb_frames=[frame, frame, frame], forbid_sim_truth=True)
+    # 3. 観察は常にアーム退避姿勢のため、VLM が look_around を返しても追加移動せず再判断 -> 投入 -> 箱内確認 -> 完了
+    skills_look = _FakeSkills(box_names=("box",), rgb_frames=[frame, frame, frame_placed], forbid_sim_truth=True)
     agent_look = SimpleRobotAgent(skills_look, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
     with patch(
         "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
@@ -433,7 +449,8 @@ def test_simple_robot_agent_reject_look_around_no_mock_fallback_and_continue():
     ):
         r_look = agent_look.run_instruction("アームの下のボールを入れて")
     assert r_look.status == "done"
-    assert skills_look.look_around_calls == 2  # 初回観察 + 投入後の観察（VLM の look_around では動かない）
+    assert r_look.completed_placements == 1
+    assert skills_look.look_around_calls == 2  # 初回観察 + 投入後の箱内確認観察（VLM の look_around では動かない）
     assert skills_look.go_home_calls == 1  # 終了時のみ
 
     # 4. リトライ上限で on_limit_reached='continue' を選ぶと継続して成功（モック明示実行）
@@ -644,8 +661,12 @@ def test_parse_color_goal_counts_and_som_decision_color_fields():
 def test_agent_color_guard_corrects_wrong_color_pick():
     """VLM が目標色と違う番号（黄）を選んでも、RGB 色ガードで同じ色（赤）の候補へ補正されること。"""
     box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
-    frame = _make_synthetic_table_rgb([(0.28, 0.10, (235, 210, 35)), (0.28, 0.02, (220, 40, 40))], boxes=[box])
-    skills = _FakeSkills(box_names=("box",), rgb_frames=[frame], forbid_sim_truth=True)
+    frame_before = _make_synthetic_table_rgb([(0.28, 0.10, (235, 210, 35)), (0.28, 0.02, (220, 40, 40))], boxes=[box])
+    frame_after = _make_synthetic_table_rgb(
+        [(0.28, 0.10, (235, 210, 35)), (0.35 + 0.027, -0.15 + 0.027, (220, 40, 40))],
+        boxes=[box],
+    )
+    skills = _FakeSkills(box_names=("box",), rgb_frames=[frame_before, frame_after], forbid_sim_truth=True)
     agent = SimpleRobotAgent(skills, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
     with patch(
         "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
@@ -721,3 +742,216 @@ def test_agent_blocks_premature_finish_while_matching_balls_remain():
     assert sorted(b[2] for b in skills.in_box) == sorted([red, red, blue, blue])
     # 早期終了の差し戻しフィードバックが VLM に渡されていること
     assert any("Goal NOT met yet" in str(c.get("turn_feedback")) for c in calls)
+
+
+# ---------------------------------------------------------------------------
+# 6. 投入前後箱内確認・案 A 空きスロット再確認＆任意ユーザ介入・終了後 3 秒描画
+# ---------------------------------------------------------------------------
+
+
+def test_box_inspection_counts_and_full_box_confidence():
+    """純 RGB 箱内カウント（0→1→3→4個）と 4/4 満杯時の信頼度（looks_full=True）を検証する。"""
+    from isaaclab_tutorial.perception import assess_empty_slot_confidence, count_objects_in_box_from_image
+
+    box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15), shape="square", size_x=0.12, size_y=0.12)
+    bx, by = box.local_xy
+    red, blue, yellow = (220, 40, 40), (40, 80, 230), (235, 210, 35)
+
+    # 0個（空箱）
+    rgb0 = _make_synthetic_table_rgb([], boxes=[box])
+    b0 = count_objects_in_box_from_image(rgb0, box)
+    assert b0.total_count == 0
+    _, _, occ0 = find_empty_slot_from_image(rgb0, box)
+    assert assess_empty_slot_confidence(occ0)["confident"] is True
+
+    # 3個（BR だけ空き -> confident=True）
+    rgb3 = _make_synthetic_table_rgb(
+        [(bx + 0.027, by + 0.027, red), (bx + 0.027, by - 0.027, blue), (bx - 0.027, by + 0.027, yellow)],
+        boxes=[box],
+    )
+    b3 = count_objects_in_box_from_image(rgb3, box)
+    assert b3.total_count == 3
+    assert b3.counts_by_color == {"red": 1, "blue": 1, "yellow": 1}
+    best3, _, occ3 = find_empty_slot_from_image(rgb3, box)
+    assert best3 == "bottom_right"
+    assert assess_empty_slot_confidence(occ3)["confident"] is True
+
+    # 4個（4/4 満杯 -> 壁色基準により全スロット高占有、looks_full=True & confident=False）
+    rgb4 = _make_synthetic_table_rgb(
+        [
+            (bx + 0.027, by + 0.027, red),
+            (bx + 0.027, by - 0.027, blue),
+            (bx - 0.027, by + 0.027, yellow),
+            (bx - 0.027, by - 0.027, red),
+        ],
+        boxes=[box],
+    )
+    b4 = count_objects_in_box_from_image(rgb4, box)
+    assert b4.total_count == 4
+    assert b4.counts_by_color["red"] == 2
+    _, _, occ4 = find_empty_slot_from_image(rgb4, box)
+    c4 = assess_empty_slot_confidence(occ4)
+    assert c4["confident"] is False
+    assert c4["looks_full"] is True
+
+
+def test_agent_before_after_box_verify_does_not_increment_when_bounced_out():
+    """place() が ok でも箱内の個数が増えなければ（弾き出し等）進捗加算せずリトライし、実際に増えた回だけ加算すること。"""
+    box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
+    frame_empty = _make_synthetic_table_rgb([(0.24, 0.10, (220, 40, 40))], boxes=[box])
+    frame_in_box = _make_synthetic_table_rgb([(0.35 + 0.027, -0.15 + 0.027, (220, 40, 40))], boxes=[box])
+
+    # 1回目投入後も箱が空（弾かれた） -> 進捗 0 のままリトライ -> 2回目投入後に箱内へ（0->1） -> 完了
+    skills = _FakeSkills(
+        box_names=("box",),
+        rgb_frames=[frame_empty, frame_empty, frame_in_box],
+        forbid_sim_truth=True,
+    )
+    agent = SimpleRobotAgent(skills, mock_vlm=False, max_retries=2, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
+
+    feedbacks: list[str | None] = []
+
+    def _fake_som(annotated_pil, **kwargs):
+        feedbacks.append(kwargs.get("turn_feedback"))
+        return {"action": "pick_and_place", "item_id": 1, "box_id": "box", "target_color": "red", "reason": "赤"}
+
+    with patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step", side_effect=_fake_som):
+        res = agent.run_instruction("赤いボールを1個箱に入れて")
+
+    assert res.status == "done"
+    assert res.completed_placements == 1
+    assert res.retries == 1
+    assert res.placed_by_color == {"red": 1}
+    assert len(skills.place_calls) == 2
+    assert any(fb and "did NOT confirm an increase" in fb for fb in feedbacks)
+
+
+def test_parse_empty_slot_recheck_response_variants():
+    from isaaclab_tutorial.perception import parse_empty_slot_recheck_response
+
+    r1 = parse_empty_slot_recheck_response('{"empty_slot": "BR", "confidence": "high", "reason": "右下空き"}')
+    assert r1["slot"] == "bottom_right" and r1["confidence"] == "high"
+
+    r2 = parse_empty_slot_recheck_response('{"empty_slot": "none", "confidence": "high", "reason": "満杯"}')
+    assert r2["slot"] == "none"
+
+    r3 = parse_empty_slot_recheck_response('{"empty_slot": "uncertain", "confidence": "low", "reason": "影で見えない"}')
+    assert r3["slot"] == "uncertain" and r3["confidence"] == "low"
+
+    r4 = parse_empty_slot_recheck_response('{"empty_slot": "3", "confidence": "high"}', box_shape="rectangle")
+    assert r4["slot"] == "3"
+
+    r5 = parse_empty_slot_recheck_response("よく分かりません")
+    assert r5["slot"] == "uncertain" and r5["confidence"] == "low"
+
+
+def test_agent_plan_a_slot_recheck_and_user_intervention():
+    """案 A: 明確空き時は VLM 再確認なし / 曖昧時は VLM 再確認 / 判断不能時は任意ユーザ介入で指定スロットまたは返却。"""
+    box = BoxSpec(box_id="box", label="tabletop box", local_xy=(0.35, -0.15))
+    bx, by = box.local_xy
+    red, blue, yellow = (220, 40, 40), (40, 80, 230), (235, 210, 35)
+
+    # ケース 1: 空箱（明確に空）では VLM 再確認を一切呼ばない
+    frame_clear = _make_synthetic_table_rgb([(0.24, 0.10, red)], boxes=[box])
+    frame_clear_after = _make_synthetic_table_rgb([(bx + 0.027, by + 0.027, red)], boxes=[box])
+    skills1 = _FakeSkills(box_names=("box",), rgb_frames=[frame_clear, frame_clear_after], forbid_sim_truth=True)
+    agent1 = SimpleRobotAgent(skills1, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
+    with (
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
+            return_value={"action": "pick_and_place", "item_id": 1, "box_id": "box", "target_color": "red", "reason": "赤"},
+        ),
+        patch("isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_recheck_empty_slot") as mock_recheck1,
+    ):
+        res1 = agent1.run_instruction("赤いボールを1個箱に入れて")
+    assert res1.status == "done"
+    assert mock_recheck1.call_count == 0
+
+    # ケース 2: RGB 占有率が曖昧（全スロット 0.20 前後）なときは VLM 再確認を呼び、高信頼の VLM 回答を採用
+    frame_amb = _make_synthetic_table_rgb([(0.24, 0.10, red)], boxes=[box])
+    frame_amb_after = _make_synthetic_table_rgb([(bx - 0.027, by - 0.027, red)], boxes=[box])
+    skills2 = _FakeSkills(box_names=("box",), rgb_frames=[frame_amb, frame_amb_after], forbid_sim_truth=True)
+    agent2 = SimpleRobotAgent(skills2, mock_vlm=False, box_specs=[box], debug_image_path="")  # type: ignore[arg-type]
+    amb_occ = {"top_left": 0.20, "top_right": 0.22, "bottom_left": 0.21, "bottom_right": 0.19}
+    with (
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
+            return_value={"action": "pick_and_place", "item_id": 1, "box_id": "box", "target_color": "red", "reason": "赤"},
+        ),
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.find_empty_slot_from_image",
+            return_value=("bottom_right", (-0.027, -0.027), amb_occ),
+        ),
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_recheck_empty_slot",
+            return_value={"slot": "bottom_left", "confidence": "high", "reason": "左下が空いている"},
+        ) as mock_recheck2,
+    ):
+        res2 = agent2.run_instruction("赤いボールを1個箱に入れて")
+    assert res2.status == "done"
+    assert mock_recheck2.call_count == 1
+    assert skills2.place_calls[0][1] == (-0.027, 0.027)  # bottom_left が採用された
+
+    # ケース 3: 満杯疑い＋VLM も uncertain -> 任意ユーザ介入（release 選択で机上へ安全返却＆reprompt）
+    frame_full = _make_synthetic_table_rgb(
+        [
+            (0.24, 0.10, red),
+            (bx + 0.027, by + 0.027, red),
+            (bx + 0.027, by - 0.027, blue),
+            (bx - 0.027, by + 0.027, yellow),
+            (bx - 0.027, by - 0.027, blue),
+        ],
+        boxes=[box],
+    )
+    skills3 = _FakeSkills(box_names=("box",), rgb_frames=[frame_full], forbid_sim_truth=True)
+    interventions: list[dict] = []
+    agent3 = SimpleRobotAgent(
+        skills3,
+        mock_vlm=False,
+        box_specs=[box],
+        debug_image_path="",
+        on_slot_uncertain=lambda info: (interventions.append(info), {"action": "release"})[1],
+    )  # type: ignore[arg-type]
+    with (
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_som_step",
+            return_value={"action": "pick_and_place", "item_id": 1, "box_id": "box", "target_color": "red", "reason": "赤"},
+        ),
+        patch(
+            "isaaclab_tutorial.planning.closed_loop_planner.ask_vlm_recheck_empty_slot",
+            return_value={"slot": "uncertain", "confidence": "low", "reason": "満杯に見える"},
+        ),
+    ):
+        res3 = agent3.run_instruction("赤いボールを1個箱に入れて")
+    assert res3.status == "reprompt"
+    assert len(interventions) == 1
+    assert len(skills3.place_calls) == 0
+    assert len(getattr(skills3, "release_calls", [])) == 1
+
+
+def test_post_finish_hold_and_render_3s():
+    """終了後 3 秒描画の RobotSkills.hold_and_render がホーム姿勢維持のままステップ＋描画を回すこと。"""
+    render_calls = 0
+    step_calls = 0
+
+    class _FakeSim:
+        def render(self):
+            nonlocal render_calls
+            render_calls += 1
+
+    env = SimpleNamespace(sim=_FakeSim(), _so101_vlm_phase=torch.tensor([6], dtype=torch.long))
+    skills = object.__new__(RobotSkills)
+    skills.raw_env = env
+
+    def _step():
+        nonlocal step_calls
+        step_calls += 1
+        return True
+
+    skills._step_once = _step  # type: ignore[method-assign]
+    with patch("isaaclab_tutorial.planning.skills.ensure_vlm_state"):
+        st = RobotSkills.hold_and_render(skills, duration_s=0.1, control_hz=30.0)
+    assert st.ok is True
+    assert int(env._so101_vlm_phase[0].item()) == -1  # ホーム姿勢を維持
+    assert step_calls == 3
+    assert render_calls == 3

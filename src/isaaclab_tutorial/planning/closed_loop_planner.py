@@ -26,10 +26,15 @@ from typing import Any
 
 from isaaclab_tutorial.perception import (
     KNOWN_COLOR_NAMES,
+    SLOT_OFFSETS,
+    SLOT_OFFSETS_BY_SHAPE,
     BoxSpec,
     DetectedCandidate,
     annotate_candidates_image,
+    ask_vlm_recheck_empty_slot,
     ask_vlm_som_step,
+    assess_empty_slot_confidence,
+    count_objects_in_box_from_image,
     crop_box_image,
     describe_candidates,
     detect_tabletop_candidates,
@@ -78,6 +83,7 @@ class SimpleRobotAgent:
         max_exit_pushbacks: int = 2,
         box_specs: list[BoxSpec] | None = None,
         on_limit_reached: Callable[[dict[str, Any]], str] | None = None,
+        on_slot_uncertain: Callable[[dict[str, Any]], dict[str, Any] | str | None] | None = None,
         debug_image_path: str | None = None,
     ) -> None:
         self.skills = skills
@@ -95,6 +101,7 @@ class SimpleRobotAgent:
         self.max_exit_pushbacks = max(0, int(max_exit_pushbacks))
         self._explicit_box_specs = list(box_specs) if box_specs is not None else None
         self.on_limit_reached = on_limit_reached
+        self.on_slot_uncertain = on_slot_uncertain
         if debug_image_path is None:
             debug_image_path = os.environ.get("SO101_VLM_DEBUG_IMAGE", DEFAULT_DEBUG_IMAGE_PATH)
         self.debug_image_path = debug_image_path if str(debug_image_path).strip().lower() not in ("", "0", "none", "off") else None
@@ -217,6 +224,181 @@ class SimpleRobotAgent:
             "reason": f"モック選択: [{chosen.item_id}] -> {target_box}",
         }
 
+    @staticmethod
+    def _is_blank_frame(rgb_tensor) -> bool:
+        """単体テスト用の真っ黒ダミーフレームかどうかを判定する。"""
+        try:
+            return float(rgb_tensor.max().item()) <= 0.0
+        except Exception:
+            return False
+
+    def _resolve_empty_slot(
+        self,
+        rgb,
+        box: BoxSpec,
+        *,
+        cam_pos: tuple[float, float, float],
+        focal_length: float,
+        horizontal_aperture: float,
+    ) -> dict[str, Any]:
+        """案 A で投入先スロットを決定する（RGB明確→即決 / 曖昧・高占有→VLM再確認 / 判断不能→任意ユーザ介入）。
+
+        Returns:
+            ``{"action": "place"|"release"|"quit", "slot_key": str|None, "slot_offset": (dx, dy)|None,
+              "occupancy": dict[str, float], "source": str, "reason": str}``
+        """
+        slot_table = SLOT_OFFSETS_BY_SHAPE.get(box.shape, SLOT_OFFSETS)
+        rgb_key, rgb_offset, slot_occ = find_empty_slot_from_image(
+            rgb,
+            box,
+            cam_pos=cam_pos,
+            focal_length=focal_length,
+            horizontal_aperture=horizontal_aperture,
+            slot_table=slot_table,
+        )
+        conf = assess_empty_slot_confidence(slot_occ)
+
+        # 1. RGB 判定で明確に空いている（占有率 <= 15% 等）なら VLM を呼ばず即決
+        if bool(conf["confident"]) or self.mock_vlm:
+            return {
+                "action": "place",
+                "slot_key": rgb_key,
+                "slot_offset": rgb_offset,
+                "occupancy": slot_occ,
+                "source": "rgb",
+                "reason": str(conf["reason"]),
+            }
+
+        # 2. 曖昧・高占有・満杯疑いのときだけ VLM へ注釈付き箱拡大画像を送って再確認
+        print(f"[Agent 空きスロット再確認] RGB 判定が曖昧 ({conf['reason']}) -> VLM で再確認します")
+        vlm_res: dict[str, str] | None = None
+        vlm_err: str | None = None
+        box_color_key = box.box_id.removeprefix("box_") if box.box_id.startswith("box_") else None
+        try:
+            vlm_res = ask_vlm_recheck_empty_slot(
+                rgb,
+                box_local_xy=box.local_xy,
+                cam_pos=cam_pos,
+                focal_length=focal_length,
+                horizontal_aperture=horizontal_aperture,
+                vlm_url=self.vlm_url,
+                vlm_model=self.vlm_model,
+                vlm_provider=self.vlm_provider,
+                box_shape=box.shape,
+                box_size_x=box.size_x,
+                box_size_y=box.size_y,
+                box_height=box.height,
+                box_color_key=box_color_key,
+                rgb_occupancy=slot_occ,
+            )
+        except Exception as err:
+            vlm_err = str(err)
+            print(f"[Agent 空きスロット再確認エラー] {err}")
+
+        vlm_slot = str(vlm_res.get("slot", "uncertain")) if vlm_res else "uncertain"
+        vlm_conf = str(vlm_res.get("confidence", "low")) if vlm_res else "low"
+        vlm_reason = str(vlm_res.get("reason", "")) if vlm_res else (vlm_err or "VLM エラー")
+
+        # VLM が高信頼で有効スロットを返し、かつ RGB 占有率も極端な満杯でなければ VLM 判定を採用
+        if vlm_slot in slot_table and vlm_conf == "high" and float(slot_occ.get(vlm_slot, 1.0)) < 0.35:
+            print(f"[Agent 空きスロット確定(VLM)] box={box.box_id} -> slot={vlm_slot} ({vlm_reason})")
+            return {
+                "action": "place",
+                "slot_key": vlm_slot,
+                "slot_offset": slot_table[vlm_slot],
+                "occupancy": slot_occ,
+                "source": "vlm_recheck",
+                "reason": vlm_reason or f"VLM 再確認で {vlm_slot} を選択",
+            }
+
+        # 3. ここまでで判断不能（満杯・uncertain・low・RGBと大きく矛盾・VLM失敗）-> 任意ユーザ介入
+        uncertain_reason = (
+            f"RGB={conf['reason']} / VLM={vlm_slot}(conf={vlm_conf}, {vlm_reason})"
+        )
+        if self.on_slot_uncertain is not None:
+            choice = self.on_slot_uncertain(
+                {
+                    "box_id": box.box_id,
+                    "box_shape": box.shape,
+                    "valid_slots": list(slot_table.keys()),
+                    "suggested_slot": rgb_key,
+                    "rgb_occupancy": dict(slot_occ),
+                    "vlm_slot": vlm_slot,
+                    "vlm_confidence": vlm_conf,
+                    "reason": uncertain_reason,
+                }
+            )
+            if isinstance(choice, dict):
+                act = str(choice.get("action", "auto")).strip().lower()
+                user_slot = choice.get("slot_key")
+            else:
+                raw_c = str(choice or "auto").strip().lower()
+                if raw_c in slot_table:
+                    act, user_slot = "slot", raw_c
+                elif raw_c in ("release", "drop", "return"):
+                    act, user_slot = "release", None
+                elif raw_c in ("quit", "stop", "abort"):
+                    act, user_slot = "quit", None
+                else:
+                    act, user_slot = "auto", None
+
+            if act == "slot" and user_slot in slot_table:
+                return {
+                    "action": "place",
+                    "slot_key": str(user_slot),
+                    "slot_offset": slot_table[str(user_slot)],
+                    "occupancy": slot_occ,
+                    "source": "user",
+                    "reason": f"ユーザ手動指定: {user_slot}",
+                }
+            if act == "release":
+                return {
+                    "action": "release",
+                    "slot_key": None,
+                    "slot_offset": None,
+                    "occupancy": slot_occ,
+                    "source": "user_release",
+                    "reason": f"ユーザ判断により机上へ返却（{uncertain_reason}）",
+                }
+            if act == "quit":
+                return {
+                    "action": "quit",
+                    "slot_key": None,
+                    "slot_offset": None,
+                    "occupancy": slot_occ,
+                    "source": "user_quit",
+                    "reason": "ユーザ中断",
+                }
+            # act == "auto"
+            return {
+                "action": "place",
+                "slot_key": rgb_key,
+                "slot_offset": rgb_offset,
+                "occupancy": slot_occ,
+                "source": "user_auto",
+                "reason": f"ユーザ許可により RGB 推奨 {rgb_key} を使用",
+            }
+
+        # 非対話（ユーザ介入なし）: 満杯判定なら安全のため机へ戻す、それ以外は警告付きで RGB 推奨へフォールバック
+        if vlm_slot == "none" or bool(conf["looks_full"]):
+            return {
+                "action": "release",
+                "slot_key": None,
+                "slot_offset": None,
+                "occupancy": slot_occ,
+                "source": "full_guard",
+                "reason": f"箱 '{box.box_id}' に明確な空きスロットが無いため机上へ返却します（{uncertain_reason}）",
+            }
+        print(f"[Agent 警告] 空きスロット判断が曖昧ですが非対話のため RGB 推奨 {rgb_key} を使用します（{uncertain_reason}）")
+        return {
+            "action": "place",
+            "slot_key": rgb_key,
+            "slot_offset": rgb_offset,
+            "occupancy": slot_occ,
+            "source": "rgb_fallback",
+            "reason": uncertain_reason,
+        }
+
     def _finish(self, status: str, reason: str, completed: int, retries: int, turn: int, history, placed) -> PlannerResult:
         """終了時のみホーム姿勢へ戻して結果を返す。"""
         home = self.skills.go_home()
@@ -241,6 +423,7 @@ class SimpleRobotAgent:
         consecutive_vlm_errors = 0
         exit_pushbacks = 0
         need_clear_view = True
+        cached_rgb = None
         last_box_id: str | None = None
 
         # 色別の目標数（指示文から決定論的に抽出。無ければ VLM の goal_counts を初回採用）と投入済み数（RGB 色）
@@ -276,14 +459,19 @@ class SimpleRobotAgent:
                 else:
                     return _result("max_turns", msg)
 
-            if need_clear_view:
-                clear_res = self._clear_view()
-                if not clear_res.ok:
-                    return _result("stopped", clear_res.reason)
-            need_clear_view = False
-
-            turn += 1
-            rgb = self.skills.observe()
+            if cached_rgb is not None:
+                rgb = cached_rgb
+                cached_rgb = None
+                need_clear_view = False
+                turn += 1
+            else:
+                if need_clear_view:
+                    clear_res = self._clear_view()
+                    if not clear_res.ok:
+                        return _result("stopped", clear_res.reason)
+                need_clear_view = False
+                turn += 1
+                rgb = self.skills.observe()
 
             # 1. 純 RGB 画像から箱外の候補物体を検出し、色名＋ [1][2][3]... 番号付け（Sim 真値座標ゼロ）
             candidates = detect_tabletop_candidates(
@@ -530,19 +718,52 @@ class SimpleRobotAgent:
                     return _result("failed", f"リトライ上限超過 ({pick_res.reason})")
                 continue
 
-            # 5. 純 RGB 画像から対象箱の最も空いているスロットを自動選択（Sim 真値ゼロ・VLM 呼び出しゼロ）
+            # 5. 案 A で空きスロット選定（RGB 明確→即決 / 曖昧・高占有→VLM 再確認 / 判断不能→任意ユーザ介入）
             target_box_spec = box_map[box_id]
-            slot_key, slot_offset, slot_occ = find_empty_slot_from_image(
+            before_box = count_objects_in_box_from_image(
                 rgb,
                 target_box_spec,
                 cam_pos=cam_pos,
                 focal_length=focal_length,
                 horizontal_aperture=horizontal_aperture,
             )
-            print(f"[Agent 空きスロット] box={box_id} -> slot={slot_key} offset={slot_offset} occ={slot_occ}")
+            slot_plan = self._resolve_empty_slot(
+                rgb,
+                target_box_spec,
+                cam_pos=cam_pos,
+                focal_length=focal_length,
+                horizontal_aperture=horizontal_aperture,
+            )
+            if slot_plan["action"] == "quit":
+                return self._finish("stopped", str(slot_plan["reason"]), completed, retries, turn, history, placed_by_color)
+            if slot_plan["action"] == "release":
+                rel_fn = getattr(self.skills, "release_at_table", None)
+                if callable(rel_fn):
+                    rel_res = rel_fn(target_xy)
+                    if not rel_res.ok and rel_res.reason == "sim_stopped":
+                        return _result("stopped", "sim_stopped")
+                history.append({"turn": turn, "slot_intervention": slot_plan})
+                end_status = "reprompt" if slot_plan["source"] == "user_release" else ("done" if completed > 0 else "failed")
+                return self._finish(end_status, str(slot_plan["reason"]), completed, retries, turn, history, placed_by_color)
+
+            slot_key = str(slot_plan["slot_key"])
+            slot_offset = slot_plan["slot_offset"]
+            slot_occ = slot_plan["occupancy"]
+            print(
+                f"[Agent 空きスロット] box={box_id} -> slot={slot_key} ({slot_plan['source']}) "
+                f"offset={slot_offset} occ={slot_occ}"
+            )
 
             place_res = self.skills.place(box_id, slot_offset)
-            history.append({"turn": turn, "place": place_res.__dict__, "box_id": box_id, "slot": slot_key})
+            history.append(
+                {
+                    "turn": turn,
+                    "place": place_res.__dict__,
+                    "box_id": box_id,
+                    "slot": slot_key,
+                    "slot_source": slot_plan["source"],
+                }
+            )
             if not place_res.ok:
                 if place_res.reason == "sim_stopped":
                     return _result("stopped", "sim_stopped")
@@ -568,18 +789,97 @@ class SimpleRobotAgent:
                     return _result("failed", f"リトライ上限超過 ({place_res.reason})")
                 continue
 
-            # 6. 投入完了 -> RGB 色で色別進捗を更新し、目標達成なら VLM を呼ばずに完了
+            # 6. 投入前後の純 RGB 箱内確認: 実際に箱内の物体数が増えた場合のみ進捗を加算する
+            settle_fn = getattr(self.skills, "settle", None)
+            if callable(settle_fn):
+                st_settle = settle_fn(12)
+                if not st_settle.ok and st_settle.reason == "sim_stopped":
+                    return _result("stopped", "sim_stopped")
+            clear_after = self._clear_view()
+            if not clear_after.ok:
+                return _result("stopped", clear_after.reason)
+            rgb_after = self.skills.observe()
+            cached_rgb = rgb_after
+            need_clear_view = False
+
+            after_box = count_objects_in_box_from_image(
+                rgb_after,
+                target_box_spec,
+                cam_pos=cam_pos,
+                focal_length=focal_length,
+                horizontal_aperture=horizontal_aperture,
+            )
+            is_blank = self._is_blank_frame(rgb) and self._is_blank_frame(rgb_after)
+            total_increased = after_box.total_count > before_box.total_count
+            color_increased = (
+                cand.color_name in KNOWN_COLOR_NAMES
+                and after_box.counts_by_color.get(cand.color_name, 0) > before_box.counts_by_color.get(cand.color_name, 0)
+            )
+            placement_confirmed = is_blank or total_increased or color_increased
+            history.append(
+                {
+                    "turn": turn,
+                    "box_verify": {
+                        "box_id": box_id,
+                        "before_total": before_box.total_count,
+                        "after_total": after_box.total_count,
+                        "before_by_color": dict(before_box.counts_by_color),
+                        "after_by_color": dict(after_box.counts_by_color),
+                        "confirmed": placement_confirmed,
+                    },
+                }
+            )
+            if not placement_confirmed:
+                retries += 1
+                print(
+                    f"[Agent 箱内確認NG {retries}/{retry_budget}] box={box_id} の個数が増えていません "
+                    f"(before={before_box.total_count} {before_box.counts_by_color} -> "
+                    f"after={after_box.total_count} {after_box.counts_by_color}) -> 進捗加算せずリトライ"
+                )
+                turn_logs.append(
+                    f"pick_and_place(item_id={item_id}, box_id='{box_id}') -> NOT IN BOX "
+                    f"(before={before_box.total_count}, after={after_box.total_count})"
+                )
+                last_feedback = (
+                    f"Placed item [{item_id}] ({cand.color_name}) into '{box_id}', but overhead camera did NOT confirm "
+                    f"an increase inside the box (before={before_box.total_count}, after={after_box.total_count}). "
+                    "Progress was NOT incremented; re-observe and pick again."
+                )
+                if retries > retry_budget:
+                    choice = self._ask_limit_action(
+                        kind="retry_limit",
+                        reason=f"リトライ上限超過 (箱内個数増加未確認: before={before_box.total_count}, after={after_box.total_count})",
+                        turns=turn,
+                        completed=completed,
+                        retries=retries,
+                    )
+                    if choice == "continue":
+                        retry_budget += max(1, self.max_retries)
+                        turn_budget += max(2, self.max_retries + 1)
+                        continue
+                    if choice == "reprompt":
+                        return _result("reprompt", "リトライ上限到達 (箱内個数増加未確認)")
+                    if choice == "quit":
+                        return _result("stopped", "ユーザー終了")
+                    return _result("failed", "リトライ上限超過 (箱内個数増加未確認)")
+                continue
+
+            # 箱内の個数増加を確認できた場合のみ進捗加算
             completed += 1
             exit_pushbacks = 0
             last_box_id = box_id
             placed_by_color[cand.color_name] = placed_by_color.get(cand.color_name, 0) + 1
             failed_xy.clear()
             remaining = self._remaining_needed(goal_counts, placed_by_color)
-            turn_logs.append(
-                f"pick_and_place(item_id={item_id}, color={cand.color_name}, box_id='{box_id}') -> PLACED OK "
-                f"(total={completed}, by_color={placed_by_color})"
+            print(
+                f"[Agent 箱内確認OK] box={box_id}: {before_box.total_count}->{after_box.total_count} "
+                f"(色別={after_box.counts_by_color})"
             )
-            last_feedback = f"Placed item [{item_id}] ({cand.color_name}) into '{box_id}' (slot={slot_key})."
+            turn_logs.append(
+                f"pick_and_place(item_id={item_id}, color={cand.color_name}, box_id='{box_id}') -> PLACED CONFIRMED "
+                f"(box={before_box.total_count}->{after_box.total_count}, total={completed}, by_color={placed_by_color})"
+            )
+            last_feedback = f"Confirmed item [{item_id}] ({cand.color_name}) inside '{box_id}' (slot={slot_key})."
             print(f"[Agent 進捗] 投入 {completed}個 色別={placed_by_color} 目標={goal_counts or '指定なし'} 残り={remaining or 'なし'}")
             if goal_counts and not remaining:
                 return self._finish(

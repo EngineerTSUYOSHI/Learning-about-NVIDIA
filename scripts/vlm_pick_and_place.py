@@ -124,6 +124,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="動画保存先のベースディレクトリ（未指定時はチェックポイントの親ディレクトリ）",
     )
+    parser.add_argument(
+        "--hold_after_finish",
+        type=float,
+        default=3.0,
+        help="エピソード終了後に最終盤面を保持・描画する秒数（既定 3.0秒、0 で無効化）",
+    )
     parser.add_argument("--presets", default="newton_mjwarp,newton_renderer", help="カンマ区切りのプリセット")
     add_launcher_args(parser)
     args, unknown = parser.parse_known_args(argv)
@@ -141,6 +147,23 @@ def _render_initial_frames(raw_env, num_frames: int = 5) -> None:
         if not raw_env.sim.is_running():
             break
         raw_env.sim.render()
+
+
+def _hold_and_render_after_finish(raw_env, seconds: float = 3.0, *, skills=None) -> bool:
+    """エピソード終了後、最終盤面を ``seconds`` 秒間（既定 3 秒）描画・録画保持する。"""
+    if seconds <= 0.0:
+        return True
+    print(f"[描画保持] 終了後の最終盤面を {seconds:.1f} 秒間表示します...")
+    if skills is not None and hasattr(skills, "hold_and_render"):
+        st = skills.hold_and_render(duration_s=seconds)
+        return bool(st.ok)
+    deadline = time.monotonic() + float(seconds)
+    while time.monotonic() < deadline:
+        if not raw_env.sim.is_running():
+            return False
+        raw_env.sim.render()
+        time.sleep(1.0 / 30.0)
+    return True
 
 
 def _prompt_while_rendering(raw_env, prompt: str) -> str | None:
@@ -390,7 +413,41 @@ def main(argv: list[str] | None = None) -> int:
                         return "quit"
                     print("c / r / n / q のいずれかを入力してください。")
 
+            def _on_slot_uncertain_prompt(info: dict) -> dict:
+                box_id = info.get("box_id", "box")
+                box_shape = info.get("box_shape", "square")
+                valid_slots = list(info.get("valid_slots") or ())
+                suggested = info.get("suggested_slot", "")
+                rgb_occ = info.get("rgb_occupancy") or {}
+                reason = info.get("reason", "")
+                short_map = {"tl": "top_left", "tr": "top_right", "bl": "bottom_left", "br": "bottom_right"}
+                slot_hint = "1/2/3/4" if box_shape == "rectangle" else "tl/tr/bl/br"
+                print(
+                    f"\n[空きスロット任意介入] box={box_id} の空きスロット判断が曖昧です\n"
+                    f"  理由: {reason}\n"
+                    f"  RGB 占有率: {rgb_occ} / 推奨={suggested}"
+                )
+                while True:
+                    ans = _prompt_while_rendering(
+                        raw_env,
+                        f"投入先を指定してください ([{slot_hint}]スロット指定 / [a/Enter]推奨 '{suggested}' で投入 / [r]机上へ戻す / [q]終了) > ",
+                    )
+                    if ans is None:
+                        return {"action": "quit"}
+                    low = ans.strip().lower()
+                    if low in ("", "a", "auto", "y", "yes"):
+                        return {"action": "auto"}
+                    if low in ("r", "release", "return", "戻す"):
+                        return {"action": "release"}
+                    if low in ("q", "quit", "exit", "終了"):
+                        return {"action": "quit"}
+                    resolved = short_map.get(low, low)
+                    if resolved in valid_slots:
+                        return {"action": "slot", "slot_key": resolved}
+                    print(f"{slot_hint} / a / r / q のいずれかを入力してください。")
+
             limit_cb = None if args.instruction else _on_limit_reached_prompt
+            slot_cb = None if args.instruction else _on_slot_uncertain_prompt
 
             # 1. Pure LLM モード（RL モデルなし：直接 EEF / グリッパー制御）
             if args.pure_llm or (args.tool_calling and not args.checkpoint):
@@ -439,6 +496,8 @@ def main(argv: list[str] | None = None) -> int:
                         if result.status in ("rejected", "reprompt", "vlm_error") and not args.instruction:
                             print(f"[再指示のお願い] {result.reason}")
                             continue
+                        if not _hold_and_render_after_finish(raw_env, args.hold_after_finish, skills=skills):
+                            return 0
                         break
                 return 0
 
@@ -457,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_turns=args.max_llm_turns,
                     simulate_drop_once=args.simulate_drop,
                     on_limit_reached=limit_cb,
+                    on_slot_uncertain=slot_cb,
                 )
                 for ep in range(args.episodes):
                     skills.reset_episode()
@@ -495,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
                         if result.status in ("rejected", "reprompt", "vlm_error") and not args.instruction:
                             print(f"[再指示のお願い] {result.reason}")
                             continue
+                        if not _hold_and_render_after_finish(raw_env, args.hold_after_finish, skills=skills):
+                            return 0
                         break
                 return 0
 
@@ -545,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
                     done = bool(dones[0].item())
                     step += 1
                 print(f"=== エピソード {ep + 1} 終了 (ステップ数: {step}) ===")
+                if not _hold_and_render_after_finish(raw_env, args.hold_after_finish):
+                    break
         finally:
             vec_env.close()
     return 0

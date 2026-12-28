@@ -15,8 +15,6 @@ import torch
 
 from isaaclab_tutorial.tasks.place_vial.mdp.task import BOX_HEIGHT, BOX_SIZE
 
-from .camera_geometry import crop_box_image
-
 
 @dataclass(frozen=True)
 class BoxSpec:
@@ -579,6 +577,194 @@ def annotate_candidates_image(
     return pil_img
 
 
+@dataclass(frozen=True)
+class BoxInspection:
+    """純 RGB 画像のみから計測した対象箱内部の物体カウント・占有率（Sim 真値ゼロ）。"""
+
+    total_count: int
+    counts_by_color: dict[str, int]
+    occupancy_ratio: float
+
+
+def _extract_box_inner_fg(
+    rgb_tensor: torch.Tensor | np.ndarray,
+    box: BoxSpec,
+    *,
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    wall_margin_m: float = 0.008,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """対象箱の内側パッチ ``(inner_rgb, inner_valid_mask, fg_mask, px_per_m)`` を影耐性で抽出する。
+
+    - 箱の壁リングの色度を基準にしつつ、内側に壁と同色度の底面が見えていれば底面画素で精細化する。
+      そのため 4/4 満杯時でもボールを底面と誤認せず、木目・緑箱・グレー箱の影も前景にならない。
+    """
+    img = _tensor_to_uint8_rgb(rgb_tensor)
+    img_h, img_w, _ = img.shape
+    object_z = 0.06
+    depth_m = max(float(cam_pos[2]) - object_z, 0.1)
+    fov_w_m = depth_m * (float(horizontal_aperture) / float(focal_length))
+    px_per_m = float(img_w) / fov_w_m
+
+    bu, bv = local_xy_to_pixel(
+        box.local_xy[0],
+        box.local_xy[1],
+        img_w=img_w,
+        img_h=img_h,
+        object_z=object_z,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+    )
+    pad_u = int(math.ceil((0.5 * box.size_y + 0.004) * px_per_m))
+    pad_v = int(math.ceil((0.5 * box.size_x + 0.004) * px_per_m))
+    u0 = max(0, int(math.floor(bu - pad_u)))
+    u1 = min(img_w, int(math.ceil(bu + pad_u)))
+    v0 = max(0, int(math.floor(bv - pad_v)))
+    v1 = min(img_h, int(math.ceil(bv + pad_v)))
+    if u1 <= u0 + 4 or v1 <= v0 + 4:
+        empty = np.zeros((1, 1), dtype=np.bool_)
+        return np.zeros((1, 1, 3), dtype=np.uint8), empty, empty, px_per_m
+
+    patch = img[v0:v1, u0:u1, :]
+    ph, pw, _ = patch.shape
+    u_coords = np.arange(u0, u1, dtype=np.float32) + 0.5
+    v_coords = np.arange(v0, v1, dtype=np.float32) + 0.5
+    x_grid = float(cam_pos[0]) - (v_coords[:, None] - float(img_h) * 0.5) / px_per_m
+    y_grid = float(cam_pos[1]) - (u_coords[None, :] - float(img_w) * 0.5) / px_per_m
+    dx = np.abs(x_grid - float(box.local_xy[0]))
+    dy = np.abs(y_grid - float(box.local_xy[1]))
+
+    hx_out = 0.5 * float(box.size_x)
+    hy_out = 0.5 * float(box.size_y)
+    hx_in = max(0.015, hx_out - float(wall_margin_m))
+    hy_in = max(0.015, hy_out - float(wall_margin_m))
+    if box.shape == "circle":
+        r_out = min(hx_out, hy_out)
+        r_in = max(0.015, r_out - float(wall_margin_m))
+        r2 = dx * dx + dy * dy
+        outer_mask = r2 <= (r_out * r_out)
+        inner_mask = r2 <= (r_in * r_in)
+    else:
+        outer_mask = (dx <= hx_out) & (dy <= hy_out)
+        inner_mask = (dx <= hx_in) & (dy <= hy_in)
+    wall_mask = outer_mask & (~inner_mask)
+
+    if not inner_mask.any():
+        empty = np.zeros((1, 1), dtype=np.bool_)
+        return np.zeros((1, 1, 3), dtype=np.uint8), empty, empty, px_per_m
+
+    patch_f = patch.astype(np.float32)
+    _, sat, val = rgb_to_hsv_np(patch)
+    chrom = patch_f / np.maximum(patch_f.sum(axis=-1, keepdims=True), 1.0)
+
+    # 基準底面色: まず壁リング中央値を取り、内側に壁と同色度の床が 10% 以上見えていれば床画素で精細化
+    if wall_mask.any():
+        wall_rgb = np.median(patch_f[wall_mask], axis=0)
+        wall_chrom = wall_rgb / max(float(wall_rgb.sum()), 1.0)
+        wall_cdist = np.linalg.norm(chrom - wall_chrom[None, None, :], axis=-1)
+        floor_like = inner_mask & (wall_cdist < 0.085)
+        if int(floor_like.sum()) >= max(16, int(0.10 * int(inner_mask.sum()))):
+            floor_rgb = np.median(patch_f[floor_like], axis=0)
+        else:
+            floor_rgb = wall_rgb
+    else:
+        flat = patch_f[inner_mask]
+        sat_flat = flat.max(axis=-1) - flat.min(axis=-1)
+        k = max(16, int(len(sat_flat) * 0.25))
+        floor_rgb = np.median(flat[np.argpartition(sat_flat, k - 1)[:k]], axis=0)
+
+    floor_chrom = floor_rgb / max(float(floor_rgb.sum()), 1.0)
+    _, floor_s_arr, floor_v_arr = rgb_to_hsv_np(np.clip(floor_rgb, 0, 255).astype(np.uint8).reshape(1, 3))
+    floor_s = float(floor_s_arr[0])
+    floor_v = max(float(floor_v_arr[0]), 1e-3)
+    chrom_dist = np.linalg.norm(chrom - floor_chrom[None, None, :], axis=-1)
+
+    # 影耐性前景: 色度差（主）＋同色系ボール用の彩度/輝度差（副）
+    chroma_fg = inner_mask & (sat > 0.25) & (val > 0.12) & (
+        (chrom_dist > 0.095) | ((sat > floor_s + 0.18) & (val > floor_v * 1.15))
+    )
+    achroma = inner_mask & (sat <= 0.25)
+    if floor_s > 0.20:
+        achroma_fg = achroma & (val > 0.20) & (chrom_dist > 0.07) & (sat < floor_s - 0.10)
+    else:
+        achroma_fg = achroma & ((val > 1.25 * floor_v) | (val < 0.35 * floor_v))
+    fg_full = chroma_fg | achroma_fg
+
+    # 内側領域の外接矩形へタイトにトリミングして返す
+    ys, xs = np.nonzero(inner_mask)
+    r0, r1 = int(ys.min()), int(ys.max()) + 1
+    c0, c1 = int(xs.min()), int(xs.max()) + 1
+    return patch[r0:r1, c0:c1, :], inner_mask[r0:r1, c0:c1], fg_full[r0:r1, c0:c1], px_per_m
+
+
+def count_objects_in_box_from_image(
+    rgb_tensor: torch.Tensor | np.ndarray,
+    box: BoxSpec,
+    *,
+    cam_pos: tuple[float, float, float] = (0.28, 0.0, 0.65),
+    focal_length: float = 18.0,
+    horizontal_aperture: float = 20.955,
+    min_area_px: int = 55,
+    min_sep_m: float = 0.028,
+) -> BoxInspection:
+    """俯瞰カメラの RGB 画像のみから対象箱内の物体個数・色別個数・占有率を計測する（実機互換・Sim 真値ゼロ）。"""
+    inner_rgb, inner_valid, fg_mask, px_per_m = _extract_box_inner_fg(
+        rgb_tensor,
+        box,
+        cam_pos=cam_pos,
+        focal_length=focal_length,
+        horizontal_aperture=horizontal_aperture,
+    )
+    valid_px = int(inner_valid.sum())
+    if valid_px <= 1 or int(inner_rgb.max(initial=0)) == 0:
+        return BoxInspection(total_count=0, counts_by_color={}, occupancy_ratio=0.0)
+
+    hue, sat, val = rgb_to_hsv_np(inner_rgb)
+    chroma_fg = fg_mask & (sat > 0.25) & (val > 0.12)
+    achroma_fg = fg_mask & (sat <= 0.25)
+
+    buckets: dict[str, np.ndarray] = {}
+    red_mask = chroma_fg.copy()
+    for name, lo, hi in _HUE_EDGES:
+        m = chroma_fg & (hue >= lo) & (hue < hi)
+        red_mask &= ~m
+        buckets[name] = m
+    buckets["red"] = red_mask
+
+    any_chroma = np.zeros_like(chroma_fg)
+    for name in list(buckets):
+        closed = _erode(_dilate(buckets[name], 2), 2) & inner_valid
+        buckets[name] = closed
+        any_chroma |= closed
+
+    achroma_fg &= ~_dilate(any_chroma, 2)
+    white_m = achroma_fg & (val >= 0.80)
+    black_m = achroma_fg & (val < 0.22)
+    silver_m = achroma_fg & ~white_m & ~black_m
+    for name, m in (("white", white_m), ("silver", silver_m), ("black", black_m)):
+        buckets[name] = _erode(_dilate(m, 1), 1) & inner_valid
+
+    min_sep_px = max(6.0, float(min_sep_m) * px_per_m)
+    counts_by_color: dict[str, int] = {}
+    total = 0
+    for cname, mask in buckets.items():
+        if not mask.any():
+            continue
+        for rows, cols in _label_components(mask):
+            if rows.size < min_area_px:
+                continue
+            _, groups = _split_component(rows, cols, min_sep_px=min_sep_px)
+            n_valid = sum(1 for gr, _ in groups if gr.size >= min_area_px)
+            if n_valid > 0:
+                counts_by_color[cname] = counts_by_color.get(cname, 0) + n_valid
+                total += n_valid
+
+    occ_ratio = round(float(fg_mask[inner_valid].mean()), 4)
+    return BoxInspection(total_count=total, counts_by_color=counts_by_color, occupancy_ratio=occ_ratio)
+
+
 def find_empty_slot_from_image(
     rgb_tensor: torch.Tensor | np.ndarray,
     box: BoxSpec,
@@ -590,69 +776,97 @@ def find_empty_slot_from_image(
 ) -> tuple[str, tuple[float, float], dict[str, float]]:
     """俯瞰カメラの RGB 画像のみから対象箱の最も空いているスロットを選ぶ（実機互換・Sim 真値ゼロ）。
 
+    影耐性のある色度＋HSV 前景マスクと壁色基準により、空箱〜4/4 満杯まで安定して占有率を算出する。
+
     Returns:
         ``(best_slot_key, (dx, dy), occupancy_by_slot)``
     """
     from .vlm_client import SLOT_OFFSETS, SLOT_OFFSETS_BY_SHAPE
 
     effective_table = slot_table or SLOT_OFFSETS_BY_SHAPE.get(box.shape, SLOT_OFFSETS)
-    if isinstance(rgb_tensor, np.ndarray):
-        rgb_t = torch.from_numpy(rgb_tensor).unsqueeze(0) if rgb_tensor.ndim == 3 else torch.from_numpy(rgb_tensor)
-    else:
-        rgb_t = rgb_tensor
-
-    cropped_pil = crop_box_image(
-        rgb_t,
-        box_local_xy=box.local_xy,
+    _, inner_valid, occ_mask, _ = _extract_box_inner_fg(
+        rgb_tensor,
+        box,
         cam_pos=cam_pos,
         focal_length=focal_length,
         horizontal_aperture=horizontal_aperture,
-        box_shape=box.shape,
-        box_size_x=box.size_x,
-        box_size_y=box.size_y,
-        box_height=box.height,
     )
-    arr = np.asarray(cropped_pil, dtype=np.float32)
-    h, w, _ = arr.shape
+    ih, iw = occ_mask.shape
 
-    # 箱の壁を避けて内側領域（上下左右 16% 内側）を切り出す
-    my = max(4, int(round(h * 0.16)))
-    mx = max(4, int(round(w * 0.16)))
-    inner = arr[my : h - my, mx : w - mx, :]
-    ih, iw, _ = inner.shape
-
-    # 箱底面の基準色: 彩度が低い下位 25% 画素の中央値（3/4 埋まっていても空区画の底色を取れる）
-    flat = inner.reshape(-1, 3)
-    sat_flat = flat.max(axis=-1) - flat.min(axis=-1)
-    k = max(16, int(len(sat_flat) * 0.25))
-    low_sat_idx = np.argpartition(sat_flat, k - 1)[:k]
-    floor_rgb = np.median(flat[low_sat_idx], axis=0)
-    floor_sat = float(floor_rgb.max() - floor_rgb.min())
-
-    color_diff = np.linalg.norm(inner - floor_rgb[None, None, :], axis=-1)
-    sat_map = inner.max(axis=-1) - inner.min(axis=-1)
-    occ_mask = (color_diff > 28.0) | ((sat_map - floor_sat) > 26.0)
-
-    regions: dict[str, np.ndarray] = {}
+    regions: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     if box.shape == "rectangle":
         band = max(1, ih // 4)
         for idx, key in enumerate(("1", "2", "3", "4")):
             y0 = idx * band
             y1 = ih if idx == 3 else (idx + 1) * band
-            regions[key] = occ_mask[y0:y1, :]
+            regions[key] = (occ_mask[y0:y1, :], inner_valid[y0:y1, :])
     else:
         hy, hx = ih // 2, iw // 2
         regions = {
-            "top_left": occ_mask[:hy, :hx],
-            "top_right": occ_mask[:hy, hx:],
-            "bottom_left": occ_mask[hy:, :hx],
-            "bottom_right": occ_mask[hy:, hx:],
+            "top_left": (occ_mask[:hy, :hx], inner_valid[:hy, :hx]),
+            "top_right": (occ_mask[:hy, hx:], inner_valid[:hy, hx:]),
+            "bottom_left": (occ_mask[hy:, :hx], inner_valid[hy:, :hx]),
+            "bottom_right": (occ_mask[hy:, hx:], inner_valid[hy:, hx:]),
         }
 
     occupancy: dict[str, float] = {}
     for key in effective_table:
-        reg = regions.get(key)
-        occupancy[key] = round(float(reg.mean()), 4) if (reg is not None and reg.size > 0) else 0.0
+        pair = regions.get(key)
+        if pair is None:
+            occupancy[key] = 0.0
+            continue
+        reg_fg, reg_valid = pair
+        occupancy[key] = round(float(reg_fg[reg_valid].mean()), 4) if reg_valid.any() else 0.0
 
     best_key = min(occupancy, key=lambda k_name: occupancy[k_name])
     return best_key, effective_table[best_key], occupancy
+
+
+def assess_empty_slot_confidence(
+    occupancy: dict[str, float],
+    *,
+    clear_occ_thresh: float = 0.15,
+    very_empty_thresh: float = 0.08,
+    min_margin: float = 0.08,
+    full_occ_thresh: float = 0.25,
+) -> dict[str, object]:
+    """純 RGB スロット占有率から、そのまま自動投入してよい明確さがあるか（要 VLM 再確認か）を判定する。"""
+    if not occupancy:
+        return {
+            "confident": False,
+            "looks_full": False,
+            "best_key": None,
+            "best_occ": 1.0,
+            "second_occ": 1.0,
+            "reason": "スロット情報が空です",
+        }
+    ranked = sorted(occupancy.items(), key=lambda kv: kv[1])
+    best_key, best_occ = ranked[0]
+    second_occ = ranked[1][1] if len(ranked) > 1 else 1.0
+    max_occ = ranked[-1][1]
+    looks_full = best_occ >= full_occ_thresh
+
+    if best_occ <= very_empty_thresh or (best_occ <= clear_occ_thresh and (max_occ <= clear_occ_thresh or (second_occ - best_occ) >= min_margin)):
+        return {
+            "confident": True,
+            "looks_full": False,
+            "best_key": best_key,
+            "best_occ": best_occ,
+            "second_occ": second_occ,
+            "reason": f"明確に空いているスロットを検出 ({best_key}: {best_occ:.1%})",
+        }
+    if looks_full:
+        reason = f"全スロットが高占有で満杯の疑い (最小 {best_key}={best_occ:.1%})"
+    elif best_occ > clear_occ_thresh:
+        reason = f"最空き候補 {best_key} の占有率が高め ({best_occ:.1%} > {clear_occ_thresh:.0%})"
+    else:
+        reason = f"上位候補が僅差 ({best_key}={best_occ:.1%}, 次点={second_occ:.1%})"
+    return {
+        "confident": False,
+        "looks_full": looks_full,
+        "best_key": best_key,
+        "best_occ": best_occ,
+        "second_occ": second_occ,
+        "reason": reason,
+    }
+
