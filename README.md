@@ -40,12 +40,12 @@ NVIDIA 公式の Isaac Lab 3.0.0 チュートリアル（[Getting Started With I
 - **手首カメラ蒸留（Sim2Real）**:
   - 状態教師モデル（`models/model_latest.pt`）から、手首 RGB カメラ（2 フレーム 64×48）＋関節角度のみで把持できる生徒モデルへ蒸留（`IsaacTutorial-Place-Ball-SO101-Camera`、`sim2real` プリセット対応）。
 - **宣言的 YAML シナリオ & 工場背景 USD 対応**:
-  - `scenarios/` 配下の YAML 定義だけで、単箱・3 色箱・複数色ボール・異形状・工業部品（六角ナット・ボルト・ペグ等）のシーンを切り替え可能。
+  - `scenarios/` 配下の YAML 定義（全 14 本）だけで、単箱・3 色箱・複数色ボール（9 色含む）・異形状・工業部品キッティング（ボルト/ナット/ペグ 3 トレー山積み＋空箱）のシーンを切り替え可能。
   - `--background_usd` / `--hide_desk` により、工場・倉庫などの外部 USD シーンを背景として取り込み可能。
-- **マルチプロバイダ VLM & クローズドループ制御**:
+- **マルチプロバイダ VLM & クローズドループ / Function Calling 制御**:
   - ローカル Ollama（`gemma4:12b` 等）、Google Gemini API、OpenAI 互換 API を統一インターフェースで切り替え可能（`.env` 自動読込対応）。
-  - YOLO-World / 純 RGB 物体検出＋失敗時自動リカバリ・別アプローチ切替に対応。
-  - 検証用の RL 非依存 Pure LLM モード（`--pure_llm`）も搭載。
+  - **初回 VLM プランニング ＋ YOLO-World / 純 RGB 影耐性検出（`--detector auto|yolo|rgb`）＋ 投入前後箱内画像差分確認 ＋ 失敗時の別候補ローテーション＆把持アプローチ自動切替**による堅牢なクローズドループ実行。
+  - ネイティブ Function Calling + RL 統一ツールモード（`--tool_calling`）および検証用 Pure LLM モード（`--pure_llm`）を搭載。
 
 ---
 
@@ -84,13 +84,20 @@ make scenarios
 # 2. VLM 3 層ハイブリッド対話実行（3 色箱 + gemma4:12b + Newton GUI）
 make vlm
 
-# 3. クローズドループ実行（失敗時自動リカバリ付き）
+# 3. クローズドループ実行（失敗時自動リカバリ・別候補ローテーション付き）
 make vlm-agent SCENARIO=three_color_boxes
 
-# 4. 任意シナリオ実行（nut / screw / shapes_cube / parts_kitting 等）
+# 4. ネイティブ Function Calling + RL 統一ツール実行
+make vlm-tools SCENARIO=nine_color_balls
+make vlm-tools-kitting
+
+# 5. 工業部品キッティングデモ（ボルト/ナット/ペグ 3 トレー山積み＋空箱）
+make vlm-kitting
+
+# 6. 任意シナリオ実行（nut / screw / shapes_cube 等）
 make vlm-scenario SCENARIO=nut
 
-# 5. 最新 RL モデルの厳密評価（ヘッドレス）
+# 7. 最新 RL モデルの厳密評価（ヘッドレス）
 make eval-latest SHAPE=ball
 ```
 
@@ -141,8 +148,8 @@ uv run isaaclab train \
 ├── src/isaaclab_tutorial/
 │   ├── assets/workshop/             # ボール・異形状・ボルト/ナット/ペグ等の USD アセット
 │   ├── control/                     # FK テーブル・等速軌道追従・高さ計算
-│   ├── perception/                  # ピンホール幾何・RGB/YOLO 検出・マルチプロバイダ VLM クライアント
-│   ├── planning/                    # 状態機械・原子スキル・クローズドループプランナー・Pure LLM
+│   ├── perception/                  # ピンホール幾何・YOLO-World/純RGB影耐性検出・箱内確認・マルチプロバイダVLM
+│   ├── planning/                    # 状態機械・原子スキル・目標管理(goal_tracker)・クローズドループ・Function Calling/Pure LLM
 │   ├── scenarios/                   # YAML シナリオスキーマ・ローダー
 │   ├── tasks/place_vial/            # 環境設定（PPO / 蒸留 / Worktable / VLM）と MDP 定義
 │   └── utils/                       # 厳密評価・LEAPP エクスポート・実機デプロイ支援ツール

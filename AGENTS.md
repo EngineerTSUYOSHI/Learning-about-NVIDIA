@@ -75,11 +75,11 @@
 
 ### 強化学習（RL）・VLM ハイブリッド系統（`develop` に統合済み）
 - **ドメイン別パッケージ（3 層ハイブリッドの中核）**:
-  - `src/isaaclab_tutorial/perception/`: カメラ幾何・ピンホール逆投影（`camera_geometry.py`）、ローカル VLM クライアント・計画プロンプト（`vlm_client.py`）
+  - `src/isaaclab_tutorial/perception/`: カメラ幾何・ピンホール逆投影（`camera_geometry.py`）、YOLO-World / 純 RGB 共通検出バックエンド（`detector.py`）、純 RGB 影耐性検出・`TraySpec`・投入前後箱内画像差分確認（`table_detector.py`）、マルチプロバイダ VLM クライアント・`.env` 自動読込（`vlm_client.py`）
   - `src/isaaclab_tutorial/control/`: FK テーブル（標準／遠距離分離）・等速軌道追従・動的高さ計算（`fk_trajectory.py`）
-  - `src/isaaclab_tutorial/planning/`: 状態機械（`vlm_state_machine.py`）、原子スキル `go_home`/`look_around`/`observe`/`pick`/`place`（`skills.py`）、クローズドループ VLM プランナー＆自動リカバリ（`closed_loop_planner.py`）
+  - `src/isaaclab_tutorial/planning/`: 状態機械（`vlm_state_machine.py`）、原子スキル `go_home`/`look_around`/`observe`/`pick`/`place`（`skills.py`）、色・部品種別・個数の独立目標管理（`goal_tracker.py`）、クローズドループ VLM プランナー＆別候補ローテーション・把持アプローチ自動切替（`closed_loop_planner.py`）、ネイティブ Function Calling / Pure LLM エージェント（`pure_llm_agent.py`）
   - `src/isaaclab_tutorial/scenarios/`: 宣言的 YAML シナリオのスキーマ・ローダー（`schema.py`, `loader.py`）
-- **シナリオ定義（`scenarios/`）**: 単箱 3 形状・3 色箱・複数色ボール・異形状 4 種・異形状混在・六角ナット・六角ボルト（全 12 本、独自 CAD USD の `usd_path` 指定対応）
+- **シナリオ定義（`scenarios/`）**: 単箱 3 形状・3 色箱・複数色ボール（9 色含む）・異形状 4 種・異形状混在・六角ナット・六角ボルト・工業部品キッティング `parts_kitting`（全 14 本、独自 CAD USD の `usd_path` 指定対応）
 - **タスク環境**:
   - `src/isaaclab_tutorial/tasks/place_vial/config/so101/env_cfg.py`: 単腕 SO-101 学習用環境（制御 30 Hz / 描画 60 FPS）
   - `src/isaaclab_tutorial/tasks/place_vial/config/so101/camera_env_cfg.py`: 手首カメラ蒸留用環境（`IsaacTutorial-Place-Ball-SO101-Camera`）
@@ -87,7 +87,7 @@
   - `src/isaaclab_tutorial/tasks/place_vial/config/so101/vlm_env_cfg.py`: レガシー互換 VLM 環境（単箱・3 色箱）
   - `src/isaaclab_tutorial/tasks/place_vial/mdp/`: `task.py`（把持・接触・動的箱検出）、`rewards.py`、`terminations.py`、`observations.py`、`events.py`、`vlm_control.py`（ActionTerm ラッパー＆後方互換ファサード）
 - **実行口・テスト**:
-  - `scripts/vlm_pick_and_place.py`: `--scenario` / `--closed_loop` / `--interactive` / `--pure_llm` / `--background_usd` / `--video` 対応の統合実行スクリプト（短縮コマンド: `make vlm`, `make vlm-scenario`, `make vlm-agent`, `make scenarios`）
+  - `scripts/vlm_pick_and_place.py`: `--scenario` / `--closed_loop` / `--tool_calling` / `--interactive` / `--pure_llm` / `--detector` / `--background_usd` / `--video` 対応の統合実行スクリプト（短縮コマンド: `make vlm`, `make vlm-scenario`, `make vlm-agent`, `make vlm-tools`, `make vlm-kitting`, `make vlm-tools-kitting`, `make scenarios`）
   - `tests/`: `test_vlm_hybrid.py` / `test_scenarios.py` / `test_closed_loop.py` / `test_vlm_providers.py` / `test_pure_llm_agent.py`（`make test` で CPU 実行可能）
   - `models/model_latest.pt`: 最新学習済み RL モデル（2〜7cm・広範囲・3 形状・プレグラスプ対応）
 
