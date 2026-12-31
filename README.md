@@ -1,133 +1,172 @@
-# SO-101 vial placement
+# Learning-about-NVIDIA — SO-101 単腕 強化学習・手首カメラ蒸留・VLM 3 層ハイブリッド
 
-An Isaac Lab tutorial that trains an SO-101 arm to pick up a vial lying on the desk and place it upright in
-**any of the four holes** of a rack. A state policy learns the task with PPO. A wrist-camera policy is then
-distilled from it, and that camera policy is the one that runs on the real robot.
-Training uses **Newton MJWarp physics** and the **Newton renderer** for the camera.
+NVIDIA 公式の Isaac Lab 3.0.0 チュートリアル（[Getting Started With Isaac Lab](https://docs.nvidia.com/learning/physical-ai/getting-started-with-isaac-lab/latest/index.html)）をベースに、**単腕 SO-ARM101 向けの強化学習（RL）・手首カメラ蒸留・VLM 3 層ハイブリッド制御**へ拡張したシミュレーション＆Sim2Real 開発リポジトリです。
 
-Follow the [Getting Started With Isaac Lab](https://docs.nvidia.com/learning/physical-ai/getting-started-with-isaac-lab/latest/index.html)
-course for guided lessons.
+物理演算には **Newton MJWarp**、カメラ描画には **Newton Renderer** を使用しています（制御 30 Hz / 描画 60 FPS）。
 
-## Setup
+---
 
-Linux x86-64 or Windows 11, Python 3.12, Git LFS, an NVIDIA GPU with a CUDA 13-compatible driver, and `uv`.
-Every command below is a single line, so it runs unchanged in bash, PowerShell and Command Prompt.
+## 3 層ハイブリッドアーキテクチャ
 
+```text
+ユーザー指示 / 俯瞰カメラ画像
+        │
+        ▼
+┌─────────────────────────────────────────────┐
+│ ① VLM（大脳・状況判断）                      │  Ollama / Gemini API / OpenAI 互換 API
+│    対象物体の特定・箱の空きスペース判断・     │  クローズドループ自動リカバリ対応
+│    サブタスク計画                            │
+└─────────────────────────────────────────────┘
+        │ 目標座標・スキル指示
+        ▼
+┌─────────────────────────────────────────────┐
+│ ② 関数軌道制御（空間移動）                   │  FK テーブル + 等速軌道追従
+│    真上への接近・安全高さ上昇・運搬・配置     │
+└─────────────────────────────────────────────┘
+        │ プレグラスプ位置へ到達
+        ▼
+┌─────────────────────────────────────────────┐
+│ ③ 強化学習 / 手首カメラ蒸留モデル（把持特化） │  RSL-RL PPO / 手首カメラ蒸留（30 Hz）
+│    爪の下にある物体を滑らず把持・持ち上げ     │
+└─────────────────────────────────────────────┘
+```
+
+---
+
+## 主な機能
+
+- **単腕 SO-101 強化学習（RSL-RL PPO）**:
+  - 直径 2〜7 cm・広範囲配置・3 形状（球・立方体・円柱）・プレグラスプ開始対応の学習済みモデル（`models/model_latest.pt`）を同梱。
+- **手首カメラ蒸留（Sim2Real）**:
+  - 状態教師モデル（`models/model_latest.pt`）から、手首 RGB カメラ（2 フレーム 64×48）＋関節角度のみで把持できる生徒モデルへ蒸留（`IsaacTutorial-Place-Ball-SO101-Camera`、`sim2real` プリセット対応）。
+- **宣言的 YAML シナリオ & 工場背景 USD 対応**:
+  - `scenarios/` 配下の YAML 定義だけで、単箱・3 色箱・複数色ボール・異形状・工業部品（六角ナット・ボルト・ペグ等）のシーンを切り替え可能。
+  - `--background_usd` / `--hide_desk` により、工場・倉庫などの外部 USD シーンを背景として取り込み可能。
+- **マルチプロバイダ VLM & クローズドループ制御**:
+  - ローカル Ollama（`gemma4:12b` 等）、Google Gemini API、OpenAI 互換 API を統一インターフェースで切り替え可能（`.env` 自動読込対応）。
+  - YOLO-World / 純 RGB 物体検出＋失敗時自動リカバリ・別アプローチ切替に対応。
+  - 検証用の RL 非依存 Pure LLM モード（`--pure_llm`）も搭載。
+
+---
+
+## セットアップ
+
+### 前提環境
+- **OS**: Ubuntu Linux (x86_64) または Windows 11（学習・Sim 実行には CUDA 13 対応 NVIDIA GPU が必要）
+- **Python**: 3.12（`uv` で管理）
+
+### インストール & 単体テスト
 ```bash
-git lfs pull
 uv sync --locked
-uv run pytest -q
+make test
 ```
 
-Check that the task builds and steps before training:
+> 外部 VLM API（Gemini / OpenAI 等）を使う場合は `.env.example` を `.env` にコピーして API キーを設定してください（`.env` は `.gitignore` 済みです）。
+> ```bash
+> cp .env.example .env
+> ```
+
+> YOLO-World 検出バックエンドを使う場合はオプション依存を追加します：
+> ```bash
+> uv sync --extra detector
+> ```
+
+---
+
+## クイックスタート
+
+主要な実行コマンドは `Makefile` に短縮登録されています（詳細オプションや工場 USD・外部 VLM 実行例は [docs/RUNBOOK.md](docs/RUNBOOK.md) を参照）。
 
 ```bash
-uv run isaaclab zero_agent --task IsaacTutorial-Place-Vial-SO101 --num_envs 8 --max_steps 100 --visualizer none presets=newton_mjwarp
+# 1. 利用可能な YAML シナリオ一覧を表示
+make scenarios
+
+# 2. VLM 3 層ハイブリッド対話実行（3 色箱 + gemma4:12b + Newton GUI）
+make vlm
+
+# 3. クローズドループ実行（失敗時自動リカバリ付き）
+make vlm-agent SCENARIO=three_color_boxes
+
+# 4. 任意シナリオ実行（nut / screw / shapes_cube / parts_kitting 等）
+make vlm-scenario SCENARIO=nut
+
+# 5. 最新 RL モデルの厳密評価（ヘッドレス）
+make eval-latest SHAPE=ball
 ```
 
-### Optional Recording and Experiment Tracking
-
-Add `--extra video` to `uv run` commands that record videos with `--video` or
-`record_video`. This installs Isaac Lab's MoviePy dependency through `isaaclab[video]`.
-
-For Weights & Biases (W&B) experiment tracking, sign in with:
-
+### 学習・手首カメラ蒸留コマンド例
 ```bash
-uv run --extra wandb wandb login
+# 状態教師（PPO）の学習
+uv run isaaclab train \
+  --rl_library rsl_rl \
+  --task IsaacTutorial-Place-Ball-SO101 \
+  --num_envs 2048 \
+  --visualizer none \
+  presets=newton_mjwarp
+
+# 手首カメラ生徒モデルの蒸留（models/model_latest.pt → 手首カメラ、Sim2Real ランダム化付き）
+uv run isaaclab train \
+  --rl_library rsl_rl \
+  --task IsaacTutorial-Place-Ball-SO101-Camera \
+  --num_envs 128 \
+  --max_iterations 1600 \
+  --checkpoint models/model_latest.pt \
+  --visualizer none \
+  presets=newton_mjwarp,newton_renderer,sim2real
 ```
 
-Then add `--extra wandb` to the training command and set `agent.logger=wandb` and
-`agent.wandb_project=YOUR_PROJECT`. The tutorial's `wandb` extra forwards to `isaaclab[wandb]`
-and temporarily pins a compatible W&B version in [pyproject.toml](pyproject.toml), because
-the Isaac Lab logger uses the legacy `wandb.util.generate_id` API. Both extras can be
-combined as `uv run --extra video --extra wandb` when recording and tracking a run.
+---
 
-## Tasks
+## 登録タスク一覧
 
-| Task | Inputs | Training |
-| --- | --- | --- |
-| `IsaacTutorial-Place-Vial-SO101` | Full state | PPO |
-| `IsaacTutorial-Place-Vial-SO101-Camera` | Wrist RGB (2 frames, 64×48) + proprioception | Distillation from a state teacher, or PPO from scratch |
+| タスク ID | 入力観測 | 用途 | 必須プリセット |
+| --- | --- | --- | --- |
+| `IsaacTutorial-Place-Ball-SO101` | 状態ベクトル（Sim 真値） | 単腕 PPO 学習・評価（`Place-Vial` はエイリアス） | `presets=newton_mjwarp` |
+| `IsaacTutorial-Place-Ball-SO101-Camera` | 手首 RGB（2 フレーム 64×48）＋関節角度 | 手首カメラ蒸留（Sim2Real 用） | `presets=newton_mjwarp,newton_renderer`（実機向けは `,sim2real` 追加） |
+| `IsaacTutorial-Worktable-SO101` | 俯瞰カメラ（＋任意で手首カメラ） | シナリオ YAML ベースの汎用ワークテーブル環境 | `presets=newton_mjwarp,newton_renderer` |
+| `IsaacTutorial-Place-Ball-VLM-SO101` / `MultiBox` | 俯瞰カメラ | レガシー互換 VLM 環境（単箱・3 色箱） | `presets=newton_mjwarp,newton_renderer` |
 
-Add `presets=sim2real` to either task to enable robot-transfer randomization. The physical randomization is
-identical in both tasks, so a teacher and its student train under the same physics. See
-[docs/SIM2REAL.md](docs/SIM2REAL.md).
+---
 
-## Train
+## ディレクトリ構成
 
-```bash
-# State teacher
-uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Vial-SO101 --num_envs 4096 --visualizer none presets=newton_mjwarp
-
-# Camera student, distilled from the teacher checkpoint
-uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Vial-SO101-Camera --num_envs 1024 --checkpoint /abs/path/to/state/model_799.pt --visualizer none presets=newton_mjwarp,newton_renderer
+```text
+.
+├── config/                          # 実機 SO-101 初期姿勢・関節マップ設定
+├── docs/                            # 実行手順書・Sim2Real 資料・設計メモ
+├── models/model_latest.pt           # 最新学習済み RL モデル（教師チェックポイント）
+├── scenarios/                       # 宣言的 YAML シナリオ定義群
+├── scripts/
+│   └── vlm_pick_and_place.py        # VLM 3 層ハイブリッド / Pure LLM 統合実行スクリプト
+├── src/isaaclab_tutorial/
+│   ├── assets/workshop/             # ボール・異形状・ボルト/ナット/ペグ等の USD アセット
+│   ├── control/                     # FK テーブル・等速軌道追従・高さ計算
+│   ├── perception/                  # ピンホール幾何・RGB/YOLO 検出・マルチプロバイダ VLM クライアント
+│   ├── planning/                    # 状態機械・原子スキル・クローズドループプランナー・Pure LLM
+│   ├── scenarios/                   # YAML シナリオスキーマ・ローダー
+│   ├── tasks/place_vial/            # 環境設定（PPO / 蒸留 / Worktable / VLM）と MDP 定義
+│   └── utils/                       # 厳密評価・LEAPP エクスポート・実機デプロイ支援ツール
+├── tests/                           # CPU 単体テスト群（make test で実行）
+├── Makefile                         # 標準短縮コマンド集
+└── AGENTS.md                        # AI エージェント向けリポジトリコンテキスト
 ```
 
-During distillation the student acts and the frozen teacher labels every state it visits. The labels are
-clipped to the executed `[-1, 1]` action range. Checkpoints go to `logs/rsl_rl/`.
+---
 
-The camera policy can also be trained from scratch with PPO, without a teacher. The actor sees the same wrist
-images and proprioception as the student; the critic sees the privileged state. It reaches about 98% in 2,500
-iterations.
+## ブランチ構成
 
-```bash
-uv run isaaclab train --rl_library rsl_rl --task IsaacTutorial-Place-Vial-SO101-Camera --agent rsl_rl_ppo_cfg_entry_point --num_envs 1024 --visualizer none presets=newton_mjwarp,newton_renderer
-```
+| ブランチ | 役割 |
+| --- | --- |
+| **`develop`** | **現在の統合開発ブランチ**（単腕 RL・手首カメラ蒸留・VLM 3 層ハイブリッド） |
+| **`main`** | NVIDIA 公式チュートリアル原本（比較用の基準線として維持） |
+| **`archive/teleop-and-bimanual`** | 過去の双腕・単腕テレオペおよび模倣学習（ACT / LeRobot 変換）コード一式の退避ブランチ |
 
-## Evaluate
+---
 
-Play starts every episode from the home pose. The exact-evaluation callback counts one episode per
-environment and prints a `SO101_EVAL_RESULT` JSON line. Set `SO101_EVALUATION_OUTPUT=path.json` to also save
-per-episode outcomes.
+## ドキュメント
 
-```bash
-uv run isaaclab play --rl_library rsl_rl --task IsaacTutorial-Place-Vial-SO101 --num_envs 1024 --checkpoint /abs/path/to/model.pt --visualizer none --external_callback isaaclab_tutorial.utils.evaluation.install_episode_counter presets=newton_mjwarp
-```
-
-To evaluate a camera policy, use the `-Camera` task with `presets=newton_mjwarp,newton_renderer`, and add
-`--agent rsl_rl_ppo_cfg_entry_point` for one trained from scratch.
-
-Do not pass `--deterministic`. On this pin it also enables Warp-wide deterministic physics, which overflows a
-collision-kernel buffer in this scene. Playback already uses deterministic policy actions.
-
-## Task design
-
-**Control and actions**
-- The policy runs at 30 Hz, and physics runs at 120 Hz.
-- Actions are Isaac Lab relative joint-position targets: at every physics step the target is the
-  *measured* joint position plus the scaled action, which matches the real servo interface. The scale is
-  0.033 rad for the arm joints and 0.02 rad for the gripper.
-- A small penalty discourages pushing against the soft joint limits.
-
-**Rewards and success**
-- Three physical milestones (grasp, lift, insertion) each pay once per episode.
-- Dense shaping guides the approach to the cap and the held vial toward the nearest hole.
-- Success means the vial is seated upright, released and almost still for ten consecutive control steps.
-
-**Resets**
-- Episodes start from a physics-validated reset dataset (`assets/reset_poses.pt`). It covers eight phases of
-  the task, from the home pose through to release.
-- Training samples all phases; evaluation starts from home.
-
-To regenerate or inspect the reset dataset:
-
-```bash
-uv run generate-so101-resets --output outputs/reset_poses.pt --visualizer none presets=newton_mjwarp
-uv run view-so101-resets --dataset outputs/reset_poses.pt --visualizer newton presets=newton_mjwarp
-```
-
-## Layout
-
-```
-src/isaaclab_tutorial/
-  tasks/place_vial/config/so101/env_cfg.py          state task and the sim2real preset
-  tasks/place_vial/config/so101/camera_env_cfg.py   wrist-camera task (inherits the state task)
-  tasks/place_vial/config/so101/agents/             RSL-RL PPO and distillation configs
-  tasks/place_vial/mdp/                             observations, rewards, terminations, events
-  tasks/place_vial/reset/                           reset dataset format and generator
-  utils/                                            evaluation, LEAPP export, real-robot scripts
-docs/SIM2REAL.md                                    training for and deploying to the real robot
-```
-
-PhysX and OVRTX are available for sim-to-sim checks: install them with `uv sync --extra ovphysx --extra ovrtx`
-and run with `presets=physx,ovrtx`. The tutorial is not tuned for those backends.
+- **[docs/RUNBOOK.md](docs/RUNBOOK.md)** — 標準実行コマンド集（VLM / 工場 USD / 外部 API / 蒸留 / 学習 / 評価）
+- **[docs/SIM2REAL.md](docs/SIM2REAL.md)** — 実機 SO-101 への Sim2Real 移行・キャリブレーションガイド
+- **[docs/question.md](docs/question.md)** — レベル別ゴールと 3 層ハイブリッド設計の背景 Q&A
+- **[docs/修正内容まとめ.md](docs/修正内容まとめ.md)** — 強化学習・報酬設計・VLM 制御の改修履歴詳細
+- **[AGENTS.md](AGENTS.md)** — AI エージェント向けコンテキスト＆作業ルール
