@@ -89,6 +89,7 @@ Desktop.ini
 docs/_build/
 docs/generated/
 benchmark_*.json
+ToDo.md
 
 # Temporary files and local datasets
 *.tmp

@@ -1,7 +1,5 @@
 # SO-101 vial placement
 
-<p align="center"><img src="media/demo.gif" alt="SO-101 workshop demonstration" width="100%"></p>
-
 An Isaac Lab tutorial that trains an SO-101 arm to pick up a vial lying on the desk and place it upright in
 **any of the four holes** of a rack. A state policy learns the task with PPO. A wrist-camera policy is then
 distilled from it, and that camera policy is the one that runs on the real robot.

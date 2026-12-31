@@ -108,8 +108,6 @@
 ## 7. 関連ドキュメントの役割分担
 
 - **標準コマンド集・実行手順（最優先参照）**: [docs/RUNBOOK.md](docs/RUNBOOK.md) / [Makefile](Makefile)
-- **リファクタリング・機能拡張ロードマップ**: [ToDo.md](ToDo.md)
-- **OpenHands 向けマイクロエージェント定義**: [.openhands/microagents/repo.md](.openhands/microagents/repo.md)
 - **RL 系統の改修履歴・報酬設計・VLM 制御の詳細**: [docs/修正内容まとめ.md](docs/修正内容まとめ.md)
 - **レベル別ゴールと 3 層アーキテクチャの設計 Q&A**: [docs/question.md](docs/question.md)
 - **公式単腕 Sim2Real 資料**: [docs/SIM2REAL.md](docs/SIM2REAL.md) / [README.md](README.md)
