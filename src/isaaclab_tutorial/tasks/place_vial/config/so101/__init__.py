@@ -1,4 +1,4 @@
-"""SO-101 single-arm RL, VLM hybrid, and bimanual teleop tasks."""
+"""SO-101 single-arm RL, distillation, and VLM hybrid tasks."""
 
 import gymnasium as gym
 
@@ -81,41 +81,5 @@ gym.register(
         "env_cfg_entry_point": f"{_PACKAGE}.worktable_env_cfg:SO101WorktableEnvCfg",
         "rsl_rl_cfg_entry_point": f"{_PACKAGE}.agents.rsl_rl_ppo_cfg:SO101StatePPORunnerCfg",
         "default_agent": "rsl_rl",
-    },
-)
-
-gym.register(
-    id="IsaacTutorial-Bimanual-Pack-SO101-Teleop",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{_PACKAGE}.bimanual_env_cfg:BimanualSO101TeleopEnvCfg",
-    },
-)
-
-gym.register(
-    id="IsaacTutorial-Bimanual-Pack-SO101-Teleop-NoCam",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{_PACKAGE}.bimanual_env_cfg:BimanualSO101TeleopNoCamEnvCfg",
-    },
-)
-
-gym.register(
-    id="IsaacTutorial-SingleArm-SO101-Teleop",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{_PACKAGE}.single_arm_teleop_env_cfg:SingleArmSO101TeleopEnvCfg",
-    },
-)
-
-gym.register(
-    id="IsaacTutorial-SingleArm-SO101-Teleop-NoCam",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{_PACKAGE}.single_arm_teleop_env_cfg:SingleArmSO101TeleopNoCamEnvCfg",
     },
 )
