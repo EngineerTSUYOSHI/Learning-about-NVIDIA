@@ -29,33 +29,37 @@ from .table_detector import (
     local_xy_to_pixel,
     pixel_to_local_xy,
 )
-from .vlm_client import (
+from .instruction_parser import (
     BOX_COLOR_LABELS_JA,
     GOAL_COLOR_KEYS,
     GOAL_PART_KEYS,
     KNOWN_CATEGORY_KEYS,
-    SLOT_OFFSETS,
-    SLOT_OFFSETS_BY_SHAPE,
-    SOM_TOOL_SCHEMAS,
     TARGET_BOX_ALIASES,
-    ask_local_vlm_ball_position,
-    ask_local_vlm_empty_slot,
-    ask_local_vlm_plan_step,
-    ask_local_vlm_target_box,
-    ask_vlm_recheck_empty_slot,
-    ask_vlm_som_step,
     normalize_object_label,
     parse_color_goal_counts,
-    parse_empty_slot_recheck_response,
-    parse_empty_slot_response,
     parse_goal_counts,
-    parse_plan_step_response,
-    parse_som_decision,
+    resolve_target_box_color,
+)
+from .vlm_client import (
+    load_dotenv_if_present,
     post_vlm_chat,
     post_vlm_messages,
     post_vlm_tool_turn,
-    resolve_target_box_color,
     resolve_vlm_provider,
+)
+from .vlm_prompts import (
+    SLOT_OFFSETS,
+    SLOT_OFFSETS_BY_SHAPE,
+    SOM_TOOL_SCHEMAS,
+    ask_local_vlm_ball_position,
+    ask_local_vlm_empty_slot,
+    ask_local_vlm_target_box,
+    ask_vlm_recheck_empty_slot,
+    ask_vlm_som_step,
+    parse_empty_slot_recheck_response,
+    parse_empty_slot_response,
+    parse_plan_step_response,
+    parse_som_decision,
 )
 
 __all__ = [
@@ -90,7 +94,6 @@ __all__ = [
     "assess_empty_slot_confidence",
     "ask_local_vlm_ball_position",
     "ask_local_vlm_empty_slot",
-    "ask_local_vlm_plan_step",
     "ask_local_vlm_target_box",
     "ask_vlm_recheck_empty_slot",
     "ask_vlm_som_step",
@@ -99,6 +102,7 @@ __all__ = [
     "detect_tabletop_candidates",
     "find_empty_slot_from_image",
     "get_overhead_camera_params",
+    "load_dotenv_if_present",
     "local_xy_to_pixel",
     "normalize_object_label",
     "parse_empty_slot_recheck_response",
